@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:qr_scan_industry/src/exceptions/app_exceptions.dart';
+import 'package:qr_scan_industry/src/model/pending_repair.dart';
+import 'package:qr_scan_industry/src/model/repair_conflict.dart';
 import 'package:qr_scan_industry/src/repairs/repair_error_messages.dart';
 import 'package:qr_scan_industry/src/utils/offline_error.dart';
 
@@ -180,6 +182,80 @@ void _offlineClassificationTests() {
           'Idempotency-Key was already used with a different photo upload'));
 
       expect(isEquipmentBusyMessage(reason), isFalse);
+    });
+  });
+
+  group('отказы по компоненту оборудования', () {
+    test('409 inactive_component переводится по коду и не повторяется', () {
+      const body =
+          '{"detail":{"code":"inactive_component","field":"component_uuid"}}';
+      final error = ServerFailureException(
+        409,
+        'Не удалось создать ремонт: 409',
+        errorCode: serverErrorCode(body),
+      );
+
+      expect(repairErrorMessage(error), repairInactiveComponentMessage);
+      expect(isRetryableRepairError(error), isFalse);
+    });
+
+    test('422 invalid_component переводится по коду и не повторяется', () {
+      const body =
+          '{"detail":{"code":"invalid_component","field":"component_uuid"}}';
+      final error = ServerFailureException(
+        422,
+        'Не удалось создать ремонт: 422',
+        errorCode: serverErrorCode(body),
+      );
+
+      expect(repairErrorMessage(error), repairInvalidComponentMessage);
+      expect(isRetryableRepairError(error), isFalse);
+    });
+
+    test('оба кода дают окончательный вид отказа черновика и выход без повтора',
+        () {
+      for (final (status, code) in [
+        (409, inactiveComponentCode),
+        (422, invalidComponentCode),
+      ]) {
+        final error = ServerFailureException(
+          status,
+          'Не удалось создать ремонт: $status',
+          errorCode: code,
+        );
+        expect(isComponentUnavailableError(error), isTrue);
+
+        final classified = classifyDraftRejection(error);
+        expect(classified.kind, RepairConflictKind.componentUnavailable);
+        expect(classified.kind.isFinal, isTrue);
+        expect(classified.kind.canRecreateWithoutComponent, isTrue);
+        expect(classified.reason, repairDraftComponentUnavailableMessage);
+
+        final draft = PendingRepair(
+          localId: 'draft-1',
+          equipmentUuid: 'eq-1',
+          equipmentName: 'Компрессор',
+          startedAt: DateTime.utc(2026, 11, 29, 10),
+          createdAt: DateTime.utc(2026, 11, 29, 10),
+          componentUuid: 'cmp-1',
+          componentPath: 'Привод › Подшипник',
+        ).markRejected(
+          reason: classified.reason,
+          conflictKind: classified.kind.code,
+        );
+
+        final resolved = resolveDraftConflictKind(draft);
+        expect(resolved, RepairConflictKind.componentUnavailable);
+        expect(resolved.isFinal, isTrue);
+
+        // Если ремонт уже создан на сервере (`serverUuid != null`),
+        // componentUnavailable не выставляется, чтобы не плодить дубль.
+        final afterCreate = classifyDraftRejection(
+          error,
+          hasServerRepair: true,
+        );
+        expect(afterCreate.kind, RepairConflictKind.other);
+      }
     });
   });
 }

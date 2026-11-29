@@ -11,6 +11,7 @@ import '../../global_state.dart';
 import '../../strings.dart';
 import '../../src/model/access_profile.dart';
 import '../../src/model/company.dart';
+import '../../src/model/component_target.dart';
 import '../../src/model/consumption_norm.dart';
 import '../../src/model/inventory_record.dart';
 import '../../src/model/mobile_build.dart';

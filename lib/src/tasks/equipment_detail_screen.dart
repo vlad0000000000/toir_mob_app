@@ -172,7 +172,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     final periodic = task.periodicTask;
     for (final field in [
       periodic?.title ?? 'Назначенная задача',
-      periodic?.node,
+      task.nodeLabel,
     ]) {
       if (field != null && normalizeSearchText(field).contains(query)) {
         return true;

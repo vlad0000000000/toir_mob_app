@@ -1,3 +1,5 @@
+import 'component_target.dart';
+
 /// ППР — планово-предупредительный ремонт со своим набором периодических
 /// задач. Мобильному клиенту нужны актуальные
 /// (незакрытые) ППР: по ним показывается кнопка «ППР» на главном экране,
@@ -151,11 +153,16 @@ class PprWaitingTask {
   /// Состояние оборудования (`equipment_state`), `null` — не задано.
   final String? equipmentState;
 
+  /// Путь целевого компонента из `periodic_task.target` (бэкенд `b424d9a`)
+  /// или устаревшего текстового `periodic_task.node`.
+  final String? targetPath;
+
   const PprWaitingTask({
     required this.periodicTaskUuid,
     required this.title,
     this.equipmentName,
     this.equipmentState,
+    this.targetPath,
   });
 
   /// Из элемента `tasks[]` детального ответа ППР. `null` — задача не ждёт
@@ -171,11 +178,19 @@ class PprWaitingTask {
     final title = periodic['title'];
     final equipment = periodic['equipment_name'];
     final state = task['equipment_state'];
+    final target = ComponentTarget.fromJson(periodic['target']);
+    final rawNode = periodic['node'];
+    final node = target != null
+        ? target.pathLabel
+        : (rawNode is String && rawNode.trim().isNotEmpty
+            ? rawNode.trim()
+            : null);
     return PprWaitingTask(
       periodicTaskUuid: uuid,
       title: title is String && title.isNotEmpty ? title : 'Задача ППР',
       equipmentName: equipment is String && equipment.isNotEmpty ? equipment : null,
       equipmentState: state is String && state.isNotEmpty ? state : null,
+      targetPath: node,
     );
   }
 
@@ -184,6 +199,7 @@ class PprWaitingTask {
         'title': title,
         'equipment_name': equipmentName,
         'equipment_state': equipmentState,
+        if (targetPath != null) 'target_path': targetPath,
       };
 
   static PprWaitingTask? fromJson(Object? json) {
@@ -193,11 +209,15 @@ class PprWaitingTask {
     if (uuid is! String || uuid.isEmpty || title is! String) return null;
     final equipment = json['equipment_name'];
     final state = json['equipment_state'];
+    final targetPath = json['target_path'];
     return PprWaitingTask(
       periodicTaskUuid: uuid,
       title: title,
       equipmentName: equipment is String ? equipment : null,
       equipmentState: state is String ? state : null,
+      targetPath: targetPath is String && targetPath.isNotEmpty
+          ? targetPath
+          : null,
     );
   }
 }

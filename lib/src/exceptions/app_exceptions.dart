@@ -230,6 +230,13 @@ const String idempotencyKeyInProgressCode = 'idempotency_key_in_progress';
 /// 409: этот `Idempotency-Key` уже использован для запроса с другим телом.
 const String idempotencyKeyConflictCode = 'idempotency_key_conflict';
 
+/// 409: выбранный компонент (или его родительский блок) деактивирован
+/// (`backend/services/component_targets.py`, бэкенд `f4ed865`).
+const String inactiveComponentCode = 'inactive_component';
+
+/// 422: выбранный компонент не найден или не принадлежит этому оборудованию.
+const String invalidComponentCode = 'invalid_component';
+
 /// 409 на результат по экземпляру задачи, который сервер снял как
 /// пропущенный, выдав по расписанию следующий (бэкенд `811c4dc`). Приходит
 /// только на заголовок `X-Inspection-Conflict-Format: 2`; без него и для

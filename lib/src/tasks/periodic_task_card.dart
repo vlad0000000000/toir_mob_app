@@ -38,6 +38,12 @@ void showPeriodicTaskCard(
   final now = DateTime.now();
   final deadline = task == null ? null : taskDeadlineValue(task, now);
   final overdue = task?.isOverdueAt(now) ?? false;
+  // Приоритет — у замороженного снимка выданного осмотра (`task.targetPath`):
+  // если на момент выдачи было «Всё оборудование», узел не показываем даже
+  // при наличии старого `pt.node`. Без `task` откатываемся на `pt.node`.
+  final nodeLabel = task != null
+      ? task.nodeLabel
+      : (pt.node?.trim().isNotEmpty == true ? pt.node!.trim() : null);
   showModalBottomSheet(
     context: context,
     isScrollControlled: true,
@@ -85,9 +91,9 @@ void showPeriodicTaskCard(
               const SizedBox(height: AppConstants.spacingMD),
               _ReworkBlock(access: rework),
             ],
-            if (pt.node != null && pt.node!.isNotEmpty) ...[
+            if (nodeLabel != null) ...[
               const SizedBox(height: 8),
-              _buildDetailRow(context, 'Узел:', pt.node!),
+              _buildDetailRow(context, 'Компонент:', nodeLabel),
             ],
             if (pt.description != null && pt.description!.isNotEmpty) ...[
               const SizedBox(height: 8),

@@ -141,5 +141,31 @@ void main() {
       // Расход при этом остаётся: он к смене нормы отношения не имеет.
       expect(merged.actualConsumptions, hasLength(1));
     });
+
+    test('целевой компонент берётся из свежего ответа списка', () {
+      final cached = Repair.fromJson({
+        ...fullJson(),
+        'target': {
+          'kind': 'node',
+          'equipment_uuid': 'eq-1',
+          'component_uuid': 'cmp-old',
+          'path': ['Блок 1', 'Узел 1'],
+        },
+      });
+      final fromList = Repair.fromJson({
+        ...listJson(),
+        'target': {
+          'kind': 'node',
+          'equipment_uuid': 'eq-1',
+          'component_uuid': 'cmp-new',
+          'path': ['Блок 2', 'Узел 2'],
+        },
+      });
+
+      final merged = fromList.withDetailsFrom(cached);
+
+      expect(merged.targetPath, 'Блок 2 › Узел 2');
+      expect(merged.comment, 'заменил сальник');
+    });
   });
 }

@@ -330,6 +330,7 @@ extension RepairApi on API {
   /// работы над ремонтом.
   Future<Repair> createRepair({
     required String equipmentUuid,
+    String? componentUuid,
     String? consumptionNormUuid,
     DateTime? startedAt,
     String? comment,
@@ -343,6 +344,8 @@ extension RepairApi on API {
 
     final body = <String, dynamic>{
       'equipment_uuid': equipmentUuid,
+      if (componentUuid != null && componentUuid.isNotEmpty)
+        'component_uuid': componentUuid,
       if (consumptionNormUuid != null && consumptionNormUuid.isNotEmpty)
         'consumption_norm_uuid': consumptionNormUuid,
       if (startedAt != null) 'started_at': startedAt.toUtc().toIso8601String(),

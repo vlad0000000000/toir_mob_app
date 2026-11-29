@@ -1,4 +1,7 @@
 import '../exceptions/app_exceptions.dart';
+import '../model/pending_repair.dart';
+import '../model/repair.dart';
+import '../model/repair_conflict.dart';
 import '../utils/offline_error.dart';
 
 /// Человекочитаемое сообщение об ошибке для экранов ремонтов и карточки ЗИП.
@@ -32,6 +35,17 @@ String repairErrorMessage(Object error) {
   // так что сюда попадает только испорченная запись очереди.
   if (error is ServerFailureException && error.isIdempotencyConflict) {
     return repairKeyConflictMessage;
+  }
+  // Отказы привязки ремонта к компоненту структуры (бэкенд `f4ed865`):
+  // сервер отдаёт объект `{"detail": {"code": "inactive_component", ...}}`
+  // без русского `message`.
+  if (error is ServerFailureException &&
+      error.errorCode == inactiveComponentCode) {
+    return repairInactiveComponentMessage;
+  }
+  if (error is ServerFailureException &&
+      error.errorCode == invalidComponentCode) {
+    return repairInvalidComponentMessage;
   }
   final raw = _stripExceptionPrefix(error.toString()).trim();
   for (final entry in _translations.entries) {
@@ -85,6 +99,82 @@ const String repairNoRightsMessage =
 const String repairKeyConflictMessage =
     'Эта правка уже отправлялась с другими данными. Проверьте карточку '
     'ремонта и внесите изменения заново.';
+
+/// Выбранный компонент структуры оборудования деактивирован (409
+/// `inactive_component`, бэкенд `f4ed865`).
+const String repairInactiveComponentMessage =
+    'Выбранный компонент деактивирован. Выберите другой компонент или всё '
+    'оборудование.';
+
+/// Выбранный компонент не найден у этого оборудования (422
+/// `invalid_component`, бэкенд `f4ed865`).
+const String repairInvalidComponentMessage =
+    'Выбранный компонент не найден у этого оборудования. Выберите другой '
+    'компонент или всё оборудование.';
+
+/// Причина отказа черновика в офлайн-очереди, когда выбранный компонент
+/// деактивировали или удалили. В черновике сменить компонент нельзя, поэтому
+/// честно предлагаем пересоздать на всё оборудование или удалить черновик.
+const String repairDraftComponentUnavailableMessage =
+    'Компонент больше недоступен. Создайте ремонт на всё оборудование или '
+    'удалите черновик.';
+
+/// Отказ сервера по недоступному компоненту (409 `inactive_component` или
+/// 422 `invalid_component`).
+bool isComponentUnavailableError(Object error) =>
+    error is ServerFailureException &&
+    (error.errorCode == inactiveComponentCode ||
+        error.errorCode == invalidComponentCode);
+
+/// Определяет вид и текст отказа черновика создания ремонта для очереди.
+///
+/// При [hasServerRepair] (`serverUuid != null`) ремонт уже создан на сервере:
+/// вид `componentUnavailable` не выставляется, чтобы карточка не предлагала
+/// пересоздать второй ремонт.
+({RepairConflictKind kind, String reason}) classifyDraftRejection(
+  Object error, {
+  bool hasServerRepair = false,
+}) {
+  if (!hasServerRepair && isComponentUnavailableError(error)) {
+    return (
+      kind: RepairConflictKind.componentUnavailable,
+      reason: repairDraftComponentUnavailableMessage,
+    );
+  }
+  return (
+    kind: RepairConflictKind.other,
+    reason: repairErrorMessage(error),
+  );
+}
+
+/// Итоговый вид конфликта отклонённого черновика для экрана карточки ремонта.
+///
+/// Приоритет у сохранённого [PendingRepair.conflictKind] (например,
+/// `component_unavailable`): решение выносится в чистую функцию, чтобы его
+/// можно было тестировать отдельно от виджетов.
+RepairConflictKind resolveDraftConflictKind(
+  PendingRepair draft, {
+  Repair? blockingRepair,
+  String? currentUserUuid,
+}) {
+  final stored = RepairConflictKind.fromCode(draft.conflictKind);
+  if (stored != RepairConflictKind.other) return stored;
+  if (draft.lastError == repairDraftComponentUnavailableMessage) {
+    return RepairConflictKind.componentUnavailable;
+  }
+  if (!isEquipmentBusyMessage(draft.lastError)) {
+    return RepairConflictKind.other;
+  }
+  if (blockingRepair == null) return RepairConflictKind.equipmentBusyOther;
+  final owner = blockingRepair.responsibleUserUuid;
+  final mine = currentUserUuid != null &&
+      owner != null &&
+      owner.isNotEmpty &&
+      owner == currentUserUuid;
+  return mine
+      ? RepairConflictKind.equipmentBusyMine
+      : RepairConflictKind.equipmentBusyOther;
+}
 
 bool isRepairNoRightsMessage(String? reason) => reason == repairNoRightsMessage;
 

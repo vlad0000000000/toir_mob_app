@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:qr_scan_industry/src/model/pending_repair.dart';
 import 'package:qr_scan_industry/src/model/repair.dart';
+import 'package:qr_scan_industry/src/model/repair_conflict.dart';
 
 /// Запись и чтение черновика ремонта через настоящий Hive.
 ///
@@ -67,6 +68,10 @@ void main() {
       ],
       ownerUuid: 'user-1',
       ownerServer: 'https://a.example',
+      componentUuid: 'cmp-7',
+      componentPath: 'Электродвигатель › Подшипник',
+      conflictKind: RepairConflictKind.componentUnavailable.code,
+      componentKind: 'node',
     );
 
     final box = await Hive.openBox<PendingRepair>('pending_repairs_test');
@@ -93,6 +98,12 @@ void main() {
     expect(stored.submitForReview, isTrue);
     expect(stored.ownerUuid, 'user-1');
     expect(stored.ownerServer, 'https://a.example');
+    expect(stored.componentUuid, 'cmp-7');
+    expect(stored.componentPath, 'Электродвигатель › Подшипник');
+    expect(stored.conflictKind, RepairConflictKind.componentUnavailable.code);
+    expect(stored.componentKind, 'node');
+    expect(stored.toRepair().targetPath, 'Электродвигатель › Подшипник');
+    expect(stored.toRepair().targetKind, 'node');
 
     expect(stored.consumptions, hasLength(1));
     expect(stored.consumptions.single.sparePartUuid, 'sp-1');
@@ -167,7 +178,104 @@ void main() {
     expect(stored.createComment, 'течь сальника');
     expect(stored.createNormUuid, 'norm-1');
     expect(stored.normItems, isEmpty);
+    expect(stored.componentUuid, isNull);
+    expect(stored.componentPath, isNull);
 
     await reopened.close();
+  });
+
+  test('выбранный компонент сохраняется при freezeCreate, copyWith и отказе',
+      () {
+    final draft = PendingRepair.create(
+      equipmentUuid: 'eq-1',
+      equipmentName: 'Компрессор',
+      startedAt: DateTime.utc(2026, 11, 29, 10),
+      componentUuid: 'cmp-1',
+      componentPath: 'Блок А › Узел 1',
+    );
+    final frozen = draft.freezeCreate();
+    final updated = frozen.copyWith(comment: 'дополнено');
+    final rejected = updated.markRejected(
+      reason: 'ошибка',
+      conflictKind: RepairConflictKind.componentUnavailable.code,
+    );
+    final cleared = rejected.clearRejection();
+
+    for (final state in [draft, frozen, updated, rejected, cleared]) {
+      expect(state.componentUuid, 'cmp-1');
+      expect(state.componentPath, 'Блок А › Узел 1');
+    }
+    expect(rejected.conflictKind, RepairConflictKind.componentUnavailable.code);
+    expect(cleared.conflictKind, isNull);
+  });
+
+  test('withoutComponent даёт новый ключ, снимает компонент и сохраняет данные',
+      () {
+    final original = PendingRepair(
+      localId: 'orig-key',
+      equipmentUuid: 'eq-1',
+      equipmentName: 'Компрессор К-101',
+      consumptionNormUuid: 'norm-1',
+      consumptionNormName: 'ТО-1',
+      startedAt: DateTime.utc(2026, 11, 29, 10),
+      createdAt: DateTime.utc(2026, 11, 29, 9, 55),
+      comment: 'заменить подшипник',
+      consumptions: [
+        RepairConsumption(
+          sparePartUuid: 'sp-1',
+          sparePartName: 'Подшипник 6205',
+          unitName: 'шт',
+          quantity: 2,
+          normQuantity: 2,
+        ),
+      ],
+      attempts: 1,
+      lastError: 'Компонент больше недоступен.',
+      conflictKind: RepairConflictKind.componentUnavailable.code,
+      photoPaths: const ['photo_1.jpg', 'photo_2.jpg'],
+      submitForReview: true,
+      normItems: [
+        RepairNormItem(
+          sparePartUuid: 'sp-1',
+          sparePartName: 'Подшипник 6205',
+          quantity: 2,
+        ),
+      ],
+      createComment: 'исходный комментарий',
+      createNormUuid: 'norm-1',
+      schedule: true,
+      ownerUuid: 'user-1',
+      ownerServer: 'https://srv.example',
+      componentUuid: 'cmp-dead',
+      componentPath: 'Привод › Подшипник',
+      componentKind: 'node',
+    );
+
+    final next = original.withoutComponent();
+
+    expect(next.localId, isNot(original.localId));
+    expect(next.componentUuid, isNull);
+    expect(next.componentPath, isNull);
+    expect(next.componentKind, isNull);
+    expect(next.isRejected, isFalse);
+    expect(next.lastError, isNull);
+    expect(next.conflictKind, isNull);
+    expect(next.conflictRepairUuid, isNull);
+    expect(next.serverUuid, isNull);
+    expect(next.attempts, 0);
+    expect(next.isCreateFrozen, isFalse);
+    expect(next.equipmentUuid, original.equipmentUuid);
+    expect(next.equipmentName, original.equipmentName);
+    expect(next.startedAt, original.startedAt);
+    expect(next.schedule, isTrue);
+    expect(next.comment, 'заменить подшипник');
+    expect(next.consumptionNormUuid, 'norm-1');
+    expect(next.consumptionNormName, 'ТО-1');
+    expect(next.normItems, hasLength(1));
+    expect(next.consumptions, hasLength(1));
+    expect(next.photoPaths, ['photo_1.jpg', 'photo_2.jpg']);
+    expect(next.submitForReview, isTrue);
+    expect(next.ownerUuid, 'user-1');
+    expect(next.ownerServer, 'https://srv.example');
   });
 }

@@ -22,6 +22,7 @@ Repair repair({
   String status = RepairStatuses.open,
   String equipmentName = 'Токарный станок',
   String? equipmentTypeModel,
+  String? targetPath,
   String? normName,
   List<RepairNormItem> normItems = const [],
   String? responsible,
@@ -36,6 +37,7 @@ Repair repair({
       equipmentUuid: 'eq',
       equipmentName: equipmentName,
       equipmentTypeModel: equipmentTypeModel,
+      targetPath: targetPath,
       consumptionNormName: normName,
       createdAt: started,
       startedAt: started,
@@ -117,6 +119,25 @@ void main() {
       final text = repairClipboardText(repair: repair(), comment: '   ');
 
       expect(text, isNot(contains('Комментарий')));
+    });
+
+    test('указанный компонент попадает в текст сразу после модели', () {
+      final text = repairClipboardText(
+        repair: repair(
+          equipmentTypeModel: '16К20',
+          targetPath: 'Электродвигатель › Подшипниковый узел',
+        ),
+      );
+
+      expect(text.split('\n'), [
+        'Новый ремонт',
+        'Оборудование: Токарный станок',
+        'Тип/модель: 16К20',
+        'Компонент: Электродвигатель › Подшипниковый узел',
+        'Ответственный: Не назначен',
+        'Норма расхода: Не задана',
+        'Дата начала: 19.08.2026 18:30',
+      ]);
     });
   });
 }

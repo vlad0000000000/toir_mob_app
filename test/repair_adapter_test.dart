@@ -32,7 +32,12 @@ void main() {
     await dir.delete(recursive: true);
   });
 
-  Repair sample({required bool detailsLoaded, List<String>? allowedActions}) =>
+  Repair sample({
+    required bool detailsLoaded,
+    List<String>? allowedActions,
+    String? targetPath,
+    String? targetKind,
+  }) =>
       Repair(
         id: 867,
         uuid: 'repair-1',
@@ -68,6 +73,8 @@ void main() {
         ],
         detailsLoaded: detailsLoaded,
         allowedActions: allowedActions,
+        targetPath: targetPath,
+        targetKind: targetKind,
       );
 
   Future<Repair> roundTrip(String boxName, Repair repair) async {
@@ -142,6 +149,21 @@ void main() {
     final stored =
         await roundTrip('repairs_no_actions', sample(detailsLoaded: true));
 
+    expect(stored.allowedActions, isNull);
+  });
+
+  test('целевой компонент переживает запись и чтение', () async {
+    final stored = await roundTrip(
+      'repairs_target',
+      sample(
+        detailsLoaded: true,
+        targetPath: 'Электродвигатель › Подшипниковый узел',
+        targetKind: 'node',
+      ),
+    );
+
+    expect(stored.targetPath, 'Электродвигатель › Подшипниковый узел');
+    expect(stored.targetKind, 'node');
     expect(stored.allowedActions, isNull);
   });
 }

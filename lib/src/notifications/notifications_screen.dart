@@ -470,9 +470,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       if (due != null) {
         widgets.add(_kv(TaskDeadlineStrings.cardLabel, due));
       }
-      if (pt.node != null && pt.node!.isNotEmpty) {
-        widgets.add(_kv('Узел', pt.node!));
-      }
+    }
+    final nodeLabel = task.nodeLabel;
+    if (nodeLabel != null) {
+      widgets.add(_kv('Компонент', nodeLabel));
     }
     // Для уведомлений типа «Назначение осмотра» комментарий относится
     // к самому осмотру и уже выведен в карточке выше — здесь дублировать

@@ -53,6 +53,61 @@ extension EquipmentApi on API {
     });
   }
 
+  /// Активные компоненты структуры оборудования (`include=structure`, бэкенд
+  /// `f4ed865`). Нужны форме создания ремонта, чтобы выбрать конкретный блок
+  /// или узел.
+  ///
+  /// Возвращает только компоненты с активной веткой (сам компонент и все
+  /// предки активны — иначе сервер вернёт 409 `inactive_component`) и признак
+  /// [found] — нашлось ли оборудование со структурой в ответе. Сервер прошлой
+  /// версии без `include=structure` отдаст запись без поля `components` или
+  /// 422, а оборудование вне списочной области — пустой список: тогда
+  /// `found == false`, и о наличии компонентов судить нельзя.
+  Future<({List<EquipmentComponentItem> components, bool found})>
+      getEquipmentComponents(
+    String equipmentUuid,
+  ) async {
+    _guardOffline();
+    if (API.jwtToken == null) {
+      throw Exception('Not authenticated');
+    }
+
+    final url = Uri.parse('${API.baseUrl}/v1/company/equipment/').replace(
+      queryParameters: {
+        'equipment_uuids': [equipmentUuid],
+        'include': 'structure',
+        'limit': '1',
+        'skip': '0',
+      },
+    );
+
+    final response = await _client.get(
+      url,
+      headers: {'Authorization': 'Bearer ${API.jwtToken}'},
+    ).timeout(API._readTimeout);
+
+    if (response.statusCode == 404 || response.statusCode == 422) {
+      return (components: const <EquipmentComponentItem>[], found: false);
+    }
+    if (response.statusCode != 200) {
+      _throwServerError(response, 'Не удалось загрузить структуру оборудования');
+    }
+    const utf8Decoder = Utf8Decoder(allowMalformed: true);
+    final decoded = jsonDecode(utf8Decoder.convert(response.bodyBytes));
+    if (decoded is! List || decoded.isEmpty) {
+      return (components: const <EquipmentComponentItem>[], found: false);
+    }
+    final first = decoded.first;
+    if (first is! Map || first['components'] is! List) {
+      return (components: const <EquipmentComponentItem>[], found: false);
+    }
+    final parsed = <EquipmentComponentItem>[
+      for (final raw in first['components'] as List<dynamic>)
+        if (EquipmentComponentItem.fromJson(raw) case final item?) item,
+    ];
+    return (components: activeEquipmentComponents(parsed), found: true);
+  }
+
   Future<List<InventoryRecord>> getEquipment({limit = 10, offset = 0}) async {
     final page = await getEquipmentPage(limit: limit, offset: offset);
     return page.items;

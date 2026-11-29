@@ -184,17 +184,24 @@ extension DataProviderOutbox on DataProvider {
   /// очереди, пока не будет принят или явно отклонён.
   ///
   /// Возвращает число отправленных за проход.
-  Future<int> syncPendingRepairs() async {
-    // Тот же замок, что у осмотров: пятисекундный цикл и кнопка
-    // «Синхронизировать данные» могут войти сюда одновременно, и тогда один
-    // черновик ушёл бы двумя запросами. Сервер их склеил бы по ключу, но
-    // второй ответ всё равно попытался бы удалить уже удалённую запись.
-    if (_isSyncingPendingRepairs) return 0;
-    _isSyncingPendingRepairs = true;
+  Future<int> syncPendingRepairs() => _pendingRepairsSync.run(
+        DataProvider._outboxPassGeneration,
+        _runPendingRepairsPass,
+      );
+
+  /// Проход по черновикам, начавшийся не раньше вызова. Нужен тем, кто только
+  /// что положил или разблокировал черновик («Повторить», «Создать на всё
+  /// оборудование»): идущий фоновый проход взял снимок бокса раньше и этот
+  /// черновик пропустил бы.
+  Future<int> syncPendingRepairsFresh() => _pendingRepairsSync.runFresh(
+        DataProvider._outboxPassGeneration,
+        _runPendingRepairsPass,
+      );
+
+  Future<int> _runPendingRepairsPass() async {
     try {
       return await _syncPendingRepairsImpl();
     } finally {
-      _isSyncingPendingRepairs = false;
       // Проход правит черновики прямо в боксе: записывает `serverUuid`,
       // причину отказа, оставшиеся снимки. Число ремонтов при этом не
       // меняется, поэтому счётчик молчит, — а список ремонтов обязан показать
@@ -261,6 +268,7 @@ extension DataProviderOutbox on DataProvider {
           final createSeq = beginRepairRequest();
           final repair = await api.createRepair(
             equipmentUuid: current.equipmentUuid,
+            componentUuid: current.componentUuid,
             consumptionNormUuid: current.createNormUuid,
             startedAt: current.startedAt,
             comment: current.createComment,
@@ -433,7 +441,14 @@ extension DataProviderOutbox on DataProvider {
         // список ремонтов, и делать это на каждом отказе — включая сбой
         // сервера и ошибку валидации — значило гонять сеть впустую ради
         // значения, которое всё равно окажется пустым.
-        final reason = repairErrorMessage(e);
+        final classified = classifyDraftRejection(
+          e,
+          hasServerRepair: (current.serverUuid ?? '').isNotEmpty,
+        );
+        final reason = classified.reason;
+        final conflictKind = classified.kind == RepairConflictKind.other
+            ? null
+            : classified.kind.code;
         var blocking = isEquipmentBusyMessage(reason)
             ? await _findBlockingRepair(current.equipmentUuid)
             : null;
@@ -447,7 +462,11 @@ extension DataProviderOutbox on DataProvider {
         if (!pendingRepairBox.containsKey(current.localId)) continue;
         await pendingRepairBox.put(
           current.localId,
-          current.markRejected(reason: reason, conflictRepairUuid: blocking),
+          current.markRejected(
+            reason: reason,
+            conflictRepairUuid: blocking,
+            conflictKind: conflictKind,
+          ),
         );
         _outboxLog.severe(
             'черновик ремонта ${current.localId} отклонён сервером: $e');
@@ -759,7 +778,7 @@ extension DataProviderOutbox on DataProvider {
     final draft = pendingRepairBox.get(localId);
     if (draft == null) return;
     await pendingRepairBox.put(localId, draft.clearRejection());
-    await syncPendingRepairs();
+    await syncPendingRepairsFresh();
   }
 
   /// Отправляет правки существующих ремонтов, сделанные без связи.
@@ -1160,6 +1179,30 @@ extension DataProviderOutbox on DataProvider {
     _refreshActiveRepairsCount();
     // Связь может быть прямо сейчас — тогда правка уедет, не дожидаясь цикла.
     await syncPendingRepairUpdates();
+  }
+
+  /// Пересоздаёт отклонённый черновик без привязки к компоненту — на всё
+  /// оборудование — когда выбранный компонент стал недоступен (`409
+  /// inactive_component` / `422 invalid_component`).
+  ///
+  /// Новый черновик получает свежий `localId` (`Idempotency-Key`), сохраняет
+  /// комментарий, расход, норму, дату, флаг «запланировать» и снимки. Старый
+  /// убираем из бокса напрямую, не трогая файлы снимков на диске — как в
+  /// [transferDraftToRepair].
+  Future<PendingRepair> recreateDraftWithoutComponent(
+    PendingRepair draft,
+  ) async {
+    // Если ремонт уже создан на сервере, пересоздавать нельзя — появился бы
+    // дубль ремонта.
+    if ((draft.serverUuid ?? '').isNotEmpty) return draft;
+    final replacement = draft.withoutComponent();
+    await addPendingRepair(replacement);
+    await pendingRepairBox.delete(draft.localId);
+    _refreshActiveRepairsCount();
+    // Свежий проход: идущий фоновый проход снял снимок бокса до добавления
+    // нового черновика и пропустил бы его.
+    await syncPendingRepairsFresh();
+    return replacement;
   }
 
   /// Повторить отправку правки после разбора конфликта.

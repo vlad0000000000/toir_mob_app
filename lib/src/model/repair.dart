@@ -1,5 +1,6 @@
 import 'package:hive_ce/hive.dart';
 
+import 'component_target.dart';
 import 'server_decimal.dart';
 
 /// Статусы ремонта. Значения совпадают с `RepairStatus` на сервере.
@@ -129,6 +130,15 @@ class Repair {
   /// действие.
   final List<String>? allowedActions;
 
+  /// Путь целевого компонента строкой (`'Блок › Узел'`). `null` — ремонт на
+  /// всё оборудование либо запись кэша прошлой версии.
+  final String? targetPath;
+
+  /// Тип целевого компонента (`'block'` или `'node'`, из `target.kind`).
+  /// Нужен для иконки в карточке оборудования ремонта; `null` — ремонт на всё
+  /// оборудование либо запись кэша прошлой версии.
+  final String? targetKind;
+
   Repair({
     required this.id,
     required this.uuid,
@@ -153,6 +163,8 @@ class Repair {
     this.normItems = const [],
     this.detailsLoaded = false,
     this.allowedActions,
+    this.targetPath,
+    this.targetKind,
   });
 
   /// Разрешено ли действие [action]. `null` — сервер не сказал
@@ -215,6 +227,7 @@ class Repair {
     final norm = json['consumption_norm'] as Map<String, dynamic>?;
     final user = json['responsible_user'] as Map<String, dynamic>?;
     final role = json['responsible_role'] as Map<String, dynamic>?;
+    final target = ComponentTarget.fromJson(json['target']);
     final startedAt = _parseDate(json['started_at']);
     final createdAt = _parseDate(json['created_at']);
     return Repair(
@@ -261,6 +274,8 @@ class Repair {
       // По наличию ключа: сервер прошлой версии поля не присылает, и это
       // «неизвестно», а не «ничего нельзя».
       allowedActions: _parseActions(json['allowed_actions']),
+      targetPath: target?.pathLabel,
+      targetKind: target?.isComponent == true ? target!.kind : null,
     );
   }
 
@@ -315,6 +330,10 @@ class Repair {
       // Разрешения — из списка: он отдаёт их так же, как карточка, и они
       // свежее кэша.
       allowedActions: allowedActions,
+      // Целевой компонент приходит и в списке, и в карточке — берём свежий
+      // из ответа, т.к. администратор мог перепривязать ремонт.
+      targetPath: targetPath,
+      targetKind: targetKind,
     );
   }
 
@@ -442,6 +461,8 @@ class RepairAdapter extends TypeAdapter<Repair> {
     final detailsLoaded =
         _readDetailsLoaded(reader, comment, actualConsumptions, photos);
     final allowedActions = _readAllowedActions(reader);
+    final targetPath = _readTrailingString(reader);
+    final targetKind = _readTrailingString(reader);
     return Repair(
       id: id,
       uuid: uuid,
@@ -466,7 +487,18 @@ class RepairAdapter extends TypeAdapter<Repair> {
       normItems: normItems,
       detailsLoaded: detailsLoaded,
       allowedActions: allowedActions,
+      targetPath: targetPath,
+      targetKind: targetKind,
     );
+  }
+
+  static String? _readTrailingString(BinaryReader reader) {
+    try {
+      final value = reader.read();
+      return value is String ? value : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Разрешения сервера — дописаны последними. У записей прошлой версии их
@@ -539,6 +571,8 @@ class RepairAdapter extends TypeAdapter<Repair> {
     // Новое поле — строго в конец: read() читает его так же, через try/catch.
     writer.write(obj.detailsLoaded);
     writer.write(obj.allowedActions);
+    writer.write(obj.targetPath);
+    writer.write(obj.targetKind);
   }
 }
 

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../exceptions/app_exceptions.dart';
+import '../model/component_target.dart';
 import '../model/pending_repair_update.dart';
 import '../model/repair.dart';
 import '../model/repair_conflict.dart';
@@ -53,10 +54,11 @@ Object? _sorted(Object? value) {
   return value;
 }
 
-/// Что сейчас на сервере — для блока «Ремонт изменили»: статус, комментарий
-/// и число позиций расхода (`null` — расход обходчику не виден).
+/// Что сейчас на сервере — для блока «Ремонт изменили»: статус, компонент,
+/// комментарий и число позиций расхода (`null` — расход обходчику не виден).
 typedef RepairServerSnapshot = ({
   String? status,
+  String? targetPath,
   String comment,
   int? consumptionCount,
 });
@@ -74,10 +76,12 @@ RepairServerSnapshot? repairServerSnapshot(Object? state) {
   }
   if (data is! Map) return null;
   final status = data['status'];
+  final target = ComponentTarget.fromJson(data['target']);
   final comment = data['comment'];
   final consumptions = data['actual_consumptions'];
   return (
     status: status is String ? status : null,
+    targetPath: target?.pathLabel,
     comment: comment is String ? comment.trim() : '',
     consumptionCount: consumptions is List ? consumptions.length : null,
   );

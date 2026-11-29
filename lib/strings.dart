@@ -325,6 +325,29 @@ class RepairStrings {
   static const String normNotSet = 'Не задана';
   static const String normHint =
       'Если выбрать норму, плановые количества ЗИП подставятся в ремонт';
+  static const String labelComponent = 'КОМПОНЕНТ ОБОРУДОВАНИЯ';
+  static const String componentAllEquipment = 'Всё оборудование';
+  static const String componentAllEquipmentOption =
+      'Всё оборудование (без компонента)';
+  static const String componentHint =
+      'Необязательно — можно указать конкретный блок или узел';
+  static const String componentSheetTitle = 'Компонент оборудования';
+  static const String componentSearchHint = 'Поиск по наименованию и коду';
+  static const String componentClearTooltip = 'Сбросить компонент';
+  static const String componentLoading = 'Загружаем структуру…';
+  static const String componentDenied = 'Нет доступа к структуре оборудования';
+  static const String componentLoadFailed =
+      'Не удалось загрузить структуру оборудования';
+  static const String componentEmpty = 'У оборудования нет активных компонентов';
+  static const String componentStructureUnavailable =
+      'Структура оборудования недоступна';
+  static const String componentNothingFound = 'Компоненты не найдены';
+  static const String componentRetry = 'Повторить';
+  static const String componentUnavailableReset = 'Компонент больше недоступен';
+  static String componentExpandTooltip(String name) => 'Раскрыть «$name»';
+  static String componentCollapseTooltip(String name) => 'Свернуть «$name»';
+  static const String componentKindBlock = 'Блок';
+  static const String componentKindNode = 'Узел';
   static const String labelStartedAt = 'ДАТА И ВРЕМЯ НАЧАЛА';
   static const String labelComment = 'КОММЕНТАРИЙ';
   static const String commentHint = 'Опишите планируемые работы…';
@@ -390,6 +413,7 @@ class RepairCardStrings {
       'Ремонт изменили на сервере — правка не отправлена';
   static const String serverNowLabel = 'Сейчас на сервере';
   static String serverNowStatus(String status) => 'Статус: $status';
+  static String serverNowComponent(String path) => 'Компонент: $path';
   static String serverNowComment(String comment) =>
       comment.isEmpty ? 'Комментария нет' : 'Комментарий: $comment';
   static String serverNowConsumptions(int count) =>
@@ -643,11 +667,18 @@ class ConflictStrings {
   /// введённое, когда оборудование занял ремонт самого обходчика.
   static String transferTo(int id) => 'Перенести в ремонт №$id';
 
+  /// Выход из тупика черновика, когда выбранный компонент деактивировали или
+  /// удалили: создаём новый черновик на всё оборудование с теми же данными и
+  /// снимками.
+  static const String recreateWithoutComponent =
+      'Создать на всё оборудование';
+
   // Текст для буфера обмена. Подписи развёрнутые: сообщение читает не
   // обходчик, а администратор, у которого приложения перед глазами нет.
   static const String clipboardNewRepair = 'Новый ремонт';
   static const String clipboardEquipment = 'Оборудование:';
   static const String clipboardTypeModel = 'Тип/модель:';
+  static const String clipboardComponent = 'Компонент:';
   static const String clipboardStatus = 'Статус:';
   static const String clipboardNormItems = 'Состав нормы:';
   static const String clipboardComment = 'Комментарий:';
@@ -1433,7 +1464,7 @@ class EquipmentFilterStrings {
 class TaskFilterStrings {
   TaskFilterStrings._();
 
-  static const String searchHint = 'Название задачи или узел';
+  static const String searchHint = 'Название задачи или компонент';
   static const String labelPeriodicity = 'Периодичность';
 
   /// Чип всех групп ППР: «ППР · Октябрьский ППР» и прочих.

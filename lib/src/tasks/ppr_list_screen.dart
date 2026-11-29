@@ -408,6 +408,8 @@ class _PprWaitingSection extends StatelessWidget {
                           [
                             task.equipmentName ??
                                 PprWaitingStrings.unknownEquipment,
+                            if ((task.targetPath ?? '').isNotEmpty)
+                              task.targetPath!,
                             if (task.equipmentState != null)
                               states?.getStateName(task.equipmentState!) ??
                                   task.equipmentState!,

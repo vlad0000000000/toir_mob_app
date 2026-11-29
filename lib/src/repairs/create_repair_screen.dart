@@ -8,17 +8,21 @@ import 'package:intl/intl.dart';
 import '../../global_state.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
+import '../exceptions/app_exceptions.dart';
 import '../http/api.dart';
+import '../model/component_target.dart';
 import '../model/consumption_norm.dart';
 import '../model/inventory_record.dart';
 import '../model/pending_repair.dart';
 import '../model/repair.dart';
 import '../design/app_theme.dart';
 import '../utils/go_router_ext.dart';
+import '../utils/offline_error.dart';
 import '../widgets/date_range_sheet.dart';
 import '../widgets/no_access.dart';
 import '../widgets/offline_banner.dart';
 import '../widgets/session_sign_out_hold.dart';
+import 'equipment_component_picker.dart';
 import 'repair_error_messages.dart';
 import 'repair_unfinished.dart';
 import '../utils/company_time.dart';
@@ -46,8 +50,18 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
   /// Цифры на форме — время компании ([CompanyTime]); моменты сравниваются как
   /// обычно, а в черновик уходит обычный [DateTime] (`CompanyTime.plain`).
   DateTime _startedAt = CompanyTime.now();
+  EquipmentComponentItem? _component;
+  final _selectedComponentUuid = ValueNotifier<String?>(null);
+  final _componentsLoad = ValueNotifier<EquipmentComponentsLoadState>(
+    const EquipmentComponentsLoadState.loading(),
+  );
   ConsumptionNorm? _norm;
   bool _isSaving = false;
+
+  void _setComponent(EquipmentComponentItem? next) {
+    _component = next;
+    _selectedComponentUuid.value = next?.uuid;
+  }
 
   /// Незакрытые ремонты этого оборудования — подсказка «уже есть ремонты» и
   /// предупреждение о совпадении времени (макеты 14b, 14c-2). Сначала из
@@ -60,6 +74,89 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
   void initState() {
     super.initState();
     _loadUnfinished();
+    _loadComponents();
+  }
+
+  /// Номер последней загрузки структуры оборудования, чтобы поздний ответ
+  /// не затёр более свежий.
+  int _componentsSeq = 0;
+
+  Future<void> _loadComponents({
+    bool userRetry = false,
+    bool showUnavailableSnack = true,
+  }) async {
+    final seq = ++_componentsSeq;
+    if (userRetry) {
+      // Ручной «Повторить» обязан пробовать сеть честно, минуя 30-секундное
+      // окно недоступности.
+      API.retryConnectionNow();
+    }
+    _componentsLoad.value = const EquipmentComponentsLoadState.loading();
+    try {
+      final result =
+          await API().getEquipmentComponents(widget.equipment.uuid);
+      if (!mounted || seq != _componentsSeq) return;
+      _componentsLoad.value = EquipmentComponentsLoadState.ready(
+        result.components,
+        found: result.found,
+      );
+      final selected = _component;
+      if (result.found && selected != null) {
+        EquipmentComponentItem? fresh;
+        for (final item in result.components) {
+          if (item.uuid == selected.uuid) {
+            fresh = item;
+            break;
+          }
+        }
+        if (fresh == null) {
+          setState(() => _setComponent(null));
+          if (showUnavailableSnack) {
+            final cs = Theme.of(context).colorScheme;
+            final messenger = ScaffoldMessenger.of(context);
+            messenger.clearSnackBars();
+            messenger.showSnackBar(SnackBar(
+              content: Text(
+                RepairStrings.componentUnavailableReset,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodyMedium
+                    ?.copyWith(color: cs.onError),
+              ),
+              backgroundColor: cs.error,
+              behavior: SnackBarBehavior.floating,
+            ));
+          }
+        } else if (fresh.name != selected.name ||
+            fresh.pathLabel != selected.pathLabel ||
+            fresh.kind != selected.kind) {
+          setState(() => _setComponent(fresh));
+        }
+      }
+    } on AccessDeniedException {
+      if (!mounted || seq != _componentsSeq) return;
+      _componentsLoad.value = const EquipmentComponentsLoadState.denied();
+    } on ServerFailureException catch (e) {
+      if (!mounted || seq != _componentsSeq) return;
+      if (e.statusCode == 403) {
+        _componentsLoad.value = const EquipmentComponentsLoadState.denied();
+      } else {
+        _componentsLoad.value = EquipmentComponentsLoadState.error(
+          e.message.isNotEmpty ? e.message : RepairStrings.componentLoadFailed,
+        );
+      }
+    } catch (e) {
+      if (!mounted || seq != _componentsSeq) return;
+      // Без связи или при сбое форма остаётся рабочей: ремонт можно создать
+      // на всё оборудование, а структуру перечитать кнопкой «Повторить».
+      _componentsLoad.value = EquipmentComponentsLoadState.error(
+        isOfflineError(e)
+            ? RepairStrings.noConnection
+            : e is AuthExpiredException
+                ? repairErrorMessage(e)
+                : RepairStrings.componentLoadFailed,
+      );
+    }
   }
 
   /// Номер последней загрузки блока: после возврата из карточки блок
@@ -95,6 +192,8 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
   @override
   void dispose() {
     _startPassed?.cancel();
+    _selectedComponentUuid.dispose();
+    _componentsLoad.dispose();
     _commentController.dispose();
     super.dispose();
   }
@@ -176,6 +275,20 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     _watchStart();
   }
 
+  Future<void> _pickComponent() async {
+    final picked = await showEquipmentComponentPicker(
+      context,
+      loadState: _componentsLoad,
+      selectedUuidListenable: _selectedComponentUuid,
+      onRetry: () => _loadComponents(
+        userRetry: true,
+        showUnavailableSnack: false,
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _setComponent(picked.component));
+  }
+
   Future<void> _pickNorm() async {
     final picked = await showModalBottomSheet<_NormChoice>(
       context: context,
@@ -211,6 +324,9 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       // форме: время могло наступить, пока обходчик заполнял остальное. Без
       // флага сервер будущую дату подменил бы на «сейчас».
       schedule: _isFuture,
+      componentUuid: _component?.uuid,
+      componentPath: _component?.pathLabel,
+      componentKind: _component?.kind,
       // Тело создания фиксируем сразу: если ответ потеряется и черновик
       // уйдёт в очередь, повтор пошлёт ровно то же — сервер сверяет ключ с
       // телом. Норма здесь возможна только с правом на ЗИП: без него поле на
@@ -227,6 +343,7 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       // создании: на него хватает права создания ремонтов.
       final repair = await API().createRepair(
         equipmentUuid: draft.equipmentUuid,
+        componentUuid: draft.componentUuid,
         consumptionNormUuid: draft.createNormUuid,
         startedAt: draft.startedAt,
         comment: draft.createComment,
@@ -261,6 +378,12 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
         return;
       }
       setState(() => _isSaving = false);
+      if (isComponentUnavailableError(e)) {
+        // Обновляем список активных компонентов: `_loadComponents` тихо
+        // сбросит выбор на «Всё оборудование», не затирая точный снекбар
+        // отказа ниже.
+        _loadComponents(showUnavailableSnack: false);
+      }
       final cs = Theme.of(context).colorScheme;
       final messenger = ScaffoldMessenger.of(context);
       // Плашки копятся в очереди, а не заменяют друг друга: два нажатия
@@ -398,6 +521,25 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
                   _openFromBlock('/repair_draft/${draft.localId}'),
             ),
           ],
+          const SizedBox(height: AppConstants.spacingLG),
+          _Label(RepairStrings.labelComponent),
+          const SizedBox(height: AppConstants.spacingSM),
+          ValueListenableBuilder<EquipmentComponentsLoadState>(
+            valueListenable: _componentsLoad,
+            builder: (context, load, _) => EquipmentComponentField(
+              component: _component,
+              isLoading: load.isLoading,
+              onTap: _isSaving ? null : _pickComponent,
+              onClear: _isSaving || _component == null
+                  ? null
+                  : () => setState(() => _setComponent(null)),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            RepairStrings.componentHint,
+            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+          ),
           const SizedBox(height: AppConstants.spacingLG),
           _Label(RepairStrings.labelResponsible),
           const SizedBox(height: AppConstants.spacingSM),

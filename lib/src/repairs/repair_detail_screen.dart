@@ -29,6 +29,7 @@ import '../widgets/info_dialog.dart';
 import '../widgets/no_access.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
+import 'equipment_component_picker.dart';
 import 'repair_access.dart';
 import 'repair_clipboard.dart';
 import 'repair_delete_dialog.dart';
@@ -167,10 +168,23 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     GlobalState.dataProvider.ensureSparePartsLoaded();
   }
 
-  bool get _isDraft => widget.draftLocalId != null;
+  /// Идентификатор текущего черновика в очереди: при пересоздании черновика
+  /// на всё оборудование меняется на месте без `pushReplacement`, чтобы не
+  /// завершать преждевременно `await push(...)` у вызывающего экрана.
+  late String? _draftLocalId = widget.draftLocalId;
+
+  @override
+  void didUpdateWidget(covariant RepairDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.draftLocalId != oldWidget.draftLocalId) {
+      _draftLocalId = widget.draftLocalId;
+    }
+  }
+
+  bool get _isDraft => _draftLocalId != null;
 
   PendingRepair? get _draft =>
-      GlobalState.dataProvider.pendingRepairBox.get(widget.draftLocalId ?? '');
+      GlobalState.dataProvider.pendingRepairBox.get(_draftLocalId ?? '');
 
   Repair? _draftRepair() {
     final draft = _draft;
@@ -1498,18 +1512,48 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       PendingRepair? draft, PendingRepairUpdate? update) {
     if (update != null) return update.kind;
     final rejected = draft!;
-    if (!isEquipmentBusyMessage(rejected.lastError)) {
-      // Причина не про занятость — отказ не окончательный, повтор разрешён.
-      return RepairConflictKind.other;
+    return resolveDraftConflictKind(
+      rejected,
+      blockingRepair: isEquipmentBusyMessage(rejected.lastError)
+          ? _blockingRepair(rejected)
+          : null,
+      currentUserUuid: GlobalState.authUser?.uuid,
+    );
+  }
+
+  /// Выход из тупика черновика, чей компонент деактивировали или удалили:
+  /// сохраняем новый черновик на всё оборудование (с текущими правками
+  /// комментария, расхода и всеми снимками) и удаляем старый.
+  Future<void> _recreateWithoutComponent(PendingRepair draft) async {
+    setState(() => _isUnsentBusy = true);
+    API.retryConnectionNow();
+    final source = draft.copyWith(
+      comment: _commentController.text.trim(),
+      consumptions: List<RepairConsumption>.from(_consumptions),
+    );
+    final provider = GlobalState.dataProvider;
+    final replacement = await provider.recreateDraftWithoutComponent(source);
+    if (!mounted) return;
+    final router = GoRouter.of(context);
+    final stored = provider.pendingRepairBox.get(replacement.localId);
+    if (stored == null) {
+      // Новый черновик уже уехал на сервер целиком и стал настоящим ремонтом.
+      router.backOr('/repairs');
+      return;
     }
-    final blocking = _blockingRepair(rejected);
-    if (blocking == null) return RepairConflictKind.equipmentBusyOther;
-    final me = GlobalState.authUser?.uuid;
-    final owner = blocking.responsibleUserUuid;
-    final mine = me != null && owner != null && owner.isNotEmpty && owner == me;
-    return mine
-        ? RepairConflictKind.equipmentBusyMine
-        : RepairConflictKind.equipmentBusyOther;
+    final serverUuid = stored.serverUuid ?? '';
+    if (serverUuid.isNotEmpty) {
+      // Ремонт на сервере уже создан, а в очереди остались снимки или ожидание
+      // даты начала — открываем карточку серверного ремонта, а не «Черновик».
+      final created = provider.repairBox.get(serverUuid);
+      router.pushReplacement('/repairs/$serverUuid', extra: created);
+      return;
+    }
+    setState(() {
+      _draftLocalId = replacement.localId;
+      _isUnsentBusy = false;
+      _applyRepair(_draftRepair());
+    });
   }
 
   /// Переносит данные черновика в уже существующий ремонт.
@@ -1657,10 +1701,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final tt = Theme.of(context).textTheme;
     final snapshot = repairServerSnapshot(update.serverState);
     final status = snapshot?.status;
+    final targetPath = snapshot?.targetPath;
     final count = snapshot?.consumptionCount;
     final lines = [
       if (status != null)
         RepairCardStrings.serverNowStatus(RepairStatuses.displayName(status)),
+      if (targetPath != null && targetPath.isNotEmpty)
+        RepairCardStrings.serverNowComponent(targetPath),
       RepairCardStrings.serverNowComment(snapshot?.comment ?? ''),
       if (count != null) RepairCardStrings.serverNowConsumptions(count),
     ];
@@ -1703,6 +1750,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (_outOfScope) return null;
     if (draft != null && rejected) {
       final kind = _conflictKind(draft, null);
+      if (kind.canRecreateWithoutComponent) {
+        return ElevatedButton.icon(
+          onPressed: busy ? null : () => _recreateWithoutComponent(draft),
+          icon: const Icon(Icons.add_rounded, size: 20),
+          label: const Text(ConflictStrings.recreateWithoutComponent),
+        );
+      }
       final blocking = _blockingRepair(draft);
       if (kind.canTransfer && blocking != null) {
         return ElevatedButton.icon(
@@ -2260,6 +2314,29 @@ class _EquipmentCard extends StatelessWidget {
                       repair.equipmentTypeModel!,
                       style:
                           tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                  if ((repair.targetPath ?? '').isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        ComponentKindIcon(
+                          kind: repair.targetKind ?? 'node',
+                          color: cs.onSurfaceVariant,
+                          boxSize: 16,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            repair.targetPath!,
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurface,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ],

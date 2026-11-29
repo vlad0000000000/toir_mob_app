@@ -125,11 +125,12 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
     String query, {
     required String name,
     required String? typeModel,
+    required String? targetPath,
     required String equipmentUuid,
     required Map<String, String?> serials,
   }) {
     if (query.isEmpty) return true;
-    for (final field in [name, typeModel, serials[equipmentUuid]]) {
+    for (final field in [name, typeModel, targetPath, serials[equipmentUuid]]) {
       if (field != null && normalizeSearchText(field).contains(query)) {
         return true;
       }
@@ -294,6 +295,7 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
           normalized,
           name: repair.equipmentName,
           typeModel: repair.equipmentTypeModel,
+          targetPath: repair.targetPath,
           equipmentUuid: repair.equipmentUuid,
           serials: serials,
         ))
@@ -357,6 +359,7 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
               normalized,
               name: draft.equipmentName,
               typeModel: null,
+              targetPath: draft.componentPath,
               equipmentUuid: draft.equipmentUuid,
               serials: serials,
             ))
@@ -743,6 +746,16 @@ class _RepairTile extends StatelessWidget {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
+                    if ((repair.targetPath ?? '').isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        repair.targetPath!,
+                        style: tt.bodySmall
+                            ?.copyWith(color: cs.onSurfaceVariant),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                     const SizedBox(height: AppConstants.spacingSM),
                     // Пилюля и «№128 · 28.07 14:30» строго в одной строке:
                     // Row вместо Wrap, чтобы текст не уезжал вниз, а
@@ -960,6 +973,16 @@ class _DraftTile extends StatelessWidget {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                         ),
+                        if ((draft.componentPath ?? '').isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            draft.componentPath!,
+                            style: tt.bodySmall
+                                ?.copyWith(color: cs.onSurfaceVariant),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
                         const SizedBox(height: AppConstants.spacingSM),
                         Row(
                           children: [

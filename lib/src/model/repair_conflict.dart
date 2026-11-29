@@ -37,6 +37,12 @@ enum RepairConflictKind {
   /// скопировать данные или удалить неотправленное.
   photosRejected('photos_rejected'),
 
+  /// Выбранный компонент оборудования деактивирован или удалён (409
+  /// `inactive_component` / 422 `invalid_component`, бэкенд `f4ed865`).
+  /// Повторять отправку с тем же `component_uuid` бессмысленно — обходчику
+  /// предлагается пересоздать черновик на всё оборудование или удалить его.
+  componentUnavailable('component_unavailable'),
+
   /// Прочий отказ сервера. Отправку можно повторить.
   other('other');
 
@@ -53,6 +59,9 @@ enum RepairConflictKind {
 
   /// Данные можно перенести в существующий ремонт.
   bool get canTransfer => this == equipmentBusyMine;
+
+  /// Черновик можно пересоздать на всё оборудование без привязки к компоненту.
+  bool get canRecreateWithoutComponent => this == componentUnavailable;
 
   /// Повторять отправку бессмысленно — сервер откажет снова.
   /// Отказ по правам не окончательный: доступ могут вернуть.

@@ -1,5 +1,7 @@
 import 'package:hive_ce/hive.dart';
 
+import 'component_target.dart';
+
 class Equipment {
   final int id;
   final String uuid;
@@ -231,11 +233,20 @@ class PeriodicTask {
   });
 
   factory PeriodicTask.fromJson(Map<String, dynamic> json) {
+    // Бэкенд `f4ed865` / `b424d9a` для задач, привязанных к компоненту
+    // структуры, очищает устаревший текстовый `node` и передаёт цель в
+    // `target`. Кладём готовый путь в существующее поле `node` (без правки
+    // вложенного `PeriodicTaskAdapter`, typeId = 11), чтобы подпись
+    // переживала офлайн-кэш без риска сломать бинарный поток `Task`.
+    final target = ComponentTarget.fromJson(json['target']);
+    final resolvedNode = target == null
+        ? json['node'] as String?
+        : target.pathLabel;
     return PeriodicTask(
       id: json['id'] as int,
       uuid: json['uuid'] as String,
       equipment: Equipment.fromJson(json['equipment'] as Map<String, dynamic>),
-      node: json['node'] as String?,
+      node: resolvedNode,
       title: json['title'] as String,
       description: json['description'] as String?,
       periodicityRule: json['periodicity_rule'] as String,

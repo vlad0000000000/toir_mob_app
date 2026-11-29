@@ -51,6 +51,8 @@ String repairClipboardText({
     '${ConflictStrings.clipboardEquipment} ${repair.equipmentName}',
     if ((repair.equipmentTypeModel ?? '').isNotEmpty)
       '${ConflictStrings.clipboardTypeModel} ${repair.equipmentTypeModel}',
+    if ((repair.targetPath ?? '').isNotEmpty)
+      '${ConflictStrings.clipboardComponent} ${repair.targetPath}',
     // Статус — только у существующего ремонта: у черновика его нет вовсе, а
     // модель отдаёт «Открыт» просто как значение по умолчанию.
     if (repair.id > 0)

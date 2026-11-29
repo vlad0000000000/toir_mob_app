@@ -59,7 +59,7 @@ http/api.dart          ядро: baseUrl, jwtToken, таймауты, _client, �
 | POST | `/v1/auth/login` | `login()` |
 | GET | `/v1/user/me` (профиль доступа и блок `company` — флаги компании, `CompanyFlags`) | `me()` |
 | GET | `/v1/company/me` — только вход и сервер прошлой версии, у которого в `/user/me` нет блока `company` | `getCompany()` |
-| GET | `/v1/company/equipment` | `getEquipment()` |
+| GET | `/v1/company/equipment` (`?equipment_uuids=…&include=structure` — активные компоненты для формы ремонта) | `getEquipment()`, `getEquipmentComponents()` |
 | GET | `/v1/company/equipment/states` | `getEquipmentStates()` — условный GET: `If-None-Match` с сохранённым ETag, 304 — бокс не трогаем (`conditional_cache.dart`, бэкенд `81f644c`) |
 | GET | `/v1/company/equipment/usage-unit-types` | `getUsageUnitTypes()` — условный GET, как у состояний |
 | PATCH | `/v1/company/equipment/{uuid}/usage-parameters/{uuid}` | `updateUsageParameter()` — `Idempotency-Key` = `UsageUpdate.eventId`, ставится перед первой отправкой и пишется в бокс до запроса (бэкенд `81f644c`) |
@@ -458,6 +458,20 @@ timestamp-ы очереди, метки ТО, курсор синхрониза�
 Свежие номера: 22 `SparePart`, 23 `Repair`, 24 `RepairConsumption`,
 25 `RepairPhoto`, 26 `RepairNormItem`, 27 `PendingRepair`,
 28 `PendingRepairUpdate`, 29 `ConsumptionNorm`.
+
+Хранение компонентов структуры оборудования в Hive (отдельного `typeId` нет —
+только плоские хвостовые поля в объектах верхнего уровня через `try/catch`):
+- `Task` (`typeId = 4`): хвостовое поле `targetPath` (`String?`: непустая
+  строка — путь компонента из `target`, `''` — явное «Всё оборудование»,
+  `null` — снимка осмотра не было, откат на `periodicTask.node`). Вложенный
+  `PeriodicTaskAdapter` (`typeId = 11`) не менялся.
+- `Repair` (`typeId = 23`): хвостовые поля `targetPath`, `targetKind` (`String?`).
+- `PendingRepair` (`typeId = 27`): хвостовые поля `componentUuid`,
+  `componentPath`, `conflictKind`, `componentKind` (`component_uuid` входит в
+  `localId` только когда задан; `conflictKind` хранит строковый код
+  `RepairConflictKind`, в т.ч. `component_unavailable` для 409
+  `inactive_component` / 422 `invalid_component`).
+- `PprWaitingTask` (JSON в `stringBox` под `ppr_active`): ключ `target_path`.
 
 Правила изменения — `code-conventions.md`, раздел «Модели».
 

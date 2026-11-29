@@ -4,6 +4,7 @@ import 'package:hive_ce/hive.dart';
 import '../../src/model/periodic_task_models.dart';
 import '../../src/model/responsible_user.dart';
 import '../../src/model/equipment_fault.dart';
+import 'component_target.dart';
 import 'spare_part_usage.dart';
 import 'task_access.dart';
 
@@ -43,6 +44,15 @@ class Task {
   /// в «Задачах» строка была бы безымянной. `null` — запись прошлой версии.
   final String? equipmentName;
 
+  /// Замороженный путь целевого компонента из снимка осмотра
+  /// (`inspection.target`, бэкенд `f4ed865` / `b424d9a`):
+  /// - непустая строка (`'Блок › Узел'`) — привязка к компоненту;
+  /// - пустая строка (`''`) — в снимке явно выбрано «Всё оборудование»
+  ///   (`component_uuid == null`), узел показывать не нужно;
+  /// - `null` — снимка не было (старый осмотр, старый сервер или запись кэша
+  ///   прошлой версии), тогда используется откат на [periodicTask.node].
+  final String? targetPath;
+
   Task({
     required this.uuid,
     required this.resultStatus,
@@ -58,7 +68,20 @@ class Task {
     this.access,
     this.deadlineAt,
     this.equipmentName,
+    this.targetPath,
   });
+
+  /// Подпись целевого узла/компонента для показа и поиска: приоритет у
+  /// замороженного снимка осмотра ([targetPath]), при его отсутствии (`null`)
+  /// — откат к шаблону (`periodicTask.target` / устаревший `periodicTask.node`).
+  String? get nodeLabel {
+    final snapshot = targetPath;
+    if (snapshot != null) {
+      return snapshot.isEmpty ? null : snapshot;
+    }
+    final fallback = periodicTask?.node?.trim() ?? '';
+    return fallback.isEmpty ? null : fallback;
+  }
 
   /// Проверяющий вернул результат на доработку. Статус при этом `closed` —
   /// [comment], [photos] и фактический расход в [sparePartUsage] — это
@@ -86,6 +109,7 @@ class Task {
   }
 
   factory Task.fromJson(Map<String, dynamic> json) {
+    final target = ComponentTarget.fromJson(json['target']);
     return Task(
       comment: _parseComment(json['comment']),
       uuid: json['uuid'] as String,
@@ -125,6 +149,9 @@ class Task {
         {'name': final String name} when name.isNotEmpty => name,
         _ => null,
       },
+      // Пустая строка отличает «в снимке явно всё оборудование» от «снимка не
+      // было» (`null`, откат к шаблону).
+      targetPath: target == null ? null : (target.pathLabel ?? ''),
     );
   }
 
@@ -191,6 +218,14 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       equipmentName = null;
     }
+    // Снимок цели осмотра (`targetPath`) — последним, через try/catch для
+    // совместимости с кэшем прошлых версий.
+    String? targetPath;
+    try {
+      targetPath = reader.read() as String?;
+    } catch (_) {
+      targetPath = null;
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -206,6 +241,7 @@ class TaskAdapter extends TypeAdapter<Task> {
       access: access,
       deadlineAt: deadlineAt,
       equipmentName: equipmentName,
+      targetPath: targetPath,
     );
   }
 
@@ -232,5 +268,6 @@ class TaskAdapter extends TypeAdapter<Task> {
     // Срок — ещё дальше в конец, по тому же правилу.
     writer.write(obj.deadlineAt);
     writer.write(obj.equipmentName);
+    writer.write(obj.targetPath);
   }
 }

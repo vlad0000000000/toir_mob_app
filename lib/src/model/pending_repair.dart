@@ -108,6 +108,24 @@ class PendingRepair implements QueueOwned {
   @override
   String? ownerServer;
 
+  /// UUID выбранного компонента оборудования (`component_uuid`, бэкенд
+  /// `f4ed865`). `null` — ремонт на всё оборудование либо черновик прошлой
+  /// версии. Задаётся один раз при создании и входит в [localId].
+  final String? componentUuid;
+
+  /// Путь выбранного компонента строкой (`'Блок › Узел'`) — для показа в
+  /// списке и карточке черновика. На сервер не уходит.
+  final String? componentPath;
+
+  /// Вид отказа при создании черновика (код из [RepairConflictKind.code]).
+  /// Нужен, чтобы карточка отличала окончательные отказы вроде
+  /// `component_unavailable` без разбора русского текста ошибки.
+  final String? conflictKind;
+
+  /// Тип выбранного компонента (`'block'` или `'node'`) — для иконки в
+  /// карточке черновика. На сервер не уходит и в [localId] не входит.
+  final String? componentKind;
+
   PendingRepair({
     required this.localId,
     required this.equipmentUuid,
@@ -130,6 +148,10 @@ class PendingRepair implements QueueOwned {
     this.schedule = false,
     this.ownerUuid,
     this.ownerServer,
+    this.componentUuid,
+    this.componentPath,
+    this.conflictKind,
+    this.componentKind,
   });
 
   /// Тело создания уже зафиксировано — создание отправлялось.
@@ -185,6 +207,10 @@ class PendingRepair implements QueueOwned {
         schedule: schedule,
         ownerUuid: ownerUuid,
         ownerServer: ownerServer,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        conflictKind: conflictKind,
+        componentKind: componentKind,
       );
 
   /// Новый черновик: ключ идемпотентности выводим из содержимого плюс момента
@@ -199,8 +225,27 @@ class PendingRepair implements QueueOwned {
     String comment = '',
     List<RepairNormItem> normItems = const [],
     bool schedule = false,
+    String? componentUuid,
+    String? componentPath,
+    String? componentKind,
   }) {
     final createdAt = DateTime.now();
+    final normalizedComponentUuid =
+        componentUuid != null && componentUuid.isNotEmpty
+            ? componentUuid
+            : null;
+    final normalizedComponentPath =
+        normalizedComponentUuid != null &&
+                componentPath != null &&
+                componentPath.isNotEmpty
+            ? componentPath
+            : null;
+    final normalizedComponentKind =
+        normalizedComponentUuid != null &&
+                componentKind != null &&
+                componentKind.isNotEmpty
+            ? componentKind
+            : null;
     final localId = GlobalState.digest(jsonEncode({
       'equipment_uuid': equipmentUuid,
       'started_at': startedAt.toUtc().toIso8601String(),
@@ -211,6 +256,10 @@ class PendingRepair implements QueueOwned {
       // под ключом, и запрос с тем же ключом, но другим флагом получил бы
       // 409. Только при `true` — ключ обычного ремонта прежний.
       if (schedule) 'schedule': true,
+      // То же для компонента: только когда задан — ключ ремонта на всё
+      // оборудование остаётся прежним.
+      if (normalizedComponentUuid != null)
+        'component_uuid': normalizedComponentUuid,
     }));
     return PendingRepair(
       localId: localId,
@@ -223,6 +272,9 @@ class PendingRepair implements QueueOwned {
       comment: comment,
       normItems: normItems,
       schedule: schedule,
+      componentUuid: normalizedComponentUuid,
+      componentPath: normalizedComponentPath,
+      componentKind: normalizedComponentKind,
     );
   }
 
@@ -261,6 +313,58 @@ class PendingRepair implements QueueOwned {
       // приняла черновик за наполовину загруженный и не сказала «расход не
       // загружен» про то, что обходчик сам минуту назад и заполнил.
       detailsLoaded: true,
+      targetPath: componentPath,
+      targetKind: componentKind,
+    );
+  }
+
+  /// Тот же черновик, но без привязки к компоненту — на всё оборудование.
+  ///
+  /// Нужен для выхода из окончательного отказа (`409 inactive_component` /
+  /// `422 invalid_component`): выдаёт новый [localId] (ключ создания уже
+  /// другой, без `component_uuid`), сбрасывает отказ и зафиксированное тело
+  /// создания, но сохраняет комментарий, расход, норму, дату начала, флаг
+  /// «запланировать», снимки и владельца.
+  PendingRepair withoutComponent() {
+    final now = DateTime.now();
+    final nextCreatedAt =
+        now.millisecondsSinceEpoch == createdAt.millisecondsSinceEpoch
+            ? createdAt.add(const Duration(milliseconds: 1))
+            : now;
+    final nextLocalId = GlobalState.digest(jsonEncode({
+      'equipment_uuid': equipmentUuid,
+      'started_at': startedAt.toUtc().toIso8601String(),
+      'consumption_norm_uuid': consumptionNormUuid,
+      'comment': comment,
+      'created_at': nextCreatedAt.millisecondsSinceEpoch,
+      if (schedule) 'schedule': true,
+    }));
+    return PendingRepair(
+      localId: nextLocalId,
+      equipmentUuid: equipmentUuid,
+      equipmentName: equipmentName,
+      startedAt: startedAt,
+      createdAt: nextCreatedAt,
+      consumptionNormUuid: consumptionNormUuid,
+      consumptionNormName: consumptionNormName,
+      comment: comment,
+      consumptions: List<RepairConsumption>.from(consumptions),
+      attempts: 0,
+      lastError: null,
+      conflictRepairUuid: null,
+      conflictKind: null,
+      serverUuid: null,
+      photoPaths: List<String>.from(photoPaths),
+      submitForReview: submitForReview,
+      normItems: List<RepairNormItem>.from(normItems),
+      createComment: null,
+      createNormUuid: null,
+      schedule: schedule,
+      ownerUuid: ownerUuid,
+      ownerServer: ownerServer,
+      componentUuid: null,
+      componentPath: null,
+      componentKind: null,
     );
   }
 
@@ -302,15 +406,21 @@ class PendingRepair implements QueueOwned {
       schedule: schedule,
       ownerUuid: ownerUuid,
       ownerServer: ownerServer,
+      componentUuid: componentUuid,
+      componentPath: componentPath,
+      conflictKind: conflictKind,
+      componentKind: componentKind,
     );
   }
 
   /// Сервер ответил и отказал. Причина — по-русски, [conflictRepairUuid] —
   /// ремонт, занявший оборудование, если его удалось найти (иначе `null`,
-  /// и прежнее значение сюда тянуть нельзя: оно от другого отказа).
+  /// и прежнее значение сюда тянуть нельзя: оно от другого отказа),
+  /// [conflictKind] — машинный код вида отказа из [RepairConflictKind.code].
   PendingRepair markRejected({
     required String reason,
     String? conflictRepairUuid,
+    String? conflictKind,
   }) {
     return PendingRepair(
       localId: localId,
@@ -334,6 +444,10 @@ class PendingRepair implements QueueOwned {
       schedule: schedule,
       ownerUuid: ownerUuid,
       ownerServer: ownerServer,
+      componentUuid: componentUuid,
+      componentPath: componentPath,
+      conflictKind: conflictKind,
+      componentKind: componentKind,
     );
   }
 
@@ -362,6 +476,10 @@ class PendingRepair implements QueueOwned {
       schedule: schedule,
       ownerUuid: ownerUuid,
       ownerServer: ownerServer,
+      componentUuid: componentUuid,
+      componentPath: componentPath,
+      conflictKind: null,
+      componentKind: componentKind,
     );
   }
 }
@@ -413,6 +531,13 @@ class PendingRepairAdapter extends TypeAdapter<PendingRepair> {
     final ownerUuid = _readTrailing<String>(reader);
     // Сервер — у черновиков до привязки очередей к серверу его нет.
     final ownerServer = _readTrailing<String>(reader);
+    // Целевой компонент — у черновиков прошлых версий его нет.
+    final componentUuid = _readTrailing<String>(reader);
+    final componentPath = _readTrailing<String>(reader);
+    // Вид отказа — у черновиков прошлых версий его нет.
+    final conflictKind = _readTrailing<String>(reader);
+    // Тип компонента — у черновиков прошлых версий его нет.
+    final componentKind = _readTrailing<String>(reader);
     return PendingRepair(
       localId: localId,
       equipmentUuid: equipmentUuid,
@@ -435,6 +560,10 @@ class PendingRepairAdapter extends TypeAdapter<PendingRepair> {
       schedule: schedule,
       ownerUuid: ownerUuid,
       ownerServer: ownerServer,
+      componentUuid: componentUuid,
+      componentPath: componentPath,
+      conflictKind: conflictKind,
+      componentKind: componentKind,
     );
   }
 
@@ -472,5 +601,9 @@ class PendingRepairAdapter extends TypeAdapter<PendingRepair> {
     writer.write(obj.schedule);
     writer.write(obj.ownerUuid);
     writer.write(obj.ownerServer);
+    writer.write(obj.componentUuid);
+    writer.write(obj.componentPath);
+    writer.write(obj.conflictKind);
+    writer.write(obj.componentKind);
   }
 }

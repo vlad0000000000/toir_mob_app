@@ -294,6 +294,7 @@ class DataProvider {
   final GenerationPass<void> _usageSync = GenerationPass<void>();
   final GenerationPass<void> _scanSync = GenerationPass<void>();
   final GenerationPass<void> _periodicTaskSync = GenerationPass<void>();
+  final GenerationPass<int> _pendingRepairsSync = GenerationPass<int>();
 
   /// Поколение для проходов очередей отправки — одно на всё время жизни:
   /// очереди к аккаунту не привязаны, и присоединяться к идущему проходу
@@ -339,7 +340,6 @@ class DataProvider {
     return committed;
   }
 
-  bool _isSyncingPendingRepairs = false;
   bool _isSyncingRepairUpdates = false;
 
   /// Ключ кэша актуальных ППР в `stringBox`.
