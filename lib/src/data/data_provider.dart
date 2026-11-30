@@ -2542,6 +2542,36 @@ class DataProvider {
   Future<void> markTypicalProblemsWriteFinished() =>
       stringBox.delete(_typicalProblemsWriteKey);
 
+  /// Справочники, в которых при открытии не хватило записей (`openCacheBox`
+  /// выбросил нечитаемые или пересоздал бокс), — к полной синхронизации.
+  ///
+  /// Иначе выброшенное не вернулось бы: инкрементальные справочники попросили
+  /// бы только «что изменилось с тех пор», а условные — получили бы 304 на
+  /// сохранённый ETag. Отметка незавершённой записи — тот же сигнал, что
+  /// оставляет оборванная перезапись, и синхронизация уже умеет на него
+  /// отвечать полным проходом.
+  ///
+  /// Задачи, ремонты, нормы, компания и сессия синхронизируются целиком на
+  /// каждом проходе — им отметка не нужна.
+  Future<void> resyncRecoveredCacheBoxes(Iterable<String> boxNames) async {
+    for (final name in boxNames) {
+      switch (name) {
+        case 'inventory':
+          await markEquipmentWriteStarted();
+        case 'typical_problems':
+          await markTypicalProblemsWriteStarted();
+        case 'spare_parts':
+          await markSparePartsWriteStarted();
+        case 'equipment_states':
+          await stringBox.delete(equipmentStatesEtagKey);
+        case 'usage_units':
+          await stringBox.delete(usageUnitTypesEtagKey);
+        case 'periodicity_rules':
+          await stringBox.delete(periodicityRulesEtagKey);
+      }
+    }
+  }
+
   /// Граница последнего согласованного окна для ремонтов.
   ///
   /// В памяти, а не в Hive: окно не сообщает о переназначении ремонта другому

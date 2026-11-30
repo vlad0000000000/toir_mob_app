@@ -65,6 +65,7 @@ import '../../src/widgets/session_expired_strip.dart';
 import 'global_state.dart';
 import 'src/app_lifecycle/app_lifecycle.dart';
 import 'src/data/access_session.dart';
+import 'src/data/cache_box_opener.dart';
 import 'src/data/data_provider.dart';
 import 'src/data/hive_storage_location.dart';
 import 'src/data/session_server.dart';
@@ -77,28 +78,27 @@ import 'src/login/sign_out.dart';
 import 'src/model/session.dart';
 import 'src/model/user.dart';
 
-/// Открывает бокс-кэш, а если он не читается — пересоздаёт.
+/// Справочники, в которых при открытии не хватило записей (выброшены
+/// нечитаемые или бокс пересоздан): их следующая синхронизация должна быть
+/// полной ([DataProvider.resyncRecoveredCacheBoxes]).
+final Set<String> _recoveredCacheBoxes = {};
+
+/// Открывает бокс-кэш, а если он не читается — сохраняет читаемые записи
+/// ([openCacheBox]).
 ///
-/// `Hive.openBox` разбирает **все** записи сразу, и одна нечитаемая роняет
-/// открытие целиком. Здесь это не просто ошибка: `main()` на этом `await`
-/// никогда не завершится, приложение навсегда останется на заставке, и
-/// починить это можно только переустановкой — то есть потеряв заодно
-/// неотправленные осмотры. Так и вышло, когда в адаптер вложенного
-/// `PeriodicTask` дописали поле.
+/// Без этого `main()` на нечитаемом боксе никогда не завершился бы:
+/// приложение навсегда осталось бы на заставке, и починить это можно было
+/// бы только переустановкой — то есть потеряв заодно неотправленные осмотры.
+/// Так и вышло, когда в адаптер вложенного `PeriodicTask` дописали поле.
 ///
 /// Годится **только** для боксов, содержимое которых целиком приходит с
-/// сервера: потерять их не страшно, следующая синхронизация нальёт заново.
-/// Очереди отправки (`scans`, `pending_*`, `repairs` в работе) и данные входа
-/// открываются как раньше — молча стереть неотправленное нельзя, такой сбой
-/// обязан быть заметным.
+/// сервера. Очереди отправки (`scans`, `pending_*`) и данные входа
+/// открываются обычным `Hive.openBox` — молча выбросить неотправленное
+/// нельзя, такой сбой обязан быть заметным.
 Future<Box<T>> _openCacheBox<T>(String name) async {
-  try {
-    return await Hive.openBox<T>(name);
-  } catch (error) {
-    debugPrint('[Hive] бокс "$name" не читается ($error) — пересоздаём');
-    await Hive.deleteBoxFromDisk(name);
-    return await Hive.openBox<T>(name);
-  }
+  final result = await openCacheBox<T>(name);
+  if (result.lostRecords) _recoveredCacheBoxes.add(name);
+  return result.box;
 }
 
 Future<void> main() async {
@@ -211,6 +211,11 @@ Future<void> main() async {
           await Hive.openBox<PeriodicTaskRequest>('periodic_tasks'),
       periodicTaskPendingBox:
           await Hive.openBox<PeriodicTaskRequest>('pending_periodic_tasks'));
+
+  // Справочникам, из которых при открытии выброшены нечитаемые записи, —
+  // полный проход при следующей синхронизации: дельта «что изменилось с тех
+  // пор» выброшенные записи не вернула бы.
+  await dataProvider.resyncRecoveredCacheBoxes(_recoveredCacheBoxes);
 
   for (var scan in dataProvider.scanPendingBox.values) {
     await dataProvider.scanPendingBox.delete(scan.key());
