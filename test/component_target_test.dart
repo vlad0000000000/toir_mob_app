@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -54,6 +55,32 @@ Map<String, dynamic> _taskJson({
       if (target != null) 'target': target,
       'periodic_task': periodicTask,
     };
+
+/// Адаптер `Task` прошлой версии — до поля `targetComponentUuid`: пишет все
+/// поля, кроме последнего.
+class _LegacyTaskAdapter extends TaskAdapter {
+  @override
+  void write(BinaryWriter writer, Task obj) {
+    writer.write(obj.uuid);
+    writer.write(obj.resultStatus);
+    writer.write(obj.targetType);
+    writer.write(obj.periodicTask);
+    writer.write(obj.equipmentUuid);
+    writer.write(obj.roles);
+    writer.write(obj.responsibleUser);
+    writer.write(obj.comment);
+    writer.write(obj.equipmentFault);
+    writer.write(obj.photos);
+    writer.write(obj.sparePartUsage == null
+        ? null
+        : jsonEncode(obj.sparePartUsage!.toJson()));
+    writer.write(obj.access?.encode());
+    writer.write(obj.deadlineAt);
+    writer.write(obj.equipmentName);
+    writer.write(obj.targetPath);
+    writer.write(obj.periodicTask?.isMaintenance);
+  }
+}
 
 void main() {
   group('ComponentTarget', () {
@@ -228,6 +255,8 @@ void main() {
       expect(task.targetPath, 'Система смазки › Насос 1');
       expect(task.nodeLabel, 'Система смазки › Насос 1');
       expect(task.periodicTask?.node, 'Система смазки › Насос 2');
+      // Ключ раскладки — из того же источника, что и подпись.
+      expect(task.targetComponentUuid, 'cmp-old');
     });
 
     test('явный выбор всего оборудования в осмотре скрывает узел', () {
@@ -251,6 +280,7 @@ void main() {
 
       expect(task.targetPath, '');
       expect(task.nodeLabel, isNull);
+      expect(task.targetComponentUuid, '');
     });
 
     test('без снимка осмотра откатывается к periodic_task.target, затем к node',
@@ -272,8 +302,11 @@ void main() {
 
       expect(fromPeriodicTarget.targetPath, isNull);
       expect(fromPeriodicTarget.nodeLabel, 'Блок А › Узел 1');
+      expect(fromPeriodicTarget.targetComponentUuid, 'cmp-1');
       expect(fromLegacyNode.targetPath, isNull);
       expect(fromLegacyNode.nodeLabel, 'Старый узел');
+      // Цели нет вовсе — раскладка опирается на подпись.
+      expect(fromLegacyNode.targetComponentUuid, isNull);
     });
   });
 
@@ -366,6 +399,35 @@ void main() {
 
       expect(storedWhole.targetPath, '');
       expect(storedWhole.nodeLabel, isNull);
+
+      expect(storedComponent.targetComponentUuid, 'cmp-1');
+      expect(storedWhole.targetComponentUuid, '');
+    });
+
+    test('запись прошлой версии без uuid компонента читается', () async {
+      // Пишем запись так, как писала прошлая версия адаптера: без последнего
+      // поля. Сырой бокс хранит её как есть, а читаем уже текущим адаптером.
+      final task = Task.fromJson(_taskJson(
+        target: {
+          'kind': 'node',
+          'equipment_uuid': 'eq-1',
+          'component_uuid': 'cmp-1',
+          'path': ['Блок', 'Узел'],
+        },
+        periodicTask: _periodicTaskJson(node: ''),
+      ));
+      Hive.registerAdapter(_LegacyTaskAdapter(), override: true);
+      final legacyBox = await Hive.openBox<Task>('tasks_legacy');
+      await legacyBox.put(task.uuid, task);
+      await legacyBox.close();
+      Hive.registerAdapter(TaskAdapter(), override: true);
+
+      final reopened = await Hive.openBox<Task>('tasks_legacy');
+      final stored = reopened.get(task.uuid)!;
+      await reopened.close();
+
+      expect(stored.targetPath, 'Блок › Узел');
+      expect(stored.targetComponentUuid, isNull);
     });
   });
 }

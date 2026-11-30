@@ -53,6 +53,16 @@ class Task {
   ///   прошлой версии), тогда используется откат на [periodicTask.node].
   final String? targetPath;
 
+  /// UUID целевого компонента — ключ раскладки задач оборудования по
+  /// компонентам (`tasks/task_layout.dart`). Источник тот же, что у
+  /// подписи [nodeLabel]: снимок экземпляра (`target`), без него — шаблон
+  /// (`periodic_task.target`).
+  /// - uuid — задача на компонент;
+  /// - `''` — цель известна и это всё оборудование;
+  /// - `null` — цели нет вовсе (старый сервер или запись кэша прошлой
+  ///   версии): раскладка опирается на подпись [nodeLabel].
+  final String? targetComponentUuid;
+
   Task({
     required this.uuid,
     required this.resultStatus,
@@ -69,7 +79,22 @@ class Task {
     this.deadlineAt,
     this.equipmentName,
     this.targetPath,
+    this.targetComponentUuid,
   });
+
+  /// [targetComponentUuid] из ответа сервера: снимок экземпляра важнее
+  /// шаблона, как и у подписи [nodeLabel].
+  static String? _targetComponentUuidOf(
+    ComponentTarget? instanceTarget,
+    Object? periodicTaskJson,
+  ) {
+    final target = instanceTarget ??
+        (periodicTaskJson is Map
+            ? ComponentTarget.fromJson(periodicTaskJson['target'])
+            : null);
+    if (target == null) return null;
+    return target.isComponent ? target.componentUuid! : '';
+  }
 
   /// Подпись целевого узла/компонента для показа и поиска: приоритет у
   /// замороженного снимка осмотра ([targetPath]), при его отсутствии (`null`)
@@ -152,6 +177,8 @@ class Task {
       // Пустая строка отличает «в снимке явно всё оборудование» от «снимка не
       // было» (`null`, откат к шаблону).
       targetPath: target == null ? null : (target.pathLabel ?? ''),
+      targetComponentUuid:
+          _targetComponentUuidOf(target, json['periodic_task']),
     );
   }
 
@@ -239,6 +266,14 @@ class TaskAdapter extends TypeAdapter<Task> {
     if (periodicTask is PeriodicTask && isMaintenance != null) {
       periodicTask = periodicTask.withMaintenance(isMaintenance);
     }
+    // UUID целевого компонента — в самом конце, по тому же правилу: у
+    // записей прошлых версий его нет, раскладка тогда опирается на подпись.
+    String? targetComponentUuid;
+    try {
+      targetComponentUuid = reader.read() as String?;
+    } catch (_) {
+      targetComponentUuid = null;
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -255,6 +290,7 @@ class TaskAdapter extends TypeAdapter<Task> {
       deadlineAt: deadlineAt,
       equipmentName: equipmentName,
       targetPath: targetPath,
+      targetComponentUuid: targetComponentUuid,
     );
   }
 
@@ -283,5 +319,6 @@ class TaskAdapter extends TypeAdapter<Task> {
     writer.write(obj.equipmentName);
     writer.write(obj.targetPath);
     writer.write(obj.periodicTask?.isMaintenance);
+    writer.write(obj.targetComponentUuid);
   }
 }

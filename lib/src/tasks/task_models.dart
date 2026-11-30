@@ -1,11 +1,14 @@
 import '../../src/model/inventory_record.dart';
 import '../../src/model/task.dart';
+import 'task_layout.dart';
 
 class Equipment {
-  final List<Checklist> checklists;
+  /// Задачи оборудования: сверху группы на всё оборудование, ниже секции
+  /// компонентов ([buildTaskLayout]).
+  final TaskLayout layout;
   final InventoryRecord machine;
 
-  Equipment(this.machine, this.checklists);
+  Equipment(this.machine, this.layout);
 }
 
 class Checklist {

@@ -11,6 +11,7 @@ import '../design/app_theme.dart';
 import '../utils/search_text.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/filter_sheet.dart';
+import 'task_layout.dart';
 import 'task_models.dart';
 import 'equipment_detail_controller.dart';
 import 'periodic_task_card.dart';
@@ -161,7 +162,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
   /// периодичности, которых у оборудования нет, не показываем: они всегда
   /// давали бы «Ничего не найдено».
   Map<String, String> get _groupOptions => {
-        for (final checklist in equipment.checklists)
+        for (final checklist in equipment.layout.allChecklists)
           _filterKeyOf(checklist.period): _filterKeyOf(checklist.period),
       };
 
@@ -181,13 +182,21 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     return false;
   }
 
-  /// Группы после поиска и фильтра: только с найденными задачами, счётчик —
-  /// по найденным. Одна функция и для экрана, и для «Показать N задач».
-  List<Checklist> _filteredChecklists(Set<String> groups, String query) {
-    final normalized = normalizeSearchText(query);
-    if (groups.isEmpty && normalized.isEmpty) return equipment.checklists;
+  /// Ключ свёрнутости секции компонента среди найденного — отдельно от
+  /// групп верха, чтобы имя периодичности не совпало с uuid компонента.
+  static String _sectionExpandKey(ComponentSection section) =>
+      'component:${section.key}';
+
+  /// Группы [checklists] после поиска и фильтра: только с найденными
+  /// задачами. [expandedOf] — раскрыта ли найденная группа.
+  List<Checklist> _filterChecklists(
+    List<Checklist> checklists,
+    Set<String> groups,
+    String normalized,
+    bool Function(Checklist checklist) expandedOf,
+  ) {
     final result = <Checklist>[];
-    for (final checklist in equipment.checklists) {
+    for (final checklist in checklists) {
       if (groups.isNotEmpty &&
           !groups.contains(_filterKeyOf(checklist.period))) {
         continue;
@@ -200,10 +209,44 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
       result.add(Checklist(
         checklist.period,
         tasks,
-        isExpanded: _filteredExpanded[checklist.period] ?? true,
+        isExpanded: expandedOf(checklist),
       ));
     }
     return result;
+  }
+
+  /// Раскладка после поиска и фильтра: группы и секции компонентов — только
+  /// с найденными задачами, счётчики — по найденным, найденное раскрыто.
+  /// Одна функция и для экрана, и для «Показать N задач».
+  TaskLayout _filteredLayout(Set<String> groups, String query) {
+    final normalized = normalizeSearchText(query);
+    final layout = equipment.layout;
+    if (groups.isEmpty && normalized.isEmpty) return layout;
+    final sections = <ComponentSection>[];
+    for (final section in layout.components) {
+      final checklists = _filterChecklists(
+        section.checklists,
+        groups,
+        normalized,
+        (_) => true,
+      );
+      if (checklists.isEmpty) continue;
+      sections.add(ComponentSection(
+        section.key,
+        section.label,
+        checklists,
+        isExpanded: _filteredExpanded[_sectionExpandKey(section)] ?? true,
+      ));
+    }
+    return TaskLayout(
+      _filterChecklists(
+        layout.top,
+        groups,
+        normalized,
+        (checklist) => _filteredExpanded[checklist.period] ?? true,
+      ),
+      sections,
+    );
   }
 
   /// Применяет набранный текст, не дожидаясь паузы. Перед открытием листа:
@@ -224,7 +267,8 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
       builder: (_) => _TaskFilterSheet(
         options: _groupOptions,
         initial: _groups,
-        countFor: (groups) => _filteredChecklists(groups, _query)
+        countFor: (groups) => _filteredLayout(groups, _query)
+            .allChecklists
             .fold(0, (sum, checklist) => sum + checklist.tasks.length),
       ),
     );
@@ -234,49 +278,210 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
 
   void _resetFilters() => setState(() => _groups = const {});
 
+  /// Группа задачи: доработка, ППР, назначенная или периодичность.
+  static String _groupNameOf(Task task) {
+    final ppr = GlobalState.dataProvider.pprForTask(task);
+    if (task.isReturnedForRework) {
+      // Возвращённая на доработку — своей группой, независимо от ППР и
+      // периодичности: она уже выполнялась, и ждут её исправления.
+      return ReworkStrings.group;
+    }
+    if (ppr != null) {
+      // Осмотр входит в состав актуального ППР — выносим его в отдельную
+      // группу вне зависимости от статуса. У ППР может не быть названия,
+      // тогда группа называется просто «ППР».
+      return ppr.groupTitle;
+    }
+    if (task.resultStatus == 'open') return TaskFilterStrings.assignedGroup;
+    return task.periodicTask!.periodicityRuleDisplay;
+  }
+
+  /// Группы, которые остаются наверху целиком, а не делятся по компонентам:
+  /// это срочная или особая работа, её не прячут внутрь секций.
+  static bool _isCrossComponent(String group) =>
+      group == ReworkStrings.group ||
+      group == TaskFilterStrings.assignedGroup ||
+      group.startsWith(kPprGroupName);
+
+  static int _compareGroups(String a, String b) {
+    final byOrder = _periodOrder(a).compareTo(_periodOrder(b));
+    if (byOrder != 0) return byOrder;
+    return a.compareTo(b);
+  }
+
   Equipment createEquipment(InventoryRecord machine) {
-    List<Task> tasks =
-        GlobalState.dataProvider.getTasksForMachine(machine.uuid);
-    Map<String, List<Task>> byPeriod = {};
-    for (var task in tasks) {
-      var periodName = '';
-      final periodicTask = task.periodicTask;
-      final ppr = GlobalState.dataProvider.pprForTask(task);
-      if (task.isReturnedForRework) {
-        // Возвращённая на доработку — своей группой, независимо от ППР и
-        // периодичности: она уже выполнялась, и ждут её исправления.
-        periodName = ReworkStrings.group;
-      } else if (ppr != null) {
-        // Осмотр входит в состав актуального ППР — выносим его в отдельную
-        // группу вне зависимости от статуса. У ППР может не быть названия,
-        // тогда группа называется просто «ППР».
-        periodName = ppr.groupTitle;
-      } else if (task.resultStatus == 'open') {
-        periodName = 'Назначенные задачи';
-      } else {
-        periodName = periodicTask!.periodicityRuleDisplay;
-      }
-      if (periodName.length == 0) {
-        continue;
-      }
-      if (!byPeriod.containsKey(periodName)) {
-        byPeriod[periodName] = [];
-      }
-      byPeriod[periodName]!.add(task);
-    }
-    List<Checklist> checklists = [];
-    for (var periodName in byPeriod.keys) {
-      checklists.add(Checklist(
-        periodName,
-        byPeriod[periodName]!..sort(compareTasksByDeadline),
-      ));
-    }
-    checklists.sort((a, b) {
-      final byOrder = _periodOrder(a.period).compareTo(_periodOrder(b.period));
-      if (byOrder != 0) return byOrder;
-      return a.period.compareTo(b.period);
-    });
-    return Equipment(machine, checklists);
+    final tasks = GlobalState.dataProvider.getTasksForMachine(machine.uuid);
+    return Equipment(
+      machine,
+      buildTaskLayout(
+        tasks,
+        groupNameOf: _groupNameOf,
+        isCrossComponent: _isCrossComponent,
+        compareGroups: _compareGroups,
+        compareTasks: compareTasksByDeadline,
+      ),
+    );
+  }
+
+  /// Число задач — серой пилюлей справа в заголовке группы или секции.
+  Widget _countChip(int count) {
+    final tt = Theme.of(context).textTheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(AppConstants.radiusFull),
+      ),
+      child: Text(
+        '$count',
+        style: tt.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+
+  /// Раскрывающаяся карточка группы верха: цветная полоса периодичности,
+  /// название, число задач.
+  Widget _buildChecklistCard(Checklist checklist, bool filtering) {
+    final tt = Theme.of(context).textTheme;
+    return Card(
+      margin: const EdgeInsets.symmetric(
+          horizontal: AppConstants.spacingMD,
+          vertical: AppConstants.spacingSM / 2 + 2),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            child: Container(
+              width: 4,
+              color: periodColorFor(checklist.period),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: ExpansionTile(
+              // Ключ меняется при включении и снятии поиска: найденные
+              // группы открываются раскрытыми, а после очистки поиска
+              // возвращается прежняя свёрнутость.
+              key: ValueKey('${checklist.period}|$filtering'),
+              initiallyExpanded: checklist.isExpanded,
+              shape: const Border(),
+              collapsedShape: const Border(),
+              tilePadding: const EdgeInsets.symmetric(
+                  horizontal: AppConstants.spacingMD),
+              title: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      checklist.period,
+                      style: tt.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  _countChip(checklist.tasks.length),
+                ],
+              ),
+              trailing: AnimatedRotation(
+                turns: checklist.isExpanded ? 0.5 : 0,
+                duration: const Duration(milliseconds: 180),
+                child: const Icon(Icons.expand_more_rounded),
+              ),
+              childrenPadding: const EdgeInsets.only(
+                left: AppConstants.spacingMD,
+                right: AppConstants.spacingMD,
+                bottom: AppConstants.spacingMD,
+              ),
+              // Наверху задача без секции компонента — путь пишем у неё
+              // самой (доработка, ППР, назначенные бывают и на компоненте).
+              children: [
+                for (final task in checklist.tasks)
+                  _buildTaskItem(task, showComponent: true),
+              ],
+              onExpansionChanged: (expanded) {
+                setState(() {
+                  checklist.isExpanded = expanded;
+                  // Отобранные группы — копии, пересоздаются на каждом
+                  // кадре: свёрнутость храним отдельно.
+                  if (filtering) {
+                    _filteredExpanded[checklist.period] = expanded;
+                  }
+                });
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Секция компонента: раскрывается одним нажатием, внутри — группы по
+  /// периодичности заголовками, без второго уровня раскрытия (решение
+  /// 30.11.2026: «не делать, чтобы много кликать»).
+  Widget _buildComponentSection(ComponentSection section, bool filtering) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final label = section.label.isEmpty
+        ? TaskFilterStrings.componentUnnamed
+        : section.label;
+    return Card(
+      margin: const EdgeInsets.symmetric(
+          horizontal: AppConstants.spacingMD,
+          vertical: AppConstants.spacingSM / 2 + 2),
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        key: ValueKey('component:${section.key}|$filtering'),
+        initiallyExpanded: section.isExpanded,
+        shape: const Border(),
+        collapsedShape: const Border(),
+        tilePadding:
+            const EdgeInsets.symmetric(horizontal: AppConstants.spacingMD),
+        leading: Icon(Icons.account_tree_outlined, color: cs.primary),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(width: AppConstants.spacingSM),
+            _countChip(section.taskCount),
+          ],
+        ),
+        trailing: AnimatedRotation(
+          turns: section.isExpanded ? 0.5 : 0,
+          duration: const Duration(milliseconds: 180),
+          child: const Icon(Icons.expand_more_rounded),
+        ),
+        childrenPadding: const EdgeInsets.only(
+          left: AppConstants.spacingMD,
+          right: AppConstants.spacingMD,
+          bottom: AppConstants.spacingMD,
+        ),
+        children: [
+          for (final checklist in section.checklists) ...[
+            _PeriodHeader(
+              period: checklist.period,
+              count: checklist.tasks.length,
+            ),
+            ...checklist.tasks.map(_buildTaskItem),
+          ],
+        ],
+        onExpansionChanged: (expanded) {
+          setState(() {
+            section.isExpanded = expanded;
+            if (filtering) {
+              _filteredExpanded[_sectionExpandKey(section)] = expanded;
+            }
+          });
+        },
+      ),
+    );
   }
 
   Widget buildBody(Equipment equipment) {
@@ -284,14 +489,37 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     // Поиск и фильтр сняты — забываем, что сворачивали среди найденного:
     // следующий поиск снова покажет найденное раскрытым.
     if (!filtering) _filteredExpanded.clear();
-    final checklists =
-        filtering ? _filteredChecklists(_groups, _query) : equipment.checklists;
+    final layout =
+        filtering ? _filteredLayout(_groups, _query) : equipment.layout;
+    final nothingFound = layout.top.isEmpty && layout.components.isEmpty;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
 
-    Widget list = ListView.builder(
-      itemCount: checklists.length + (widget.isModal ? 1 : 0),
-      itemBuilder: (context, index) {
-        if (index == checklists.length) {
-          return Padding(
+    Widget list = ListView(
+      children: [
+        for (final checklist in layout.top)
+          _buildChecklistCard(checklist, filtering),
+        if (layout.components.isNotEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              AppConstants.spacingLG,
+              AppConstants.spacingMD,
+              AppConstants.spacingLG,
+              AppConstants.spacingXS,
+            ),
+            child: Text(
+              TaskFilterStrings.componentsHeader,
+              style: tt.labelLarge?.copyWith(
+                color: cs.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          for (final section in layout.components)
+            _buildComponentSection(section, filtering),
+        ],
+        if (widget.isModal)
+          Padding(
             padding: const EdgeInsets.all(AppConstants.spacingMD),
             child: SizedBox(
               width: double.infinity,
@@ -302,100 +530,13 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
                 label: const Text('Выбрать'),
               ),
             ),
-          );
-        }
-        final checklist = checklists[index];
-
-        final tt = Theme.of(context).textTheme;
-        return Card(
-          margin: const EdgeInsets.symmetric(
-              horizontal: AppConstants.spacingMD,
-              vertical: AppConstants.spacingSM / 2 + 2),
-          clipBehavior: Clip.antiAlias,
-          child: Stack(
-            children: [
-              Positioned(
-                left: 0,
-                top: 0,
-                bottom: 0,
-                child: Container(
-                  width: 4,
-                  color: periodColorFor(checklist.period),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(left: 4),
-                child: ExpansionTile(
-                  // Ключ меняется при включении и снятии поиска: найденные
-                  // группы открываются раскрытыми, а после очистки поиска
-                  // возвращается прежняя свёрнутость.
-                  key: ValueKey('${checklist.period}|$filtering'),
-                  initiallyExpanded: checklist.isExpanded,
-                  shape: const Border(),
-                  collapsedShape: const Border(),
-                  tilePadding: const EdgeInsets.symmetric(
-                      horizontal: AppConstants.spacingMD),
-                  title: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          checklist.period,
-                          style: tt.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .surfaceContainerHighest,
-                          borderRadius:
-                              BorderRadius.circular(AppConstants.radiusFull),
-                        ),
-                        child: Text(
-                          '${checklist.tasks.length}',
-                          style: tt.labelMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  trailing: AnimatedRotation(
-                    turns: checklist.isExpanded ? 0.5 : 0,
-                    duration: const Duration(milliseconds: 180),
-                    child: const Icon(Icons.expand_more_rounded),
-                  ),
-                  childrenPadding: const EdgeInsets.only(
-                    left: AppConstants.spacingMD,
-                    right: AppConstants.spacingMD,
-                    bottom: AppConstants.spacingMD,
-                  ),
-                  children: checklist.tasks.map(_buildTaskItem).toList(),
-                  onExpansionChanged: (expanded) {
-                    setState(() {
-                      checklist.isExpanded = expanded;
-                      // Отобранные группы — копии, пересоздаются на каждом
-                      // кадре: свёрнутость храним отдельно.
-                      if (filtering) {
-                        _filteredExpanded[checklist.period] = expanded;
-                      }
-                    });
-                  },
-                ),
-              ),
-            ],
           ),
-        );
-      },
+      ],
     );
 
     // Поиск ничего не нашёл — вместо списка пустое состояние, название
     // оборудования над ним остаётся.
-    if (filtering && checklists.isEmpty) {
+    if (filtering && nothingFound) {
       list = EmptyState(
         icon: Icons.search_off_rounded,
         title: TaskFilterStrings.nothingFoundTitle,
@@ -410,7 +551,6 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
       );
     }
 
-    final tt = Theme.of(context).textTheme;
     return Column(
       children: [
         if (!widget.isModal)
@@ -495,13 +635,16 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     );
   }
 
-  Widget _buildTaskItem(Task task) {
+  /// [showComponent] — подписать путь компонента под названием: задача лежит
+  /// не в секции своего компонента, а в группе верха.
+  Widget _buildTaskItem(Task task, {bool showComponent = false}) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final isSelected =
         _isSelectionMode && _selectionController.selectedTasks.contains(task);
 
     final scopeLabel = GlobalState.dataProvider.taskScopeLabelFor(task);
+    final componentLabel = showComponent ? task.nodeLabel : null;
     final title = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -513,6 +656,15 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
             color: cs.onSurface,
           ),
         ),
+        if (componentLabel != null) ...[
+          const SizedBox(height: 2),
+          Text(
+            componentLabel,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+          ),
+        ],
         if (scopeLabel != null) ...[
           const SizedBox(height: 2),
           Text(
@@ -618,6 +770,51 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     return Scaffold(
       appBar: MyAppBar.build(context) as AppBar,
       body: body,
+    );
+  }
+}
+
+/// Заголовок группы периодичности внутри секции компонента: та же цветная
+/// метка, что у полосы карточки группы, название и число задач. Не
+/// раскрывается — секция компонента уже раскрыта одним нажатием.
+class _PeriodHeader extends StatelessWidget {
+  const _PeriodHeader({required this.period, required this.count});
+
+  final String period;
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: AppConstants.spacingMD),
+      child: Row(
+        children: [
+          Container(
+            width: 4,
+            height: 18,
+            decoration: BoxDecoration(
+              color: periodColorFor(period) ?? cs.outlineVariant,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          const SizedBox(width: AppConstants.spacingSM),
+          Expanded(
+            child: Text(
+              period,
+              style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+            ),
+          ),
+          Text(
+            '$count',
+            style: tt.labelMedium?.copyWith(
+              color: cs.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

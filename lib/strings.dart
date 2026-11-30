@@ -1488,6 +1488,15 @@ class TaskFilterStrings {
   static const String nothingFoundHint =
       'По этому оборудованию нет задач по вашему запросу. Измените запрос '
       'или сбросьте фильтры.';
+
+  /// Заголовок над секциями компонентов на экране задач оборудования.
+  static const String componentsHeader = 'По компонентам';
+
+  /// Секция компонента, у задач которого нет подписи пути.
+  static const String componentUnnamed = 'Компонент';
+
+  /// Группа назначенных задач — общая для всех компонентов, над секциями.
+  static const String assignedGroup = 'Назначенные задачи';
 }
 
 /// Взятые задачи по оборудованию, удалённому в вебе (`isTaskEquipmentShown`).
