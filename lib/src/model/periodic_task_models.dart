@@ -206,11 +206,12 @@ class PeriodicTask {
   /// опознавало ТО само, по вхождению «Техническое обслуживание» в заголовок,
   /// и переименование задачи в админке эту догадку ломало.
   ///
-  /// **В Hive не сохраняется.** Этот объект вложен в [Task] и пишется в общий
-  /// с ним поток, а значит дописать поле в конец адаптера нельзя: лишний
-  /// `read()` съел бы следующее поле родителя. Поэтому у задачи, прочитанной
-  /// из кэша, флаг всегда `false` — до первой синхронизации работает разбор по
-  /// заголовку, оставленный запасным в `DataProvider.addScan`.
+  /// **В [PeriodicTaskAdapter] (typeId = 11) не пишется**, потому что этот
+  /// объект вложен в [Task] и делит с ним бинарный поток: дописать поле в
+  /// конец вложенного адаптера нельзя (лишний `read()` съел бы следующее поле
+  /// родителя). Вместо этого флаг сохраняется отдельным trailing-полем в конце
+  /// верхнеуровневого `TaskAdapter` и восстанавливается через
+  /// [withMaintenance] при чтении из Hive.
   final bool isMaintenance;
 
   PeriodicTask({
@@ -231,6 +232,29 @@ class PeriodicTask {
     this.photos = const [],
     this.isMaintenance = false,
   });
+
+  /// Возвращает копию с восстановленным флагом [isMaintenance] из
+  /// верхнеуровневого поля `TaskAdapter`.
+  PeriodicTask withMaintenance(bool value) => isMaintenance == value
+      ? this
+      : PeriodicTask(
+          id: id,
+          uuid: uuid,
+          equipment: equipment,
+          node: node,
+          title: title,
+          description: description,
+          periodicityRule: periodicityRule,
+          periodicityRuleDisplay: periodicityRuleDisplay,
+          customRoles: customRoles,
+          nextDueAt: nextDueAt,
+          lastRunAt: lastRunAt,
+          isActive: isActive,
+          createdAt: createdAt,
+          updatedAt: updatedAt,
+          photos: photos,
+          isMaintenance: value,
+        );
 
   factory PeriodicTask.fromJson(Map<String, dynamic> json) {
     // Бэкенд `f4ed865` / `b424d9a` для задач, привязанных к компоненту

@@ -226,6 +226,19 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       targetPath = null;
     }
+    // Признак задачи ТО (`periodicTask.isMaintenance`) — отдельным полем в
+    // самом конце верхнеуровневого `TaskAdapter`: вложенный
+    // `PeriodicTaskAdapter` менять нельзя. У записей прошлых версий (включая
+    // 1.0.61) поля нет — остаётся `null` и запасной разбор по заголовку.
+    bool? isMaintenance;
+    try {
+      isMaintenance = reader.read() as bool?;
+    } catch (_) {
+      isMaintenance = null;
+    }
+    if (periodicTask is PeriodicTask && isMaintenance != null) {
+      periodicTask = periodicTask.withMaintenance(isMaintenance);
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -269,5 +282,6 @@ class TaskAdapter extends TypeAdapter<Task> {
     writer.write(obj.deadlineAt);
     writer.write(obj.equipmentName);
     writer.write(obj.targetPath);
+    writer.write(obj.periodicTask?.isMaintenance);
   }
 }
