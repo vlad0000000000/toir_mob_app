@@ -7,6 +7,7 @@ import 'package:intl/intl.dart';
 
 import '../../global_state.dart';
 import '../../strings.dart';
+import '../data/data_provider.dart';
 import '../design/app_constants.dart';
 import '../exceptions/app_exceptions.dart';
 import '../http/api.dart';
@@ -414,9 +415,9 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       return;
     }
 
-    // POST уже успешен: ошибка записи кэша или удаления временного черновика
-    // не должна возвращать форму к кнопке «Создать». Если временный черновик
-    // не удалось удалить, фоновая очередь повторит `Idempotency-Key` и
+    // POST уже успешен: ошибка записи кэша или завершения временного
+    // черновика не должна возвращать форму к кнопке «Создать». Если черновик
+    // завершить не удалось, фоновая очередь повторит `Idempotency-Key` и
     // идемпотентно завершит его без дубликата.
     try {
       await provider.upsertRepair(
@@ -426,7 +427,13 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       );
     } catch (_) {}
     try {
-      await provider.deletePendingRepair(draft.localId);
+      // Завершаем тем же механизмом, что и фоновая очередь, а не простым
+      // удалением: если черновик всё же успели поменять за время запроса,
+      // остаток уйдёт правкой созданного ремонта, а не сотрётся.
+      await provider.completePendingRepair(
+        draft.copyWith(serverUuid: createdRepair.uuid),
+        serverRepair: createdRepair,
+      );
     } catch (_) {}
     provider.endDirectRepairSubmit(draft.localId);
 

@@ -346,6 +346,31 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // Черновик перечитывать неоткуда — обновляем из очереди и выходим.
     if (_isDraft) {
       if (!mounted) return;
+      // Черновик ещё отправляется прямым `POST` с формы создания: пока ответа
+      // нет, править его нельзя — итог запроса стёр бы такие правки. Ждём и
+      // открываем то, во что он превратился.
+      final draftId = _draftLocalId ?? '';
+      final submitting =
+          GlobalState.dataProvider.directRepairSubmitDone(draftId);
+      if (submitting != null) {
+        // Без карточки: вместо формы — индикатор загрузки, править нечего.
+        setState(() {
+          _isLoading = true;
+          _repair = null;
+        });
+        await submitting;
+        if (!mounted) return;
+        final provider = GlobalState.dataProvider;
+        final serverUuid = provider.completedDraftServerUuid(draftId) ??
+            provider.pendingRepairBox.get(draftId)?.serverUuid;
+        if (serverUuid != null && serverUuid.isNotEmpty) {
+          GoRouter.of(context).pushReplacement(
+            '/repairs/$serverUuid',
+            extra: provider.repairBox.get(serverUuid),
+          );
+          return;
+        }
+      }
       setState(() {
         _isLoading = false;
         _repair = _draftRepair();
@@ -1195,6 +1220,19 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         if (scheduled) _load();
         return;
       }
+      // Сервер отклонил сам снимок (лимит, формат, размер — `400`, `413`,
+      // `422`): как и фоновая очередь, сохраняем кадр с причиной по этому
+      // файлу, а не теряем его. Обходчик увидит отказ на миниатюре и решит,
+      // удалить или заменить.
+      if (bytes != null && isPhotoRejectedByServer(e)) {
+        final reason = _messageOf(e);
+        final path = await RepairPhotoFiles.save(bytes);
+        await _queueUpdate(addPath: path, photoRejectedReason: reason);
+        if (!mounted) return;
+        setState(() => _isPhotoBusy = false);
+        _showSnack(message: reason, ok: false);
+        return;
+      }
       setState(() => _isPhotoBusy = false);
       _showSnack(message: _messageOf(e), ok: false);
       if (e is RepairNotOpenException) _load();
@@ -1458,9 +1496,14 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// плюс ещё не отправленные файлы.
   List<RepairPhotoView> get _photoViews {
     // У черновика снимки только локальные — серверных ещё нет.
+    // Причина отказа — у каждого кадра своя (`photoErrors`): при нескольких
+    // неотправленных снимках обходчик должен видеть, какой заменить.
     final draft = _draft;
     if (draft != null) {
-      return [for (final path in draft.photoPaths) RepairPhotoView.local(path)];
+      return [
+        for (final path in draft.photoPaths)
+          RepairPhotoView.local(path, rejectedReason: draft.photoErrors[path]),
+      ];
     }
     final pending = _pendingPhotos;
     final hidden = pending?.deletedPhotoUuids.toSet() ?? const <String>{};
@@ -1468,7 +1511,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       for (final photo in _repair?.photos ?? const <RepairPhoto>[])
         if (!hidden.contains(photo.uuid)) RepairPhotoView.remote(photo),
       for (final path in pending?.photoPaths ?? const <String>[])
-        RepairPhotoView.local(path),
+        RepairPhotoView.local(
+          path,
+          rejectedReason: pending?.photoErrors[path],
+        ),
     ];
   }
 
@@ -1942,8 +1988,15 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     );
     if (!confirmed || !mounted) return;
     setState(() => _isUnsentBusy = true);
-    await GlobalState.dataProvider.deletePendingRepairUpdate(widget.repairUuid);
+    final deleted = await GlobalState.dataProvider
+        .deletePendingRepairUpdate(widget.repairUuid);
     if (!mounted) return;
+    if (!deleted) {
+      setState(() => _isUnsentBusy = false);
+      _showSnack(message: RepairCardStrings.deleteUnsentIncomplete, ok: false);
+      await _load();
+      return;
+    }
     setState(() {
       _isUnsentBusy = false;
       // Форма — серверная: своё обходчик только что удалил.
@@ -1990,7 +2043,19 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         return;
       }
     } else {
-      await provider.deletePendingRepairUpdate(widget.repairUuid);
+      final deleted = await provider.deletePendingRepairUpdate(
+        widget.repairUuid,
+      );
+      if (!mounted) return;
+      if (!deleted) {
+        setState(() => _isUnsentBusy = false);
+        _showSnack(
+          message: RepairCardStrings.deleteUnsentIncomplete,
+          ok: false,
+        );
+        await _load();
+        return;
+      }
     }
     if (!mounted) return;
     setState(() {
@@ -2984,15 +3049,22 @@ class RepairPhotoView {
   final RepairPhoto? remote;
   final String? localPath;
 
+  /// Почему сервер отклонил именно этот неотправленный снимок
+  /// (`photoErrors` очереди); `null` — не отклонён.
+  final String? rejectedReason;
+
   const RepairPhotoView.remote(RepairPhoto photo)
       : remote = photo,
-        localPath = null;
+        localPath = null,
+        rejectedReason = null;
 
-  const RepairPhotoView.local(String path)
+  const RepairPhotoView.local(String path, {this.rejectedReason})
       : remote = null,
         localPath = path;
 
   bool get isLocal => localPath != null;
+
+  bool get isRejected => rejectedReason != null;
 
   /// Ключ для списков: у серверного — uuid, у локального — путь к файлу.
   String get key => remote?.uuid ?? localPath!;
@@ -3038,32 +3110,76 @@ class _PhotoStrip extends StatelessWidget {
   });
 
   void _openLightbox(BuildContext context, RepairPhotoView photo) {
+    final reason = photo.rejectedReason;
     showDialog<void>(
       context: context,
       barrierColor: Colors.black87,
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.all(AppConstants.spacingMD),
-        child: Stack(
-          alignment: Alignment.topRight,
-          children: [
-            InteractiveViewer(
-              child: photo.image(
-                errorIcon: const Icon(
-                  Icons.broken_image_outlined,
-                  size: 64,
-                  color: Colors.white70,
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        final tt = Theme.of(ctx).textTheme;
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.all(AppConstants.spacingMD),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Stack(
+                  alignment: Alignment.topRight,
+                  children: [
+                    InteractiveViewer(
+                      child: photo.image(
+                        errorIcon: const Icon(
+                          Icons.broken_image_outlined,
+                          size: 64,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon:
+                          const Icon(Icons.close_rounded, color: Colors.white),
+                      tooltip: RepairCardStrings.close,
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
                 ),
               ),
-            ),
-            IconButton(
-              icon: const Icon(Icons.close_rounded, color: Colors.white),
-              tooltip: RepairCardStrings.close,
-              onPressed: () => Navigator.of(ctx).pop(),
-            ),
-          ],
-        ),
-      ),
+              // Почему сервер не принял этот кадр — здесь, а не одной общей
+              // строкой на всю очередь.
+              if (reason != null) ...[
+                const SizedBox(height: AppConstants.spacingSM),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(AppConstants.spacingMD),
+                  decoration: BoxDecoration(
+                    color: cs.errorContainer,
+                    borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        RepairCardStrings.photoRejectedTitle,
+                        style: tt.titleSmall?.copyWith(
+                          color: cs.onErrorContainer,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        reason,
+                        style:
+                            tt.bodyMedium?.copyWith(color: cs.onErrorContainer),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -3197,7 +3313,11 @@ class _PhotoSlot extends StatelessWidget {
             clipBehavior: Clip.antiAlias,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-              side: BorderSide(color: cs.outlineVariant, width: 0.5),
+              // Отклонённый сервером кадр — рамкой в цвет ошибки: среди
+              // нескольких неотправленных видно, какой заменить.
+              side: photo.isRejected
+                  ? BorderSide(color: cs.error, width: 2)
+                  : BorderSide(color: cs.outlineVariant, width: 0.5),
             ),
             child: InkWell(
               onTap: onPreview,
@@ -3213,20 +3333,24 @@ class _PhotoSlot extends StatelessWidget {
         ),
         // Уголок у неотправленного снимка: обходчик должен видеть, что кадр
         // ещё на устройстве, а не на сервере.
+        // Отклонённый — значок ошибки вместо «ждёт отправки»: этот кадр сам
+        // не уйдёт, причина — в просмотре по тапу.
         if (photo.isLocal)
           Positioned(
             left: 4,
             bottom: 4,
             child: Container(
               padding: const EdgeInsets.all(3),
-              decoration: const BoxDecoration(
-                color: Colors.black54,
+              decoration: BoxDecoration(
+                color: photo.isRejected ? cs.error : Colors.black54,
                 shape: BoxShape.circle,
               ),
-              child: const Icon(
-                Icons.cloud_upload_outlined,
+              child: Icon(
+                photo.isRejected
+                    ? Icons.error_outline_rounded
+                    : Icons.cloud_upload_outlined,
                 size: 14,
-                color: Colors.white,
+                color: photo.isRejected ? cs.onError : Colors.white,
               ),
             ),
           ),

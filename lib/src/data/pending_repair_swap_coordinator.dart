@@ -106,24 +106,33 @@ class PendingRepairSwapCoordinator {
   final Map<String, Future<PendingRepair?>> _inFlight = {};
   final Map<String, CompletedDraftInfo> _completedDrafts = {};
   final Set<String> _supersededIds = {};
-  final Set<String> _directSubmittingIds = {};
+  final Map<String, Completer<void>> _directSubmits = {};
 
   /// Помечает [localId] как черновик, который экран создания прямо сейчас
   /// отправляет прямым `POST`. Фоновая очередь пропускает такой черновик до
   /// завершения прямого запроса, но на диске он уже лежит и переживёт
   /// закрытие/падение приложения без дубля `Idempotency-Key`.
   void beginDirectSubmit(String localId) {
-    if (localId.isNotEmpty) _directSubmittingIds.add(localId);
+    if (localId.isEmpty) return;
+    _directSubmits.putIfAbsent(localId, Completer<void>.new);
   }
 
-  /// Снимает пометку прямого `POST` для [localId].
+  /// Снимает пометку прямого `POST` для [localId] и будит тех, кто ждёт его
+  /// окончания ([directSubmitDone]).
   void endDirectSubmit(String localId) {
-    _directSubmittingIds.remove(localId);
+    final done = _directSubmits.remove(localId);
+    if (done != null && !done.isCompleted) done.complete();
   }
 
   /// Отправляется ли [localId] прямо сейчас прямым `POST` с экрана создания.
   bool isDirectSubmitting(String localId) =>
-      _directSubmittingIds.contains(localId);
+      _directSubmits.containsKey(localId);
+
+  /// Завершится, когда закончится прямой `POST` черновика [localId]; `null` —
+  /// прямой отправки сейчас нет. Карточка черновика ждёт его, чтобы правки,
+  /// сделанные во время запроса, не стёр его результат.
+  Future<void>? directSubmitDone(String localId) =>
+      _directSubmits[localId]?.future;
 
   /// Исходный черновик уже заменён версией «на всё оборудование», если в
   /// хранилище лежит его детерминированная замена.

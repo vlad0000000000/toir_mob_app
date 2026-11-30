@@ -258,4 +258,48 @@ void _offlineClassificationTests() {
       }
     });
   });
+
+  group('isPhotoRejectedByServer', () {
+    test('окончательный отказ по самому снимку — 400, 413, 422', () {
+      for (final status in [400, 413, 422]) {
+        expect(
+          isPhotoRejectedByServer(ServerFailureException(status, 'x')),
+          isTrue,
+          reason: '$status',
+        );
+      }
+    });
+
+    test('временный сбой — не отказ: снимок повторится', () {
+      for (final status in [500, 502, 503, 408, 429]) {
+        expect(
+          isPhotoRejectedByServer(ServerFailureException(status, 'x')),
+          isFalse,
+          reason: '$status',
+        );
+      }
+      expect(
+        isPhotoRejectedByServer(const SocketException('offline')),
+        isFalse,
+      );
+    });
+
+    test('отказы не про файл разбирает вызывающий', () {
+      expect(
+        isPhotoRejectedByServer(
+          RepairNotOpenException(409, 'x', 'under_review'),
+        ),
+        isFalse,
+      );
+      expect(
+        isPhotoRejectedByServer(AccessDeniedException(403, 'forbidden', 'x')),
+        isFalse,
+      );
+      expect(isPhotoRejectedByServer(WorkBlockedException('x')), isFalse);
+      expect(
+        isPhotoRejectedByServer(StaleRevisionException('x', const {}, '"e"')),
+        isFalse,
+      );
+    });
+  });
 }

@@ -378,6 +378,31 @@ void main() {
       expect(swapCalled, isFalse);
       expect(syncCalled, isFalse);
     });
+
+    test(
+      'прямой POST: карточка может дождаться его окончания',
+      () async {
+        final coordinator = PendingRepairSwapCoordinator();
+        expect(coordinator.directSubmitDone('draft-1'), isNull);
+
+        coordinator.beginDirectSubmit('draft-1');
+        expect(coordinator.isDirectSubmitting('draft-1'), isTrue);
+        final done = coordinator.directSubmitDone('draft-1');
+        expect(done, isNotNull);
+        var finished = false;
+        unawaited(done!.then((_) => finished = true));
+        await Future<void>.delayed(Duration.zero);
+        expect(finished, isFalse);
+
+        coordinator.endDirectSubmit('draft-1');
+        await done;
+        expect(finished, isTrue);
+        expect(coordinator.isDirectSubmitting('draft-1'), isFalse);
+        expect(coordinator.directSubmitDone('draft-1'), isNull);
+        // Повторное снятие без пометки ничего не ломает.
+        coordinator.endDirectSubmit('draft-1');
+      },
+    );
   });
 
   group('DataProvider pending repair coordination', () {
@@ -611,6 +636,82 @@ void main() {
         expect(queuedUpdate.photoPaths, ['/tmp/late.jpg']);
         expect(queuedUpdate.ownerUuid, user.uuid);
         expect(queuedUpdate.ownerServer, testServer);
+      },
+    );
+
+    PendingRepairUpdate handoffUpdate({
+      required String sourceDraftLocalId,
+      List<String> photoPaths = const [],
+    }) =>
+        PendingRepairUpdate(
+          repairUuid: 'srv-del',
+          repairId: 7,
+          equipmentName: 'Компрессор',
+          baseStatus: RepairStatuses.open,
+          createdAt: DateTime(2026, 11, 30, 10),
+          comment: 'Перенесённая правка',
+          photoPaths: photoPaths,
+          ownerUuid: 'uuid-a',
+          ownerServer: testServer,
+          sourceDraftLocalId: sourceDraftLocalId,
+        );
+
+    test(
+      'удаление перенесённой правки перепроверяет запись уже после замка',
+      () async {
+        GlobalState.authUser = makeUser('userA', 'uuid-a');
+        final source = _draft(
+          localId: 'draft-del-1',
+          ownerUuid: 'uuid-a',
+          ownerServer: testServer,
+        );
+        await provider.pendingRepairBox.put(source.localId, source);
+        final update = handoffUpdate(sourceDraftLocalId: source.localId);
+        final key = provider.updateKeyOf(update);
+        await provider.pendingRepairUpdateBox.put(key, update);
+
+        var checkedAfterSettle = false;
+        final deleted = await provider.deletePendingRepairUpdate(
+          update.repairUuid,
+          key: key,
+          stillDeletable: (current) {
+            // Условие зовётся после того, как исходный черновик улажен, —
+            // то есть по записи, перечитанной уже после ожидания замка.
+            checkedAfterSettle =
+                !provider.pendingRepairBox.containsKey(source.localId);
+            return false;
+          },
+        );
+
+        expect(checkedAfterSettle, isTrue);
+        // Условие не выполнено — запись (например, с новым снимком) цела.
+        expect(deleted, isFalse);
+        expect(provider.pendingRepairUpdateBox.containsKey(key), isTrue);
+      },
+    );
+
+    test(
+      'удаление без условия убирает перенесённую правку и её исходник',
+      () async {
+        GlobalState.authUser = makeUser('userA', 'uuid-a');
+        final source = _draft(
+          localId: 'draft-del-2',
+          ownerUuid: 'uuid-a',
+          ownerServer: testServer,
+        );
+        await provider.pendingRepairBox.put(source.localId, source);
+        final update = handoffUpdate(sourceDraftLocalId: source.localId);
+        final key = provider.updateKeyOf(update);
+        await provider.pendingRepairUpdateBox.put(key, update);
+
+        final deleted = await provider.deletePendingRepairUpdate(
+          update.repairUuid,
+          key: key,
+        );
+
+        expect(deleted, isTrue);
+        expect(provider.pendingRepairUpdateBox.containsKey(key), isFalse);
+        expect(provider.pendingRepairBox.containsKey(source.localId), isFalse);
       },
     );
   });

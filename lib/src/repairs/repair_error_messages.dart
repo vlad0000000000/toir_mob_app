@@ -250,6 +250,24 @@ bool isRetryableRepairError(Object error) {
       text.contains(_storageTemporarilyUnavailable);
 }
 
+/// Сервер окончательно отклонил **сам снимок** (`400` — лимит снимков,
+/// формат, размер; `413`; `422`): повтор того же файла ничего не изменит.
+///
+/// Файл при этом не выбрасывают — он остаётся в очереди правок с причиной,
+/// и обходчик решает: удалить кадр или заменить. Общая классификация для
+/// фоновой очереди и прямой загрузки из карточки ремонта.
+///
+/// Не сюда — отказы, которые не про файл: ремонт ушёл из «Открыт»
+/// ([RepairNotOpenException]), нет доступа, работа версии ограничена, 412 —
+/// их разбирает вызывающий.
+bool isPhotoRejectedByServer(Object error) =>
+    error is ServerFailureException &&
+    !error.isTransient &&
+    error is! RepairNotOpenException &&
+    error is! AccessDeniedException &&
+    error is! WorkBlockedException &&
+    error is! StaleRevisionException;
+
 /// Ключи — точные строки из `backend/api/v1/repair.py` и
 /// `backend/crud/repair.py`. При изменении текстов на сервере ломается
 /// не логика, а только перевод: непереведённое уйдёт в общий фолбэк.

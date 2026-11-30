@@ -133,8 +133,13 @@ extension DataProviderOutbox on DataProvider {
     final stored = pendingRepairUpdateBox.get(key);
     if (stored == null) return true;
     if (!stored.photosOnly || stored.hasPhotoWork) return false;
-    await deletePendingRepairUpdate(sent.repairUuid, key: key);
-    return true;
+    // То же условие ещё раз — уже после ожидания замка внутри удаления: за
+    // это время в запись могли добавить снимок.
+    return deletePendingRepairUpdate(
+      sent.repairUuid,
+      key: key,
+      stillDeletable: (current) => current.photosOnly && !current.hasPhotoWork,
+    );
   }
 
   /// Поля правки [sent] уже на сервере. Запись удаляется, только если за
@@ -150,11 +155,24 @@ extension DataProviderOutbox on DataProvider {
   }) async {
     final key = updateKeyOf(sent);
     final session = _accessSession;
-    final outcome = afterSentUpdate(pendingRepairUpdateBox.get(key), sent);
+    var outcome = afterSentUpdate(pendingRepairUpdateBox.get(key), sent);
     if (outcome == null) return;
     if (outcome.delete) {
-      await deletePendingRepairUpdate(sent.repairUuid, key: key);
-      return;
+      // Решение «удалить» перепроверяется уже после ожидания замка внутри
+      // удаления: за это время в запись могли добавить снимок или сохранить
+      // новую форму, и удалилась бы уже обновлённая запись.
+      final deleted = await deletePendingRepairUpdate(
+        sent.repairUuid,
+        key: key,
+        stillDeletable: (current) =>
+            afterSentUpdate(current, sent)?.delete ?? false,
+      );
+      if (deleted) return;
+      // Запись оставлена. Поменяли — она остаётся новой правкой, дальше как
+      // обычно. Не удалось уладить исходный черновик — она та же и уйдёт
+      // следующим проходом тем же ключом (сервер повтор не применит).
+      outcome = afterSentUpdate(pendingRepairUpdateBox.get(key), sent);
+      if (outcome == null || outcome.delete) return;
     }
     var keep = outcome.keep!;
     // Осталась новая правка, а основа устарела нашей же отправкой. Сначала
@@ -612,7 +630,8 @@ extension DataProviderOutbox on DataProvider {
   ///   форма изменилась). При [submittedOnServer] (или статусе `under_review` /
   ///   `closed`) сразу помечает остаток отказом с понятной причиной и
   ///   сохраняет файлы, чтобы не зацикливаться на `409 repair_not_open`.
-  @visibleForTesting
+  ///
+  /// Зовут фоновая очередь и форма создания после успешного прямого `POST`.
   Future<bool> completePendingRepair(
     PendingRepair current, {
     Set<String> uploadedPhotos = const {},
@@ -976,7 +995,7 @@ extension DataProviderOutbox on DataProvider {
         // размер, `413`, `422` и т.д.): повтор ничего не изменит. Файл
         // оставляем на диске, запоминаем русскую причину и не блокируем
         // остальные снимки.
-        if (e is ServerFailureException && !e.isTransient) {
+        if (isPhotoRejectedByServer(e)) {
           left.add(path);
           rejectedPhotos[path] = repairErrorMessage(e);
           _outboxLog.warning(

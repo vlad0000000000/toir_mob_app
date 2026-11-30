@@ -1689,13 +1689,22 @@ class DataProvider {
   void beginDirectRepairSubmit(String localId) =>
       _draftSwap.beginDirectSubmit(localId);
 
-  /// Снимает пометку прямого `POST` для [localId].
-  void endDirectRepairSubmit(String localId) =>
-      _draftSwap.endDirectSubmit(localId);
+  /// Снимает пометку прямого `POST` для [localId]. Список ремонтов
+  /// перерисовывается: черновик снова можно открыть, либо он уже стал
+  /// ремонтом.
+  void endDirectRepairSubmit(String localId) {
+    _draftSwap.endDirectSubmit(localId);
+    repairsRevision.value++;
+  }
 
   /// Идёт ли прямо сейчас прямой `POST` для черновика [localId].
   bool isDirectRepairSubmitting(String localId) =>
       _draftSwap.isDirectSubmitting(localId);
+
+  /// Завершится вместе с прямым `POST` черновика [localId]; `null` — его
+  /// сейчас нет.
+  Future<void>? directRepairSubmitDone(String localId) =>
+      _draftSwap.directSubmitDone(localId);
 
   /// Черновики ремонтов, ждущие отправки. Порядок — от новых к старым, как в
   /// списке ремонтов.
@@ -2179,19 +2188,44 @@ class DataProvider {
   ///
   /// [key] — точный ключ записи, если он известен (очередь, отправившая
   /// именно её): тогда искать «мою» не нужно.
-  Future<void> deletePendingRepairUpdate(
+  ///
+  /// [stillDeletable] — перепроверка записи перед самим удалением. У
+  /// перенесённой из черновика правки удаление сначала ждёт общий замок
+  /// ([ensureHandoffSourceSettled]), и за это время в ту же запись могли
+  /// добавить снимок или сохранить новую форму. Очередь передаёт сюда то же
+  /// условие, по которому решила удалять: изменившуюся запись не трогаем.
+  ///
+  /// Возвращает `true`, если записи больше нет. `false` — запись оставлена:
+  /// её поменяли за время ожидания или исходный черновик перенесённой правки
+  /// не удалось ни удалить, ни надёжно пометить заменённым. Без этого
+  /// исходник после удаления правки снова стал бы виден и ушёл бы на сервер,
+  /// хотя обходчик правку только что отменил.
+  Future<bool> deletePendingRepairUpdate(
     String repairUuid, {
     String? key,
+    bool Function(PendingRepairUpdate current)? stillDeletable,
   }) async {
     key ??= _myUpdateKey(repairUuid);
-    if (key == null) return;
-    final update = pendingRepairUpdateBox.get(key);
-    final sourceDraftId = update?.sourceDraftLocalId ?? '';
+    if (key == null) return true;
+    final sourceDraftId =
+        pendingRepairUpdateBox.get(key)?.sourceDraftLocalId ?? '';
     if (sourceDraftId.isNotEmpty) {
-      await ensureHandoffSourceSettled(sourceDraftId);
+      final settled = await ensureHandoffSourceSettled(sourceDraftId);
+      if (!settled) {
+        _dataLog.warning(
+          'правка ремонта $repairUuid не удалена: исходный черновик '
+          '$sourceDraftId не удалось ни удалить, ни пометить заменённым',
+        );
+        return false;
+      }
     }
+    // Перечитываем после ожидания: удаляем и чистим файлы по тому, что
+    // лежит в боксе сейчас, а не по копии до замка.
+    final update = pendingRepairUpdateBox.get(key);
+    if (update == null) return true;
+    if (stillDeletable != null && !stillDeletable(update)) return false;
     await pendingRepairUpdateBox.delete(key);
-    if (update != null && update.photoPaths.isNotEmpty) {
+    if (update.photoPaths.isNotEmpty) {
       final stillReferenced = referencedPhotoPaths;
       final orphanPaths = [
         for (final path in update.photoPaths)
@@ -2200,6 +2234,7 @@ class DataProvider {
       await RepairPhotoFiles.deleteAll(orphanPaths);
     }
     repairsRevision.value++;
+    return true;
   }
 
   /// Все пути к файлам снимков, на которые ссылаются очереди. По этому набору
