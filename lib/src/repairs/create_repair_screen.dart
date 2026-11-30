@@ -334,14 +334,44 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     ).freezeCreate(normUuid: _norm?.uuid);
     // Поколение кэша и номер запроса — до запроса, см.
     // [DataProvider.upsertRepair].
-    final generation = GlobalState.dataProvider.cacheGeneration;
-    final requestSeq = GlobalState.dataProvider.beginRepairRequest();
+    final provider = GlobalState.dataProvider;
+    final generation = provider.cacheGeneration;
+    final requestSeq = provider.beginRepairRequest();
+
+    // Сохраняем замороженный черновик с `Idempotency-Key` на диск ДО сетевого
+    // POST и держим пометку `directSubmitting`, чтобы фоновая очередь не
+    // отправляла его параллельно:
+    // * при падении/закрытии приложения во время POST черновик уже на диске;
+    // * при таймауте/обрыве связи он уже лежит в очереди с тем же ключом;
+    // * при сбое записи кэша после успешного POST ремонт всё равно открывается,
+    //   а повторный клик «Создать» с новым ключом исключён.
+    provider.beginDirectRepairSubmit(draft.localId);
+    try {
+      await provider.addPendingRepair(draft);
+    } catch (storageError) {
+      provider.endDirectRepairSubmit(draft.localId);
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      _showErrorSnack(_messageOf(storageError));
+      return;
+    }
+
+    if (provider.isStaleCacheGeneration(generation)) {
+      try {
+        await provider.deletePendingRepair(draft.localId);
+      } catch (_) {}
+      provider.endDirectRepairSubmit(draft.localId);
+      if (mounted) setState(() => _isSaving = false);
+      return;
+    }
+
+    Repair? createdRepair;
     try {
       // Ключ идемпотентности берём у черновика с самого начала, даже когда
       // связь есть: если ответ потеряется по дороге, повтор из очереди уйдёт
       // с тем же ключом и второй ремонт не появится. Комментарий — в самом
       // создании: на него хватает права создания ремонтов.
-      final repair = await API().createRepair(
+      createdRepair = await API().createRepair(
         equipmentUuid: draft.equipmentUuid,
         componentUuid: draft.componentUuid,
         consumptionNormUuid: draft.createNormUuid,
@@ -350,33 +380,29 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
         idempotencyKey: draft.localId,
         schedule: draft.schedule,
       );
-      await GlobalState.dataProvider.upsertRepair(
-        repair,
-        generation: generation,
-        requestSeq: requestSeq,
-      );
-      if (!mounted) return;
-      // Сразу открываем карточку, а не список: обходчик тут же заполняет
-      // расход и отправляет. pushReplacement — форма своё отработала и в
-      // стеке не нужна, «назад» из карточки уведёт туда, откуда её открыли.
-      GoRouter.of(context).pushReplacement('/repairs/${repair.uuid}');
     } catch (e) {
-      if (!mounted) return;
-      // Связи нет — не теряем введённое, а кладём в очередь. Карточку при
-      // этом не открываем: заполнять расход по несуществующему на сервере
-      // ремонту нечем, сначала он должен доехать.
       if (isRetryableRepairError(e)) {
-        // Пока шёл запрос, могли выйти и войти другим обходчиком: черновик
-        // прежнего в чужую очередь не кладём — он ушёл бы с чужим токеном.
-        if (GlobalState.dataProvider.cacheGeneration != generation) return;
-        await GlobalState.dataProvider.addPendingRepair(draft);
+        // Связи нет или таймаут — черновик с тем же ключом уже на диске,
+        // отпускаем его в фоновую очередь и переходим в список ремонтов.
+        provider.endDirectRepairSubmit(draft.localId);
         if (!mounted) return;
+        if (provider.isStaleCacheGeneration(generation)) {
+          setState(() => _isSaving = false);
+          return;
+        }
         // Показываем список: там черновик виден с пометкой «Не отправлено», и
         // сразу понятно, что данные не потеряны. Форму заменяем, а не кладём
         // поверх — возвращаться в неё уже незачем.
         GoRouter.of(context).pushReplacement('/repairs');
         return;
       }
+      // Сервер дал окончательный отказ — ремонт не создан, временный
+      // черновик удаляем.
+      try {
+        await provider.deletePendingRepair(draft.localId);
+      } catch (_) {}
+      provider.endDirectRepairSubmit(draft.localId);
+      if (!mounted) return;
       setState(() => _isSaving = false);
       if (isComponentUnavailableError(e)) {
         // Обновляем список активных компонентов: `_loadComponents` тихо
@@ -384,23 +410,53 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
         // отказа ниже.
         _loadComponents(showUnavailableSnack: false);
       }
-      final cs = Theme.of(context).colorScheme;
-      final messenger = ScaffoldMessenger.of(context);
-      // Плашки копятся в очереди, а не заменяют друг друга: два нажатия
-      // «Создать» подряд — два одинаковых сообщения одно за другим.
-      messenger.clearSnackBars();
-      messenger.showSnackBar(SnackBar(
-        content: Text(
-          _messageOf(e),
-          style: Theme.of(context)
-              .textTheme
-              .bodyMedium
-              ?.copyWith(color: cs.onError),
-        ),
-        backgroundColor: cs.error,
-        behavior: SnackBarBehavior.floating,
-      ));
+      _showErrorSnack(_messageOf(e));
+      return;
     }
+
+    // POST уже успешен: ошибка записи кэша или удаления временного черновика
+    // не должна возвращать форму к кнопке «Создать». Если временный черновик
+    // не удалось удалить, фоновая очередь повторит `Idempotency-Key` и
+    // идемпотентно завершит его без дубликата.
+    try {
+      await provider.upsertRepair(
+        createdRepair,
+        generation: generation,
+        requestSeq: requestSeq,
+      );
+    } catch (_) {}
+    try {
+      await provider.deletePendingRepair(draft.localId);
+    } catch (_) {}
+    provider.endDirectRepairSubmit(draft.localId);
+
+    if (!mounted || provider.isStaleCacheGeneration(generation)) return;
+    // Сразу открываем карточку, а не список: обходчик тут же заполняет
+    // расход и отправляет. `extra: createdRepair` гарантирует открытие
+    // карточки даже при сбое записи кэша выше.
+    GoRouter.of(context).pushReplacement(
+      '/repairs/${createdRepair.uuid}',
+      extra: createdRepair,
+    );
+  }
+
+  void _showErrorSnack(String message) {
+    final cs = Theme.of(context).colorScheme;
+    final messenger = ScaffoldMessenger.of(context);
+    // Плашки копятся в очереди, а не заменяют друг друга: два нажатия
+    // «Создать» подряд — два одинаковых сообщения одно за другим.
+    messenger.clearSnackBars();
+    messenger.showSnackBar(SnackBar(
+      content: Text(
+        message,
+        style: Theme.of(context)
+            .textTheme
+            .bodyMedium
+            ?.copyWith(color: cs.onError),
+      ),
+      backgroundColor: cs.error,
+      behavior: SnackBarBehavior.floating,
+    ));
   }
 
   static String _messageOf(Object error) => repairErrorMessage(error);

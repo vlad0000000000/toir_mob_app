@@ -4,6 +4,37 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+/// Исход чтения локального файла фотографии перед отправкой в очереди.
+enum PhotoReadStatus {
+  /// Файл успешно прочитан.
+  ok,
+
+  /// Файла на диске нет (удалён системой или переустановкой) — путь можно
+  /// вычеркнуть из очереди.
+  missing,
+
+  /// Временная ошибка чтения (файл занят, сбой доступа/диска) — путь НЕ
+  /// вычёркиваем, повторим на следующем проходе.
+  ioError,
+}
+
+/// Результат чтения файла фотографии для очереди отправки.
+class PhotoReadResult {
+  final PhotoReadStatus status;
+  final Uint8List? bytes;
+  final Object? error;
+
+  const PhotoReadResult._(this.status, {this.bytes, this.error});
+
+  const PhotoReadResult.ok(Uint8List bytes)
+      : this._(PhotoReadStatus.ok, bytes: bytes);
+
+  const PhotoReadResult.missing() : this._(PhotoReadStatus.missing);
+
+  const PhotoReadResult.ioError(Object error)
+      : this._(PhotoReadStatus.ioError, error: error);
+}
+
 /// Файлы снимков ремонта, снятых без связи.
 ///
 /// В Hive кладём только путь, а сам снимок лежит отдельным файлом: base64
@@ -85,17 +116,34 @@ class RepairPhotoFiles {
     return await fallback.exists() ? fallback : null;
   }
 
-  static Future<Uint8List?> read(String path) async {
+  /// Читает снимок для отправки в очереди, отличая отсутствие файла от
+  /// временной ошибки ввода-вывода.
+  ///
+  /// В тестах можно подменить через [readOverrideForTest].
+  @visibleForTesting
+  static Future<PhotoReadResult> Function(String path)? readOverrideForTest;
+
+  static Future<PhotoReadResult> readForUpload(String path) async {
+    final override = readOverrideForTest;
+    if (override != null) return override(path);
     try {
       final file = await _resolve(path);
-      if (file == null) return null;
-      return await file.readAsBytes();
+      if (file == null) return const PhotoReadResult.missing();
+      final bytes = await file.readAsBytes();
+      return PhotoReadResult.ok(bytes);
+    } on PathNotFoundException {
+      return const PhotoReadResult.missing();
     } catch (e) {
-      // Файл могли удалить извне (чистка хранилища системой). Не роняем
-      // очередь — пусть снимок просто пропадёт, ремонт уедет без него.
-      debugPrint('[Photos] не удалось прочитать $path: $e');
-      return null;
+      // Временная ошибка чтения (файл занят, сбой хранилища): НЕ считаем файл
+      // пропавшим и не вычёркиваем путь из очереди.
+      debugPrint('[Photos] временная ошибка чтения $path: $e');
+      return PhotoReadResult.ioError(e);
     }
+  }
+
+  static Future<Uint8List?> read(String path) async {
+    final result = await readForUpload(path);
+    return result.bytes;
   }
 
   static Future<void> delete(String path) async {

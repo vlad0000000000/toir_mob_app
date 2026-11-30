@@ -456,3 +456,17 @@ class AccessDeniedException extends ServerFailureException {
     }
   }
 }
+
+/// Сервер ответил `2xx` с пустым списком снимков при загрузке с ключом
+/// идемпотентности (файл не прошёл серверную валидацию и не сохранился).
+class PhotoUploadRejectedException implements Exception {
+  static const String defaultMessage =
+      'Сервер не принял снимок. Попробуйте снять фото заново или удалить его из очереди.';
+
+  final String message;
+
+  const PhotoUploadRejectedException([this.message = defaultMessage]);
+
+  @override
+  String toString() => message;
+}

@@ -1262,11 +1262,24 @@ extension DataProviderSync on DataProvider {
         // каждые 5 секунд пять методов читали свои боксы вхолостую — всё
         // время работы приложения.
         if (_outboxIsEmpty) continue;
-        await syncScans();
-        await syncUsageScans();
-        await syncPeriodicTasks();
-        await syncPendingRepairs();
-        await syncPendingRepairUpdates();
+        // Каждая очередь — в отдельном `try`: повторяющийся сбой хранилища в
+        // одной очереди не должен блокировать отправку остальных.
+        Future<void> runQueue(String name, Future<Object?> Function() run) async {
+          try {
+            await run();
+          } catch (e, st) {
+            _syncLog.warning(
+              'Ошибка фоновой отправки очереди $name: $e',
+              e,
+              st,
+            );
+          }
+        }
+        await runQueue('осмотров', syncScans);
+        await runQueue('наработки', syncUsageScans);
+        await runQueue('задач', syncPeriodicTasks);
+        await runQueue('черновиков ремонтов', syncPendingRepairs);
+        await runQueue('правок ремонтов', syncPendingRepairUpdates);
       }
     });
   }

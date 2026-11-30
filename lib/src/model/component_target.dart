@@ -27,8 +27,7 @@ class ComponentTarget {
       componentUuid != null && componentUuid!.isNotEmpty && path.isNotEmpty;
 
   /// Явно выбрано «Всё оборудование» (`component_uuid == null`).
-  bool get isWholeEquipment =>
-      componentUuid == null || componentUuid!.isEmpty;
+  bool get isWholeEquipment => componentUuid == null || componentUuid!.isEmpty;
 
   /// Путь компонента для показа: `Система смазки › Масляный насос`.
   /// `null` — выбрано всё оборудование или путь пуст.
@@ -52,8 +51,9 @@ class ComponentTarget {
     return ComponentTarget(
       kind: kind,
       equipmentUuid: equipmentUuid,
-      componentUuid:
-          componentUuid != null && componentUuid.isNotEmpty ? componentUuid : null,
+      componentUuid: componentUuid != null && componentUuid.isNotEmpty
+          ? componentUuid
+          : null,
       path: path,
     );
   }
@@ -193,10 +193,9 @@ List<EquipmentComponentNode> buildEquipmentComponentTree(
   final knownUuids = {for (final item in items) item.uuid};
   final byParent = <String?, List<EquipmentComponentItem>>{};
   for (final item in items) {
-    final key =
-        item.parentUuid != null && knownUuids.contains(item.parentUuid)
-            ? item.parentUuid
-            : null;
+    final key = item.parentUuid != null && knownUuids.contains(item.parentUuid)
+        ? item.parentUuid
+        : null;
     byParent.putIfAbsent(key, () => <EquipmentComponentItem>[]).add(item);
   }
   for (final siblings in byParent.values) {

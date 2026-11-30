@@ -204,6 +204,7 @@ void main() {
       String status = 'open',
       String? comment = 'Было',
       double qty = 2,
+      String? targetComponentUuid,
     }) =>
         Repair(
           id: 7,
@@ -214,6 +215,7 @@ void main() {
           createdAt: DateTime.utc(2026, 11, 25),
           startedAt: DateTime.utc(2026, 11, 25),
           comment: comment,
+          targetComponentUuid: targetComponentUuid,
           actualConsumptions: [
             RepairConsumption(
               sparePartUuid: 'sp-1',
@@ -229,11 +231,47 @@ void main() {
       expect(editStateMatchesRepair(state, repair()), isTrue);
     });
 
-    test('админ поменял расход, комментарий или статус — не совпадает', () {
+    test('админ поменял расход, комментарий, статус или компонент — не совпадает',
+        () {
       expect(editStateMatchesRepair(state, repair(qty: 3)), isFalse);
       expect(editStateMatchesRepair(state, repair(comment: 'Иначе')), isFalse);
       expect(editStateMatchesRepair(state, repair(status: 'closed')), isFalse);
       expect(editStateMatchesRepair('', repair()), isFalse);
+
+      const stateWithCmp1 = '{"status":"open","comment":"Было",'
+          '"component_uuid":"cmp-1",'
+          '"target":{"kind":"node","equipment_uuid":"e-1",'
+          '"component_uuid":"cmp-1","path":["Блок","Узел 1"]},'
+          '"actual_consumptions":[{"spare_part_uuid":"sp-1","quantity":"2.000"}]}';
+      const stateWhole = '{"status":"open","comment":"Было",'
+          '"component_uuid":null,'
+          '"target":{"kind":"equipment","equipment_uuid":"e-1",'
+          '"component_uuid":null,"path":[]},'
+          '"actual_consumptions":[{"spare_part_uuid":"sp-1","quantity":"2.000"}]}';
+
+      expect(
+        editStateMatchesRepair(
+          stateWithCmp1,
+          repair(targetComponentUuid: 'cmp-1'),
+        ),
+        isTrue,
+      );
+      expect(
+        editStateMatchesRepair(
+          stateWithCmp1,
+          repair(targetComponentUuid: 'cmp-2'),
+        ),
+        isFalse,
+      );
+      expect(editStateMatchesRepair(stateWithCmp1, repair()), isFalse);
+      expect(
+        editStateMatchesRepair(
+          stateWhole,
+          repair(targetComponentUuid: 'cmp-1'),
+        ),
+        isFalse,
+      );
+      expect(editStateMatchesRepair(stateWhole, repair()), isTrue);
     });
 
     test('расход скрыт правами — сверяются статус и комментарий', () {
@@ -269,6 +307,105 @@ void main() {
           submitted: true,
         ),
         isFalse,
+      );
+    });
+
+    test('после нашей отправки — сверяет компонент целевого ремонта', () {
+      final consumptions = [
+        RepairConsumption(
+            sparePartUuid: 'sp-1', sparePartName: 'П', quantity: 2),
+      ];
+      const stateWithCmp1 =
+          '{"status":"open","comment":"Было",'
+          '"component_uuid":"cmp-1",'
+          '"target":{"kind":"node","equipment_uuid":"e-1",'
+          '"component_uuid":"cmp-1","path":["Двигатель"]},'
+          '"actual_consumptions":[{"spare_part_uuid":"sp-1","quantity":"2.000"}]}';
+      const stateWithCmp2 =
+          '{"status":"open","comment":"Было",'
+          '"component_uuid":"cmp-2",'
+          '"target":{"kind":"node","equipment_uuid":"e-1",'
+          '"component_uuid":"cmp-2","path":["Насос"]},'
+          '"actual_consumptions":[{"spare_part_uuid":"sp-1","quantity":"2.000"}]}';
+
+      // Компонент остался прежним — ETag принимается, следующее сохранение без
+      // ложного 412.
+      expect(
+        editStateMatchesSentEdit(
+          stateWithCmp1,
+          sentComment: 'Было',
+          sentConsumptions: consumptions,
+          submitted: false,
+          targetComponentUuid: 'cmp-1',
+        ),
+        isTrue,
+      );
+      // Компонент сменили на сервере — не наша версия.
+      expect(
+        editStateMatchesSentEdit(
+          stateWithCmp2,
+          sentComment: 'Было',
+          sentConsumptions: consumptions,
+          submitted: false,
+          targetComponentUuid: 'cmp-1',
+        ),
+        isFalse,
+      );
+      // Правка была по целому оборудованию, а на сервере привязали компонент.
+      expect(
+        editStateMatchesSentEdit(
+          stateWithCmp1,
+          sentComment: 'Было',
+          sentConsumptions: consumptions,
+          submitted: false,
+        ),
+        isFalse,
+      );
+      // Правка была по компоненту, а на сервере сбросили на всё оборудование.
+      expect(
+        editStateMatchesSentEdit(
+          state,
+          sentComment: 'Было',
+          sentConsumptions: consumptions,
+          submitted: false,
+          targetComponentUuid: 'cmp-1',
+        ),
+        isFalse,
+      );
+    });
+
+    test(
+        'parseEditStateComponentUuid отличает целое оборудование от отсутствия состояния',
+        () {
+      expect(
+        parseEditStateComponentUuid(
+          '{"status":"open","target":{"kind":"node","equipment_uuid":"e-1","component_uuid":"cmp-1","path":["Узел"]}}',
+        ),
+        (valid: true, uuid: 'cmp-1'),
+      );
+      expect(
+        parseEditStateComponentUuid(
+          '{"status":"open","component_uuid":"cmp-2"}',
+        ),
+        (valid: true, uuid: 'cmp-2'),
+      );
+      expect(
+        parseEditStateComponentUuid(
+          '{"status":"open","target":{"kind":"equipment","equipment_uuid":"e-1","component_uuid":null,"path":[]}}',
+        ),
+        (valid: true, uuid: null),
+      );
+      expect(
+        parseEditStateComponentUuid(null),
+        (valid: false, uuid: null),
+      );
+      expect(
+        parseEditStateComponentUuid(''),
+        (valid: false, uuid: null),
+      );
+      expect(
+        parseEditStateComponentUuid('not-json'),
+        (valid: false, uuid: null),
       );
     });
 

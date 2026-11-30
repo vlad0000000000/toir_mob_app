@@ -99,6 +99,25 @@ class PendingRepairUpdate implements QueueOwned {
   final String? serverEtag;
   final String? serverState;
 
+  /// Запись создана только ради отправки/удаления фотографий (например, поздний
+  /// снимок после фоновой отправки черновика или оставшиеся фото после
+  /// онлайн-сохранения формы): после подтверждения загрузки снимков запись
+  /// завершается без `PATCH` полей, чтобы не перезаписать чужие правки на
+  /// сервере без `If-Match`.
+  final bool photosOnly;
+
+  /// `localId` черновика `PendingRepair`, из которого эта правка была
+  /// перенесена. Служит устойчивой отметкой переноса: при падении между
+  /// записью правки и удалением черновика восстановление сразу видит, что
+  /// передача состоялась, и удаляет старый черновик без двойной отправки.
+  final String? sourceDraftLocalId;
+
+  /// Ошибки загрузки конкретных локальных снимков (`path -> причина по-русски`).
+  /// Хранятся отдельно от конфликта формы (`412 changedOnServer` и др.), чтобы
+  /// ошибка одного кадра не затирала конфликт формы, а удаление проблемного
+  /// кадра сразу разблокировало оставшиеся фото и поля.
+  final Map<String, String> photoErrors;
+
   PendingRepairUpdate({
     required this.repairUuid,
     required this.repairId,
@@ -121,6 +140,9 @@ class PendingRepairUpdate implements QueueOwned {
     this.baseState,
     this.serverEtag,
     this.serverState,
+    this.photosOnly = false,
+    this.sourceDraftLocalId,
+    this.photoErrors = const {},
   });
 
   /// Поля формы те же, что у этой правки: комментарий, отправка на проверку и
@@ -171,6 +193,9 @@ class PendingRepairUpdate implements QueueOwned {
       baseState: baseState,
       serverEtag: serverEtag,
       serverState: serverState,
+      photosOnly: photosOnly,
+      sourceDraftLocalId: sourceDraftLocalId,
+      photoErrors: photoErrors,
     );
   }
 
@@ -219,11 +244,22 @@ class PendingRepairUpdate implements QueueOwned {
     bool? submitForReview,
     List<String>? photoPaths,
     List<String>? deletedPhotoUuids,
+    bool? photosOnly,
+    String? sourceDraftLocalId,
+    Map<String, String>? photoErrors,
   }) {
     // Поля формы поменялись — это новый запрос: ключ и тело прежней правки к
     // нему не относятся ([mutationKey]). Ход отправки снимков их не трогает.
     final bodyChanged =
         comment != null || consumptions != null || submitForReview != null;
+    final nextPhotos = photoPaths ?? this.photoPaths;
+    final rawErrors = photoErrors ?? this.photoErrors;
+    final nextPhotoErrors = rawErrors.isEmpty
+        ? const <String, String>{}
+        : <String, String>{
+            for (final entry in rawErrors.entries)
+              if (nextPhotos.contains(entry.key)) entry.key: entry.value,
+          };
     return PendingRepairUpdate(
       repairUuid: repairUuid,
       repairId: repairId,
@@ -236,7 +272,7 @@ class PendingRepairUpdate implements QueueOwned {
       lastError: lastError,
       serverStatus: serverStatus,
       conflictKind: conflictKind,
-      photoPaths: photoPaths ?? this.photoPaths,
+      photoPaths: nextPhotos,
       deletedPhotoUuids: deletedPhotoUuids ?? this.deletedPhotoUuids,
       ownerUuid: ownerUuid,
       ownerServer: ownerServer,
@@ -246,6 +282,9 @@ class PendingRepairUpdate implements QueueOwned {
       baseState: baseState,
       serverEtag: serverEtag,
       serverState: serverState,
+      photosOnly: photosOnly ?? (bodyChanged ? false : this.photosOnly),
+      sourceDraftLocalId: sourceDraftLocalId ?? this.sourceDraftLocalId,
+      photoErrors: nextPhotoErrors,
     );
   }
 
@@ -286,11 +325,14 @@ class PendingRepairUpdate implements QueueOwned {
       baseState: baseState,
       serverEtag: serverEtag,
       serverState: serverState,
+      photosOnly: photosOnly,
+      sourceDraftLocalId: sourceDraftLocalId,
+      photoErrors: photoErrors,
     );
   }
 
   /// Правка снова готова к отправке: конфликт разобран или форма изменена.
-  PendingRepairUpdate clearRejection() {
+  PendingRepairUpdate clearRejection({bool clearPhotoErrors = true}) {
     return PendingRepairUpdate(
       repairUuid: repairUuid,
       repairId: repairId,
@@ -311,6 +353,9 @@ class PendingRepairUpdate implements QueueOwned {
       requestBody: requestBody,
       baseEtag: baseEtag,
       baseState: baseState,
+      photosOnly: photosOnly,
+      sourceDraftLocalId: sourceDraftLocalId,
+      photoErrors: clearPhotoErrors ? const {} : photoErrors,
     );
   }
 
@@ -347,6 +392,9 @@ class PendingRepairUpdate implements QueueOwned {
       baseState: state,
       serverEtag: serverEtag,
       serverState: serverState,
+      photosOnly: photosOnly,
+      sourceDraftLocalId: sourceDraftLocalId,
+      photoErrors: photoErrors,
     );
   }
 
@@ -372,6 +420,9 @@ class PendingRepairUpdate implements QueueOwned {
       ownerServer: ownerServer,
       baseEtag: etag,
       baseState: state,
+      photosOnly: photosOnly,
+      sourceDraftLocalId: sourceDraftLocalId,
+      photoErrors: photoErrors,
     );
   }
 }
@@ -385,36 +436,73 @@ class PendingRepairUpdateAdapter extends TypeAdapter<PendingRepairUpdate> {
 
   @override
   PendingRepairUpdate read(BinaryReader reader) {
+    final repairUuid = reader.read();
+    final repairId = reader.read();
+    final equipmentName = reader.read();
+    final comment = reader.read();
+    final consumptions = reader.read().cast<RepairConsumption>();
+    final submitForReview = reader.read();
+    final baseStatus = reader.read();
+    final createdAt = reader.read();
+    final lastError = reader.read();
+    final serverStatus = reader.read();
+    // Поля добавлены позже — у правок прежней версии их в потоке нет.
+    final conflictKind = _readTrailing<String>(reader);
+    final photoPaths =
+        _readTrailing<List<dynamic>>(reader)?.cast<String>() ?? const [];
+    final deletedPhotoUuids =
+        _readTrailing<List<dynamic>>(reader)?.cast<String>() ?? const [];
+    // Владелец — у правок до привязки очередей к аккаунту его нет.
+    final ownerUuid = _readTrailing<String>(reader);
+    // Сервер — у правок до привязки очередей к серверу его нет.
+    final ownerServer = _readTrailing<String>(reader);
+    // Ключ и тело PATCH — у правок до бэкенда `81f644c` их нет.
+    final mutationKey = _readTrailing<String>(reader);
+    final requestBody = _readTrailing<String>(reader);
+    // Основа для If-Match и состояние сервера из 412 — у правок до
+    // бэкенда `d22727e` их нет.
+    final baseEtag = _readTrailing<String>(reader);
+    final baseState = _readTrailing<String>(reader);
+    final serverEtag = _readTrailing<String>(reader);
+    final serverState = _readTrailing<String>(reader);
+    // Флаг «только фото» — у правок прошлых версий отсутствует (`false`).
+    final photosOnly = _readTrailing<bool>(reader) ?? false;
+    // Ключ исходного черновика, из которого перенесена правка.
+    final sourceDraftLocalId = _readTrailing<String>(reader);
+    // Ошибки загрузки конкретных локальных снимков.
+    final rawPhotoErrors = _readTrailing<Map<dynamic, dynamic>>(reader);
+    final photoErrors = rawPhotoErrors == null
+        ? const <String, String>{}
+        : <String, String>{
+            for (final entry in rawPhotoErrors.entries)
+              if (entry.key is String && entry.value is String)
+                entry.key as String: entry.value as String,
+          };
     return PendingRepairUpdate(
-      repairUuid: reader.read(),
-      repairId: reader.read(),
-      equipmentName: reader.read(),
-      comment: reader.read(),
-      consumptions: reader.read().cast<RepairConsumption>(),
-      submitForReview: reader.read(),
-      baseStatus: reader.read(),
-      createdAt: reader.read(),
-      lastError: reader.read(),
-      serverStatus: reader.read(),
-      // Поля добавлены позже — у правок прежней версии их в потоке нет.
-      conflictKind: _readTrailing<String>(reader),
-      photoPaths:
-          _readTrailing<List<dynamic>>(reader)?.cast<String>() ?? const [],
-      deletedPhotoUuids:
-          _readTrailing<List<dynamic>>(reader)?.cast<String>() ?? const [],
-      // Владелец — у правок до привязки очередей к аккаунту его нет.
-      ownerUuid: _readTrailing<String>(reader),
-      // Сервер — у правок до привязки очередей к серверу его нет.
-      ownerServer: _readTrailing<String>(reader),
-      // Ключ и тело PATCH — у правок до бэкенда `81f644c` их нет.
-      mutationKey: _readTrailing<String>(reader),
-      requestBody: _readTrailing<String>(reader),
-      // Основа для If-Match и состояние сервера из 412 — у правок до
-      // бэкенда `d22727e` их нет.
-      baseEtag: _readTrailing<String>(reader),
-      baseState: _readTrailing<String>(reader),
-      serverEtag: _readTrailing<String>(reader),
-      serverState: _readTrailing<String>(reader),
+      repairUuid: repairUuid,
+      repairId: repairId,
+      equipmentName: equipmentName,
+      comment: comment,
+      consumptions: consumptions,
+      submitForReview: submitForReview,
+      baseStatus: baseStatus,
+      createdAt: createdAt,
+      lastError: lastError,
+      serverStatus: serverStatus,
+      conflictKind: conflictKind,
+      photoPaths: photoPaths,
+      deletedPhotoUuids: deletedPhotoUuids,
+      ownerUuid: ownerUuid,
+      ownerServer: ownerServer,
+      mutationKey: mutationKey,
+      requestBody: requestBody,
+      baseEtag: baseEtag,
+      baseState: baseState,
+      serverEtag: serverEtag,
+      serverState: serverState,
+      photosOnly: photosOnly,
+      sourceDraftLocalId: sourceDraftLocalId,
+      photoErrors: photoErrors,
     );
   }
 
@@ -449,5 +537,8 @@ class PendingRepairUpdateAdapter extends TypeAdapter<PendingRepairUpdate> {
     writer.write(obj.baseState);
     writer.write(obj.serverEtag);
     writer.write(obj.serverState);
+    writer.write(obj.photosOnly);
+    writer.write(obj.sourceDraftLocalId);
+    writer.write(obj.photoErrors);
   }
 }

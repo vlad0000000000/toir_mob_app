@@ -37,6 +37,7 @@ void main() {
     List<String>? allowedActions,
     String? targetPath,
     String? targetKind,
+    String? targetComponentUuid,
   }) =>
       Repair(
         id: 867,
@@ -75,6 +76,7 @@ void main() {
         allowedActions: allowedActions,
         targetPath: targetPath,
         targetKind: targetKind,
+        targetComponentUuid: targetComponentUuid,
       );
 
   Future<Repair> roundTrip(String boxName, Repair repair) async {
@@ -159,11 +161,72 @@ void main() {
         detailsLoaded: true,
         targetPath: 'Электродвигатель › Подшипниковый узел',
         targetKind: 'node',
+        targetComponentUuid: 'cmp-42',
       ),
     );
 
     expect(stored.targetPath, 'Электродвигатель › Подшипниковый узел');
     expect(stored.targetKind, 'node');
+    expect(stored.targetComponentUuid, 'cmp-42');
     expect(stored.allowedActions, isNull);
   });
+
+  test('запись версии 97cf164 читается без полей компонента', () async {
+    Hive.registerAdapter(_LegacyRepairAdapter97cf164(), override: true);
+    try {
+      final box = await Hive.openBox<Repair>('repairs_legacy_97cf164');
+      await box.put(
+        'repair-1',
+        sample(
+          detailsLoaded: true,
+          allowedActions: [RepairActions.execute, RepairActions.submitReview],
+        ),
+      );
+      await box.close();
+    } finally {
+      Hive.registerAdapter(RepairAdapter(), override: true);
+    }
+
+    final reopened = await Hive.openBox<Repair>('repairs_legacy_97cf164');
+    final stored = reopened.get('repair-1')!;
+    await reopened.close();
+
+    expect(stored.id, 867);
+    expect(stored.comment, 'заменил сальник');
+    expect(stored.detailsLoaded, isTrue);
+    expect(stored.allowedActions, ['execute', 'submit_review']);
+    expect(stored.targetPath, isNull);
+    expect(stored.targetKind, isNull);
+    expect(stored.targetComponentUuid, isNull);
+  });
+}
+
+/// Адаптер версии `97cf164`: 23 поля до `allowedActions`, без полей компонента.
+class _LegacyRepairAdapter97cf164 extends RepairAdapter {
+  @override
+  void write(BinaryWriter writer, Repair obj) {
+    writer.write(obj.id);
+    writer.write(obj.uuid);
+    writer.write(obj.status);
+    writer.write(obj.equipmentUuid);
+    writer.write(obj.equipmentName);
+    writer.write(obj.equipmentTypeModel);
+    writer.write(obj.consumptionNormUuid);
+    writer.write(obj.consumptionNormName);
+    writer.write(obj.createdAt);
+    writer.write(obj.startedAt);
+    writer.write(obj.underReviewAt);
+    writer.write(obj.completedAt);
+    writer.write(obj.duration);
+    writer.write(obj.comment);
+    writer.write(obj.responsibleUserUuid);
+    writer.write(obj.responsibleUserFullname);
+    writer.write(obj.responsibleRoleUuid);
+    writer.write(obj.responsibleRoleName);
+    writer.write(obj.actualConsumptions);
+    writer.write(obj.photos);
+    writer.write(obj.normItems);
+    writer.write(obj.detailsLoaded);
+    writer.write(obj.allowedActions);
+  }
 }

@@ -139,6 +139,12 @@ class Repair {
   /// оборудование либо запись кэша прошлой версии.
   final String? targetKind;
 
+  /// UUID целевого компонента (`target.component_uuid`, бэкенд `f4ed865`).
+  /// Нужен для сверки версии с `edit-state` перед принятием ETag (`If-Match`):
+  /// без него перепривязка компонента администратором между `GET` карточки и
+  /// `GET edit-state` считалась бы «версия совпала».
+  final String? targetComponentUuid;
+
   Repair({
     required this.id,
     required this.uuid,
@@ -165,6 +171,7 @@ class Repair {
     this.allowedActions,
     this.targetPath,
     this.targetKind,
+    this.targetComponentUuid,
   });
 
   /// Разрешено ли действие [action]. `null` — сервер не сказал
@@ -276,6 +283,8 @@ class Repair {
       allowedActions: _parseActions(json['allowed_actions']),
       targetPath: target?.pathLabel,
       targetKind: target?.isComponent == true ? target!.kind : null,
+      targetComponentUuid:
+          target?.isComponent == true ? target!.componentUuid : null,
     );
   }
 
@@ -334,6 +343,7 @@ class Repair {
       // из ответа, т.к. администратор мог перепривязать ремонт.
       targetPath: targetPath,
       targetKind: targetKind,
+      targetComponentUuid: targetComponentUuid,
     );
   }
 
@@ -463,6 +473,7 @@ class RepairAdapter extends TypeAdapter<Repair> {
     final allowedActions = _readAllowedActions(reader);
     final targetPath = _readTrailingString(reader);
     final targetKind = _readTrailingString(reader);
+    final targetComponentUuid = _readTrailingString(reader);
     return Repair(
       id: id,
       uuid: uuid,
@@ -489,6 +500,7 @@ class RepairAdapter extends TypeAdapter<Repair> {
       allowedActions: allowedActions,
       targetPath: targetPath,
       targetKind: targetKind,
+      targetComponentUuid: targetComponentUuid,
     );
   }
 
@@ -573,6 +585,7 @@ class RepairAdapter extends TypeAdapter<Repair> {
     writer.write(obj.allowedActions);
     writer.write(obj.targetPath);
     writer.write(obj.targetKind);
+    writer.write(obj.targetComponentUuid);
   }
 }
 

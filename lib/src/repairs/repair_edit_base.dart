@@ -87,6 +87,33 @@ RepairServerSnapshot? repairServerSnapshot(Object? state) {
   );
 }
 
+String? _stateComponentUuid(Map<dynamic, dynamic> data) {
+  final rawTarget = ComponentTarget.fromJson(data['target']);
+  final targetUuid = rawTarget?.componentUuid;
+  if (targetUuid != null && targetUuid.isNotEmpty) {
+    return targetUuid;
+  }
+  final rawComponentUuid = data['component_uuid'];
+  return rawComponentUuid is String && rawComponentUuid.isNotEmpty
+      ? rawComponentUuid
+      : null;
+}
+
+/// Извлекает UUID компонента из JSON `edit-state`.
+///
+/// `valid == false` — строка пуста или не JSON-объект (нельзя отличить
+/// «целое оборудование» от «состояние неизвестно»).
+({bool valid, String? uuid}) parseEditStateComponentUuid(String? state) {
+  if (state == null || state.isEmpty) return (valid: false, uuid: null);
+  try {
+    final data = jsonDecode(state);
+    if (data is! Map) return (valid: false, uuid: null);
+    return (valid: true, uuid: _stateComponentUuid(data));
+  } catch (_) {
+    return (valid: false, uuid: null);
+  }
+}
+
 /// Состояние `edit-state` [state] — про тот же ремонт, что [repair]: статус,
 /// комментарий и расход совпадают.
 ///
@@ -102,6 +129,14 @@ bool editStateMatchesRepair(String? state, Repair repair) {
     final data = jsonDecode(state);
     if (data is! Map) return false;
     if (data['status'] != repair.status) return false;
+    // Цель (компонент) тоже часть версии (бэкенд `f4ed865`, как в веб-админке
+    // `repairMatchesEditState`): если администратор перепривязал компонент
+    // между GET карточки и GET `edit-state`, принимать новый ETag нельзя.
+    final stateComponentUuid = _stateComponentUuid(data);
+    final repairComponentUuid = (repair.targetComponentUuid ?? '').isEmpty
+        ? null
+        : repair.targetComponentUuid;
+    if (stateComponentUuid != repairComponentUuid) return false;
     final comment = data['comment'];
     if ((comment is String ? comment : '').trim() !=
         (repair.comment ?? '').trim()) {
@@ -133,13 +168,16 @@ bool editStateMatchesRepair(String? state, Repair repair) {
 }
 
 /// То же для правки, которую очередь уже отправила ([sentComment],
-/// [sentConsumptions], [submitted] — отправка на проверку): ETag после неё —
-/// про нашу же правку, только если состояние совпадает с отправленным.
+/// [sentConsumptions], [submitted] — отправка на проверку,
+/// [targetComponentUuid] — компонент версии, поверх которой делалась правка):
+/// ETag после неё — про нашу же правку, только если состояние совпадает с
+/// отправленным.
 bool editStateMatchesSentEdit(
   String? state, {
   required String sentComment,
   required List<RepairConsumption> sentConsumptions,
   required bool submitted,
+  String? targetComponentUuid,
 }) {
   if (state == null || state.isEmpty) return false;
   try {
@@ -160,6 +198,7 @@ bool editStateMatchesSentEdit(
         startedAt: DateTime.fromMillisecondsSinceEpoch(0),
         comment: sentComment,
         actualConsumptions: sentConsumptions,
+        targetComponentUuid: targetComponentUuid,
       ),
     );
   } catch (_) {
@@ -217,6 +256,7 @@ EditBaseSource editBaseSource({
     return EditBaseSource.serverConflict;
   }
   if (queued.baseEtag != null) return EditBaseSource.queued;
+  if (queued.photosOnly) return EditBaseSource.card;
   final onlyPhotos = formSource != null &&
       !queued.submitForReview &&
       queued.sameFormAs(

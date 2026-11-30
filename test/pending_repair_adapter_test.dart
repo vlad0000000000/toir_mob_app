@@ -72,6 +72,7 @@ void main() {
       componentPath: 'Электродвигатель › Подшипник',
       conflictKind: RepairConflictKind.componentUnavailable.code,
       componentKind: 'node',
+      photoErrors: const {'a.jpg': 'Максимум 10 фотографий'},
     );
 
     final box = await Hive.openBox<PendingRepair>('pending_repairs_test');
@@ -102,8 +103,11 @@ void main() {
     expect(stored.componentPath, 'Электродвигатель › Подшипник');
     expect(stored.conflictKind, RepairConflictKind.componentUnavailable.code);
     expect(stored.componentKind, 'node');
+    expect(stored.photoErrors, {'a.jpg': 'Максимум 10 фотографий'});
+    expect(stored.copyWith(photoPaths: const ['b.jpg']).photoErrors, isEmpty);
     expect(stored.toRepair().targetPath, 'Электродвигатель › Подшипник');
     expect(stored.toRepair().targetKind, 'node');
+    expect(stored.toRepair().targetComponentUuid, 'cmp-7');
 
     expect(stored.consumptions, hasLength(1));
     expect(stored.consumptions.single.sparePartUuid, 'sp-1');
@@ -252,8 +256,13 @@ void main() {
     );
 
     final next = original.withoutComponent();
+    final second = original.withoutComponent();
 
     expect(next.localId, isNot(original.localId));
+    // Ключ замены стабилен: повтор после падения не создаст второй ремонт.
+    expect(next.localId, PendingRepair.withoutComponentId(original.localId));
+    expect(second.localId, next.localId);
+    expect(next.createdAt, original.createdAt);
     expect(next.componentUuid, isNull);
     expect(next.componentPath, isNull);
     expect(next.componentKind, isNull);
@@ -278,4 +287,83 @@ void main() {
     expect(next.ownerUuid, 'user-1');
     expect(next.ownerServer, 'https://srv.example');
   });
+
+  test('запись версии 97cf164 с замороженным телом и снимками читается чисто',
+      () async {
+    final legacyDraft = PendingRepair(
+      localId: 'legacy-97cf164',
+      equipmentUuid: 'eq-9',
+      equipmentName: 'Конвейер КЛ-800',
+      consumptionNormUuid: 'norm-9',
+      consumptionNormName: 'ТО-2',
+      startedAt: DateTime.utc(2026, 11, 20, 8, 30),
+      createdAt: DateTime.utc(2026, 11, 20, 8, 0),
+      comment: 'обновлённый комментарий',
+      photoPaths: const ['p1.jpg', 'p2.jpg'],
+      submitForReview: true,
+      createComment: 'исходный комментарий',
+      createNormUuid: 'norm-9',
+      schedule: true,
+      ownerUuid: 'user-9',
+      ownerServer: 'https://legacy.example',
+    );
+
+    Hive.registerAdapter(_LegacyPendingRepairAdapter97cf164(), override: true);
+    try {
+      final box =
+          await Hive.openBox<PendingRepair>('pending_repairs_legacy_97cf164');
+      await box.put(legacyDraft.localId, legacyDraft);
+      await box.close();
+    } finally {
+      Hive.registerAdapter(PendingRepairAdapter(), override: true);
+    }
+
+    final reopened =
+        await Hive.openBox<PendingRepair>('pending_repairs_legacy_97cf164');
+    final stored = reopened.get('legacy-97cf164')!;
+    await reopened.close();
+
+    expect(stored.localId, 'legacy-97cf164');
+    expect(stored.isCreateFrozen, isTrue);
+    expect(stored.createComment, 'исходный комментарий');
+    expect(stored.createNormUuid, 'norm-9');
+    expect(stored.photoPaths, ['p1.jpg', 'p2.jpg']);
+    expect(stored.submitForReview, isTrue);
+    expect(stored.schedule, isTrue);
+    expect(stored.ownerUuid, 'user-9');
+    expect(stored.ownerServer, 'https://legacy.example');
+    expect(stored.componentUuid, isNull);
+    expect(stored.componentPath, isNull);
+    expect(stored.conflictKind, isNull);
+    expect(stored.componentKind, isNull);
+  });
+}
+
+/// Адаптер версии `97cf164`: 21 поле до `ownerServer`, без полей компонента и
+/// вида отказа.
+class _LegacyPendingRepairAdapter97cf164 extends PendingRepairAdapter {
+  @override
+  void write(BinaryWriter writer, PendingRepair obj) {
+    writer.write(obj.localId);
+    writer.write(obj.equipmentUuid);
+    writer.write(obj.equipmentName);
+    writer.write(obj.consumptionNormUuid);
+    writer.write(obj.consumptionNormName);
+    writer.write(obj.startedAt);
+    writer.write(obj.comment);
+    writer.write(obj.createdAt);
+    writer.write(obj.attempts);
+    writer.write(obj.lastError);
+    writer.write(obj.conflictRepairUuid);
+    writer.write(obj.consumptions);
+    writer.write(obj.serverUuid);
+    writer.write(obj.photoPaths);
+    writer.write(obj.submitForReview);
+    writer.write(obj.normItems);
+    writer.write(obj.createComment);
+    writer.write(obj.createNormUuid);
+    writer.write(obj.schedule);
+    writer.write(obj.ownerUuid);
+    writer.write(obj.ownerServer);
+  }
 }

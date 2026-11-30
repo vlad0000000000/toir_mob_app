@@ -5,6 +5,7 @@ import 'package:hive_ce/hive.dart';
 import '../../global_state.dart';
 import 'queue_owned.dart';
 import 'repair.dart';
+import 'repair_conflict.dart';
 
 /// Черновик ремонта — созданный обходчиком, но ещё не принятый сервером.
 ///
@@ -126,6 +127,12 @@ class PendingRepair implements QueueOwned {
   /// карточке черновика. На сервер не уходит и в [localId] не входит.
   final String? componentKind;
 
+  /// Причины отказа по конкретным локальным снимкам (`path -> причина`),
+  /// например лимит фото на ремонт (`400`) или пустой ответ сервера `2xx []`.
+  /// Хранятся отдельно от [conflictKind]/[lastError], чтобы ошибка одного
+  /// файла не затирала конфликт формы и снималась при удалении этого фото.
+  final Map<String, String> photoErrors;
+
   PendingRepair({
     required this.localId,
     required this.equipmentUuid,
@@ -152,10 +159,14 @@ class PendingRepair implements QueueOwned {
     this.componentPath,
     this.conflictKind,
     this.componentKind,
+    this.photoErrors = const {},
   });
 
   /// Тело создания уже зафиксировано — создание отправлялось.
   bool get isCreateFrozen => createComment != null;
+
+  /// Вид отказа при создании или загрузке снимков.
+  RepairConflictKind get kind => RepairConflictKind.fromCode(conflictKind);
 
   /// Черновик запланированного ремонта, чьё время ещё не наступило: он не
   /// держит оборудование «В ремонте» и не запирает смену состояния. Время
@@ -211,6 +222,7 @@ class PendingRepair implements QueueOwned {
         componentPath: componentPath,
         conflictKind: conflictKind,
         componentKind: componentKind,
+        photoErrors: photoErrors,
       );
 
   /// Новый черновик: ключ идемпотентности выводим из содержимого плюс момента
@@ -315,36 +327,37 @@ class PendingRepair implements QueueOwned {
       detailsLoaded: true,
       targetPath: componentPath,
       targetKind: componentKind,
+      targetComponentUuid: componentUuid,
     );
   }
+
+  /// Детерминированный ключ (`Idempotency-Key`) для замены черновика
+  /// [sourceLocalId] на версию без компонента.
+  ///
+  /// Не зависит от часов: если приложение упадёт между записью нового черновика
+  /// и удалением старого, повторная попытка даст тот же самый ключ, и сервер
+  /// не примет дубль ремонта.
+  static String withoutComponentId(String sourceLocalId) =>
+      GlobalState.digest(jsonEncode({
+        'recreated_from': sourceLocalId,
+        'without_component': true,
+      }));
 
   /// Тот же черновик, но без привязки к компоненту — на всё оборудование.
   ///
   /// Нужен для выхода из окончательного отказа (`409 inactive_component` /
-  /// `422 invalid_component`): выдаёт новый [localId] (ключ создания уже
-  /// другой, без `component_uuid`), сбрасывает отказ и зафиксированное тело
+  /// `422 invalid_component`): выдаёт стабильный новый [localId]
+  /// ([withoutComponentId]), сбрасывает отказ и зафиксированное тело
   /// создания, но сохраняет комментарий, расход, норму, дату начала, флаг
   /// «запланировать», снимки и владельца.
   PendingRepair withoutComponent() {
-    final now = DateTime.now();
-    final nextCreatedAt =
-        now.millisecondsSinceEpoch == createdAt.millisecondsSinceEpoch
-            ? createdAt.add(const Duration(milliseconds: 1))
-            : now;
-    final nextLocalId = GlobalState.digest(jsonEncode({
-      'equipment_uuid': equipmentUuid,
-      'started_at': startedAt.toUtc().toIso8601String(),
-      'consumption_norm_uuid': consumptionNormUuid,
-      'comment': comment,
-      'created_at': nextCreatedAt.millisecondsSinceEpoch,
-      if (schedule) 'schedule': true,
-    }));
+    final nextLocalId = withoutComponentId(localId);
     return PendingRepair(
       localId: nextLocalId,
       equipmentUuid: equipmentUuid,
       equipmentName: equipmentName,
       startedAt: startedAt,
-      createdAt: nextCreatedAt,
+      createdAt: createdAt,
       consumptionNormUuid: consumptionNormUuid,
       consumptionNormName: consumptionNormName,
       comment: comment,
@@ -368,6 +381,30 @@ class PendingRepair implements QueueOwned {
     );
   }
 
+  /// Поля формы совпадают с переданной версией: комментарий, расход и флаг
+  /// отправки на проверку. Используется при завершении фоновой отправки, чтобы
+  /// не удалить черновик, если обходчик успел сохранить более свежую правку.
+  bool sameFormAs({
+    required String comment,
+    required List<RepairConsumption> consumptions,
+    required bool submitForReview,
+  }) {
+    if (comment.trim() != this.comment.trim() ||
+        submitForReview != this.submitForReview) {
+      return false;
+    }
+    if (consumptions.length != this.consumptions.length) return false;
+    for (var i = 0; i < consumptions.length; i++) {
+      final a = consumptions[i];
+      final b = this.consumptions[i];
+      if (a.sparePartUuid != b.sparePartUuid ||
+          (a.quantity - b.quantity).abs() > 1e-9) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// Обычная правка черновика. Пометку об отказе **не трогает**: менять её
   /// умеют только [markRejected] и [clearRejection].
   ///
@@ -383,7 +420,16 @@ class PendingRepair implements QueueOwned {
     String? comment,
     List<RepairConsumption>? consumptions,
     bool? submitForReview,
+    Map<String, String>? photoErrors,
   }) {
+    final nextPhotos = photoPaths ?? this.photoPaths;
+    final rawErrors = photoErrors ?? this.photoErrors;
+    final nextPhotoErrors = rawErrors.isEmpty
+        ? const <String, String>{}
+        : <String, String>{
+            for (final entry in rawErrors.entries)
+              if (nextPhotos.contains(entry.key)) entry.key: entry.value,
+          };
     return PendingRepair(
       localId: localId,
       equipmentUuid: equipmentUuid,
@@ -398,7 +444,7 @@ class PendingRepair implements QueueOwned {
       lastError: lastError,
       conflictRepairUuid: conflictRepairUuid,
       serverUuid: serverUuid ?? this.serverUuid,
-      photoPaths: photoPaths ?? this.photoPaths,
+      photoPaths: nextPhotos,
       submitForReview: submitForReview ?? this.submitForReview,
       normItems: normItems,
       createComment: createComment,
@@ -410,6 +456,7 @@ class PendingRepair implements QueueOwned {
       componentPath: componentPath,
       conflictKind: conflictKind,
       componentKind: componentKind,
+      photoErrors: nextPhotoErrors,
     );
   }
 
@@ -448,12 +495,13 @@ class PendingRepair implements QueueOwned {
       componentPath: componentPath,
       conflictKind: conflictKind,
       componentKind: componentKind,
+      photoErrors: photoErrors,
     );
   }
 
   /// Черновик снова готов к отправке: обходчик нажал «Повторить» или изменил
   /// форму. Очередь берёт в работу только черновики без пометки.
-  PendingRepair clearRejection() {
+  PendingRepair clearRejection({bool clearPhotoErrors = true}) {
     return PendingRepair(
       localId: localId,
       equipmentUuid: equipmentUuid,
@@ -480,6 +528,7 @@ class PendingRepair implements QueueOwned {
       componentPath: componentPath,
       conflictKind: null,
       componentKind: componentKind,
+      photoErrors: clearPhotoErrors ? const {} : photoErrors,
     );
   }
 }
@@ -538,6 +587,15 @@ class PendingRepairAdapter extends TypeAdapter<PendingRepair> {
     final conflictKind = _readTrailing<String>(reader);
     // Тип компонента — у черновиков прошлых версий его нет.
     final componentKind = _readTrailing<String>(reader);
+    // Ошибки отдельных снимков — у черновиков прошлых версий их нет.
+    final rawPhotoErrors = _readTrailing<Map<dynamic, dynamic>>(reader);
+    final photoErrors = rawPhotoErrors == null
+        ? const <String, String>{}
+        : <String, String>{
+            for (final entry in rawPhotoErrors.entries)
+              if (entry.key is String && entry.value is String)
+                entry.key as String: entry.value as String,
+          };
     return PendingRepair(
       localId: localId,
       equipmentUuid: equipmentUuid,
@@ -564,6 +622,7 @@ class PendingRepairAdapter extends TypeAdapter<PendingRepair> {
       componentPath: componentPath,
       conflictKind: conflictKind,
       componentKind: componentKind,
+      photoErrors: photoErrors,
     );
   }
 
@@ -605,5 +664,6 @@ class PendingRepairAdapter extends TypeAdapter<PendingRepair> {
     writer.write(obj.componentPath);
     writer.write(obj.conflictKind);
     writer.write(obj.componentKind);
+    writer.write(obj.photoErrors);
   }
 }

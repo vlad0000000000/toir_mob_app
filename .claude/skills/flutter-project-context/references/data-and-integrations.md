@@ -465,12 +465,15 @@ timestamp-ы очереди, метки ТО, курсор синхрониза�
   строка — путь компонента из `target`, `''` — явное «Всё оборудование»,
   `null` — снимка осмотра не было, откат на `periodicTask.node`). Вложенный
   `PeriodicTaskAdapter` (`typeId = 11`) не менялся.
-- `Repair` (`typeId = 23`): хвостовые поля `targetPath`, `targetKind` (`String?`).
+- `Repair` (`typeId = 23`): хвостовые поля `targetPath`, `targetKind`,
+  `targetComponentUuid` (`String?`; `targetComponentUuid` сверяется в
+  `editStateMatchesRepair` перед принятием ETag `If-Match`).
 - `PendingRepair` (`typeId = 27`): хвостовые поля `componentUuid`,
   `componentPath`, `conflictKind`, `componentKind` (`component_uuid` входит в
   `localId` только когда задан; `conflictKind` хранит строковый код
   `RepairConflictKind`, в т.ч. `component_unavailable` для 409
-  `inactive_component` / 422 `invalid_component`).
+  `inactive_component` / 422 `invalid_component`; `withoutComponentId`
+  детерминирован от исходного `localId`).
 - `PprWaitingTask` (JSON в `stringBox` под `ppr_active`): ключ `target_path`.
 
 Правила изменения — `code-conventions.md`, раздел «Модели».

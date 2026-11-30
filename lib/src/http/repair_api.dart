@@ -444,8 +444,10 @@ extension RepairApi on API {
     }
 
     final streamed = await _client.send(request).timeout(API._uploadTimeout);
-    final body =
-        await streamed.stream.bytesToString().timeout(API._uploadTimeout);
+    final bodyBytes =
+        await streamed.stream.toBytes().timeout(API._uploadTimeout);
+    const utf8Decoder = Utf8Decoder(allowMalformed: true);
+    final body = utf8Decoder.convert(bodyBytes);
 
     if (streamed.statusCode == 200 || streamed.statusCode == 201) {
       final List<dynamic> data = jsonDecode(body);
@@ -453,16 +455,14 @@ extension RepairApi on API {
           .map((json) => RepairPhoto.fromJson(json as Map<String, dynamic>))
           .toList();
     }
-    final notOpen =
-        RepairNotOpenException.fromResponse(streamed.statusCode, body);
-    if (notOpen != null) throw notOpen;
-    final denied =
-        AccessDeniedException.fromResponse(streamed.statusCode, body);
-    if (denied != null) throw denied;
-    throw Exception(_detailFromBody(
-      body,
+    _throwServerError(
+      http.Response.bytes(
+        bodyBytes,
+        streamed.statusCode,
+        headers: streamed.headers,
+      ),
       'Не удалось загрузить фото: ${streamed.statusCode}',
-    ));
+    );
   }
 
   Future<void> deleteRepairPhoto(String repairUuid, String photoUuid) async {

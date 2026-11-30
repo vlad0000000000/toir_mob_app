@@ -1,5 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
 import 'package:qr_scan_industry/src/model/pending_repair_update.dart';
+import 'package:qr_scan_industry/src/model/repair.dart';
 import 'package:qr_scan_industry/src/model/repair_conflict.dart';
 
 /// Переходы состояния неотправленной правки ремонта.
@@ -84,6 +88,74 @@ void main() {
       // baseStatus задаётся первой правкой; подмена его свежим серверным
       // статусом стирала бы сам признак.
       expect(rejected().clearRejection().isStatusConflict, isFalse);
+    });
+  });
+
+  group('photosOnly', () {
+    test('сохраняется при изменении фото и сбрасывается при правке формы', () {
+      final onlyPhotos = PendingRepairUpdate(
+        repairUuid: 'r-2',
+        repairId: 129,
+        equipmentName: 'Компрессор',
+        baseStatus: 'open',
+        createdAt: DateTime.utc(2026, 11, 29, 10),
+        photoPaths: const ['p1.jpg'],
+        photosOnly: true,
+      );
+
+      final withAnotherPhoto =
+          onlyPhotos.copyWith(photoPaths: const ['p1.jpg', 'p2.jpg']);
+      expect(withAnotherPhoto.photosOnly, isTrue);
+
+      final withComment = withAnotherPhoto.copyWith(comment: 'Новый текст');
+      expect(withComment.photosOnly, isFalse);
+    });
+
+    test('переживает запись в Hive и читается как false для старых записей',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('pru_photos_only');
+      Hive.init(dir.path);
+      Hive.registerAdapter(PendingRepairUpdateAdapter(), override: true);
+      Hive.registerAdapter(RepairConsumptionAdapter(), override: true);
+      try {
+        final box = await Hive.openBox<PendingRepairUpdate>('pru_test');
+        final item = PendingRepairUpdate(
+          repairUuid: 'r-3',
+          repairId: 130,
+          equipmentName: 'Насос',
+          baseStatus: 'open',
+          createdAt: DateTime.utc(2026, 11, 29, 12),
+          photoPaths: const ['p1.jpg'],
+          photosOnly: true,
+          sourceDraftLocalId: 'draft-src-1',
+          photoErrors: const {'p1.jpg': 'Максимум 10 фотографий'},
+        );
+        await box.put(item.repairUuid, item);
+        await box.close();
+
+        final reopened = await Hive.openBox<PendingRepairUpdate>('pru_test');
+        final restored = reopened.get('r-3');
+        expect(restored, isNotNull);
+        expect(restored!.photosOnly, isTrue);
+        expect(restored.sourceDraftLocalId, 'draft-src-1');
+        expect(restored.photoPaths, ['p1.jpg']);
+        expect(restored.photoErrors, {'p1.jpg': 'Максимум 10 фотографий'});
+        // Удаление проблемного пути автоматически очищает его ошибку.
+        expect(restored.copyWith(photoPaths: const []).photoErrors, isEmpty);
+        // `rebased` и `clearRejection(clearPhotoErrors: false)` сохраняют
+        // ошибки оставшихся фото.
+        expect(
+          restored.rebased(etag: '"e2"', state: '{}').photoErrors,
+          {'p1.jpg': 'Максимум 10 фотографий'},
+        );
+        expect(
+          restored.clearRejection(clearPhotoErrors: false).photoErrors,
+          {'p1.jpg': 'Максимум 10 фотографий'},
+        );
+      } finally {
+        await Hive.close();
+        await dir.delete(recursive: true);
+      }
     });
   });
 }

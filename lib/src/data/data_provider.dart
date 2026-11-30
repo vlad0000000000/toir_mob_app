@@ -51,6 +51,7 @@ import 'cache_commit_queue.dart';
 import 'conditional_cache.dart';
 import 'generation_pass.dart';
 import 'mobile_installation.dart';
+import 'pending_repair_swap_coordinator.dart';
 import 'repair_photo_files.dart';
 import '../repairs/repair_delivery.dart';
 import '../repairs/repair_edit_base.dart';
@@ -222,6 +223,7 @@ class DataProvider {
     _rebuildSparePartIndex();
     _rebuildClosedTaskIndex();
     _repairs = repairBox.values.toList();
+    _loadSupersededDraftIds();
     _refreshActiveRepairsCount();
     refreshRejectedScansCount();
     refreshRejectedUsageCount();
@@ -295,6 +297,12 @@ class DataProvider {
   final GenerationPass<void> _scanSync = GenerationPass<void>();
   final GenerationPass<void> _periodicTaskSync = GenerationPass<void>();
   final GenerationPass<int> _pendingRepairsSync = GenerationPass<int>();
+
+  /// Координатор замены черновиков «на всё оборудование» и восстановления
+  /// оборванных замен: держит общий замок для записи/удаления и дедупликацию
+  /// параллельных нажатий по `localId`.
+  final PendingRepairSwapCoordinator _draftSwap =
+      PendingRepairSwapCoordinator();
 
   /// Поколение для проходов очередей отправки — одно на всё время жизни:
   /// очереди к аккаунту не привязаны, и присоединяться к идущему проходу
@@ -872,6 +880,7 @@ class DataProvider {
     // Отметки событий оборудования и записей ремонтов — прошлого аккаунта.
     _equipmentEventSeqOf.clear();
     _repairSeqOf.clear();
+    _draftSwap.clearCompletedDrafts();
     // Сама очистка — в той же очереди, что и записи синхронизации. Запись,
     // которая уже идёт, доделается, и очистка сотрёт её результат; всё, что
     // встанет следом, увидит новое поколение и писать не станет. Без очереди
@@ -1592,6 +1601,7 @@ class DataProvider {
     final now = DateTime.now();
     final drafts = pendingRepairBox.values.where((draft) {
       if (!isMine(draft)) return false;
+      if (isSupersededDraft(draft)) return false;
       if (draft.isScheduledAt(now)) return false;
       final uuid = draft.serverUuid;
       return uuid == null || !known.contains(uuid);
@@ -1603,11 +1613,96 @@ class DataProvider {
     repairsRevision.value++;
   }
 
+  static const String _supersededDraftsKey = 'superseded_repair_drafts';
+
+  void _loadSupersededDraftIds() {
+    final raw = stringBox.get(_supersededDraftsKey);
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        _draftSwap.loadSupersededIds(decoded.whereType<String>());
+      }
+    } catch (e) {
+      _dataLog.warning('Не удалось прочитать список заменённых черновиков: $e');
+    }
+  }
+
+  Future<bool> _persistSupersededDraftIds(Set<String> ids) async {
+    try {
+      if (ids.isEmpty) {
+        await stringBox.delete(_supersededDraftsKey);
+      } else {
+        await stringBox.put(_supersededDraftsKey, jsonEncode(ids.toList()));
+      }
+      return true;
+    } catch (e) {
+      _dataLog.warning(
+        'Не удалось сохранить список заменённых черновиков: $e',
+      );
+      return false;
+    }
+  }
+
+  /// `localId` черновиков, чьи правки или фото уже перенесены в
+  /// `pendingRepairUpdateBox` (устойчивая отметка переноса).
+  Set<String> _handedOffDraftIds() => {
+        for (final update in pendingRepairUpdateBox.values)
+          if ((update.sourceDraftLocalId ?? '').isNotEmpty)
+            update.sourceDraftLocalId!,
+      };
+
+  /// Исходный черновик уже заменён версией «на всё оборудование» или перенесён
+  /// в очередь правок (`pendingRepairUpdateBox`): в боксе лежит его замена,
+  /// правка с `sourceDraftLocalId` либо устойчивая отметка в `stringBox`.
+  bool isSupersededDraft(PendingRepair draft) => _draftSwap.isSupersededDraft(
+        draft,
+        pendingRepairBox.containsKey,
+        handedOffDraftIds: _handedOffDraftIds(),
+      );
+
+  /// Долечивает оборванные замены «на всё оборудование» и переносы в очередь
+  /// правок до показа списка черновиков.
+  Future<void> recoverInterruptedDraftSwaps() async {
+    final removed = await _draftSwap.recoverInterruptedSwaps(
+      snapshot: () => pendingRepairBox.values.toList(),
+      containsKey: pendingRepairBox.containsKey,
+      delete: pendingRepairBox.delete,
+      handedOffDraftIds: _handedOffDraftIds,
+      persistSuperseded: _persistSupersededDraftIds,
+      onDeleteError: (localId, error) => _dataLog.warning(
+        'Не удалось удалить остаток заменённого черновика $localId: $error',
+      ),
+    );
+    if (removed > 0) {
+      _refreshActiveRepairsCount();
+    }
+  }
+
+  /// Серверный UUID ремонта, в который недавно превратился отправленный
+  /// черновик [localId] (если он уже удалён из `pendingRepairBox`).
+  String? completedDraftServerUuid(String localId) =>
+      _draftSwap.completedDraftFor(localId)?.serverUuid;
+
+  /// Помечает [localId] как черновик с идущим прямым `POST` с экрана создания,
+  /// чтобы фоновая очередь не отправляла его параллельно.
+  void beginDirectRepairSubmit(String localId) =>
+      _draftSwap.beginDirectSubmit(localId);
+
+  /// Снимает пометку прямого `POST` для [localId].
+  void endDirectRepairSubmit(String localId) =>
+      _draftSwap.endDirectSubmit(localId);
+
+  /// Идёт ли прямо сейчас прямой `POST` для черновика [localId].
+  bool isDirectRepairSubmitting(String localId) =>
+      _draftSwap.isDirectSubmitting(localId);
+
   /// Черновики ремонтов, ждущие отправки. Порядок — от новых к старым, как в
   /// списке ремонтов.
   List<PendingRepair> get pendingRepairs {
-    final drafts =
-        pendingRepairBox.values.where((draft) => isMine(draft)).toList();
+    final drafts = pendingRepairBox.values
+        .where((draft) => isMine(draft) && !isSupersededDraft(draft))
+        .toList();
     drafts.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return drafts;
   }
@@ -1623,6 +1718,7 @@ class DataProvider {
       (draft) =>
           draft.equipmentUuid == uuid &&
           isMine(draft) &&
+          !isSupersededDraft(draft) &&
           !draft.isScheduledAt(now),
     );
   }
@@ -1646,24 +1742,359 @@ class DataProvider {
         hasHoldingRepairDraft(uuid);
   }
 
-  /// Кладёт черновик в очередь. Ключ бокса — `localId`, он же
-  /// `Idempotency-Key`: повторная запись того же черновика перезаписывает
-  /// запись, а не плодит вторую.
-  Future<void> addPendingRepair(PendingRepair draft) async {
+  Future<void> _putPendingRepair(PendingRepair draft) async {
     draft.ownerUuid ??= _currentUserUuid;
     draft.ownerServer ??= API.baseUrl;
     await pendingRepairBox.put(draft.localId, draft);
     _refreshActiveRepairsCount();
   }
 
-  /// Удаляет черновик **вместе с файлами** его снимков: иначе они остались бы
-  /// в каталоге приложения навсегда, без владельца (п. 4.5.8 отчёта).
-  Future<void> deletePendingRepair(String localId) async {
-    final draft = pendingRepairBox.get(localId);
-    await pendingRepairBox.delete(localId);
-    if (draft != null) await RepairPhotoFiles.deleteAll(draft.photoPaths);
-    _refreshActiveRepairsCount();
+  /// Кладёт черновик в очередь. Ключ бокса — `localId`, он же
+  /// `Idempotency-Key`: повторная запись того же черновика перезаписывает
+  /// запись, а не плодит вторую.
+  ///
+  /// Владелец и сервер фиксируются синхронно **до** ожидания замка: если
+  /// обходчик закроет форму и выйдет, пока запись ждёт замок, черновик не
+  /// сохранится «ничьим» и не достанется следующему пользователю.
+  Future<void> addPendingRepair(PendingRepair draft) {
+    draft.ownerUuid ??= _currentUserUuid;
+    draft.ownerServer ??= API.baseUrl;
+    return _draftSwap.runExclusive(() async {
+      if (isSupersededDraft(draft)) return;
+      await _putPendingRepair(draft);
+    });
   }
+
+  /// Атомарно обновляет существующий черновик [localId] под общим замком,
+  /// проверяя, что он ещё лежит в боксе и не заменён версией «на всё
+  /// оборудование». Возвращает `false`, если черновик уже уехал, удалён или
+  /// заменён.
+  Future<bool> updatePendingRepair(
+    String localId,
+    PendingRepair Function(PendingRepair current) transform,
+  ) {
+    final ownerUuid = _currentUserUuid;
+    final ownerServer = API.baseUrl;
+    return _draftSwap.runExclusive(() async {
+      final current = pendingRepairBox.get(localId);
+      if (current == null || isSupersededDraft(current)) return false;
+      final updated = transform(current);
+      updated.ownerUuid ??= current.ownerUuid ?? ownerUuid;
+      updated.ownerServer ??= current.ownerServer ?? ownerServer;
+      await _putPendingRepair(updated);
+      return true;
+    });
+  }
+
+  /// Атомарно сохраняет правку формы черновика [localId] под общим замком.
+  ///
+  /// Если черновик был заменён версией «на всё оборудование», обновляет замену.
+  /// Если фоновая отправка успела завершить черновик и создать серверный ремонт
+  /// непосредственно перед нажатием «Сохранить» / «Отправить», введённые
+  /// комментарий, расход и флаг отправки не теряются, а переносятся в очередь
+  /// правок (`PendingRepairUpdate`) созданного серверного ремонта.
+  Future<DraftSaveResult> saveDraftOrQueueServerUpdate({
+    required String localId,
+    required String comment,
+    required List<RepairConsumption> consumptions,
+    required bool submitForReview,
+  }) {
+    final ownerUuid = _currentUserUuid;
+    final ownerServer = API.baseUrl;
+    return _draftSwap.runExclusive(() async {
+      var target = pendingRepairBox.get(localId);
+      if (target == null || isSupersededDraft(target)) {
+        target = pendingRepairBox.get(
+          PendingRepair.withoutComponentId(localId),
+        );
+      }
+      if (target != null) {
+        var updated = target.copyWith(
+          comment: comment,
+          consumptions: List<RepairConsumption>.from(consumptions),
+          submitForReview: submitForReview ? true : target.submitForReview,
+        );
+        if (updated.kind != RepairConflictKind.photosRejected) {
+          updated = updated.clearRejection(clearPhotoErrors: false);
+        }
+        updated.ownerUuid ??= target.ownerUuid ?? ownerUuid;
+        updated.ownerServer ??= target.ownerServer ?? ownerServer;
+        await _putPendingRepair(updated);
+        return DraftSaveResult(
+          outcome: DraftSaveOutcome.savedToDraft,
+          draftLocalId: updated.localId,
+        );
+      }
+
+      final completed = _draftSwap.completedDraftFor(localId);
+      if (completed != null &&
+          isQueueOwner(
+            completed.ownerUuid,
+            ownerUuid,
+            ownerServer: completed.ownerServer,
+            currentServer: ownerServer,
+          )) {
+        await _upsertPendingUpdateForCompletedDraft(
+          completed: completed,
+          ownerUuid: completed.ownerUuid ?? ownerUuid,
+          ownerServer: completed.ownerServer ?? ownerServer,
+          comment: comment,
+          consumptions: consumptions,
+          submitForReview: submitForReview,
+          photosOnly: false,
+          sourceDraftLocalId: localId,
+          // Основа для If-Match неизвестна на момент переноса — защищаем
+          // серверные изменения администратора от тихой перезаписи.
+          defaultBaseEtag: unknownBaseEtag,
+        );
+        return DraftSaveResult(
+          outcome: DraftSaveOutcome.queuedForServerRepair,
+          serverUuid: completed.serverUuid,
+        );
+      }
+
+      return const DraftSaveResult(outcome: DraftSaveOutcome.draftRemoved);
+    });
+  }
+
+  /// Ищет запись правки ремонта [repairUuid], принадлежащую строго владельцу
+  /// [ownerUuid] на сервере [ownerServer] — без обращения к текущему
+  /// авторизованному пользователю (защита от смешения очередей после смены
+  /// аккаунта).
+  PendingRepairUpdate? _findUpdateForOwner(
+    String repairUuid, {
+    required String? ownerUuid,
+    required String? ownerServer,
+  }) {
+    final exactKey = pendingRepairUpdateKey(repairUuid, ownerUuid, ownerServer);
+    final exact = pendingRepairUpdateBox.get(exactKey);
+    if (exact != null &&
+        isQueueOwner(
+          exact.ownerUuid,
+          ownerUuid,
+          ownerServer: exact.ownerServer,
+          currentServer: ownerServer,
+        )) {
+      return exact;
+    }
+    for (final legacyKey in {
+      if (ownerUuid != null && ownerUuid.isNotEmpty)
+        pendingRepairUpdateKey(repairUuid, ownerUuid),
+      repairUuid,
+    }) {
+      if (legacyKey == exactKey) continue;
+      final candidate = pendingRepairUpdateBox.get(legacyKey);
+      if (candidate != null &&
+          isQueueOwner(
+            candidate.ownerUuid,
+            ownerUuid,
+            ownerServer: candidate.ownerServer,
+            currentServer: ownerServer,
+          )) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  Future<String> _upsertPendingUpdateForCompletedDraft({
+    required CompletedDraftInfo completed,
+    required String? ownerUuid,
+    required String? ownerServer,
+    String? comment,
+    List<RepairConsumption>? consumptions,
+    bool? submitForReview,
+    List<String> addPhotoPaths = const [],
+    Map<String, String> addPhotoErrors = const {},
+    required bool photosOnly,
+    bool rejectIfNotOpen = false,
+    String? sourceDraftLocalId,
+    String? defaultBaseEtag,
+    bool allowServerCacheLookup = true,
+  }) async {
+    final existing = _findUpdateForOwner(
+      completed.serverUuid,
+      ownerUuid: ownerUuid,
+      ownerServer: ownerServer,
+    );
+    final serverRepair =
+        allowServerCacheLookup ? repairBox.get(completed.serverUuid) : null;
+    final currentStatus = serverRepair?.status ?? completed.status;
+    final notOpen = currentStatus == RepairStatuses.underReview ||
+        currentStatus == RepairStatuses.closed;
+
+    final mergedPhotos = [
+      ...?existing?.photoPaths,
+      for (final path in addPhotoPaths)
+        if (!(existing?.photoPaths.contains(path) ?? false)) path,
+    ];
+    final mergedPhotoErrors = <String, String>{
+      ...?existing?.photoErrors,
+      for (final entry in addPhotoErrors.entries)
+        if (mergedPhotos.contains(entry.key)) entry.key: entry.value,
+    };
+
+    PendingRepairUpdate nextUpdate;
+    if (existing != null) {
+      if (photosOnly) {
+        nextUpdate = existing.copyWith(
+          photoPaths: mergedPhotos,
+          photoErrors: mergedPhotoErrors,
+          sourceDraftLocalId: sourceDraftLocalId,
+        );
+      } else {
+        nextUpdate = existing.copyWith(
+          comment: comment ?? existing.comment,
+          consumptions: consumptions != null
+              ? List<RepairConsumption>.from(consumptions)
+              : existing.consumptions,
+          submitForReview: submitForReview ?? existing.submitForReview,
+          photoPaths: mergedPhotos,
+          photoErrors: mergedPhotoErrors,
+          photosOnly: false,
+          sourceDraftLocalId: sourceDraftLocalId,
+        );
+        if (nextUpdate.kind != RepairConflictKind.photosRejected) {
+          nextUpdate = nextUpdate.clearRejection(clearPhotoErrors: false);
+        }
+        if (nextUpdate.baseEtag == null && defaultBaseEtag != null) {
+          nextUpdate = nextUpdate.withBase(etag: defaultBaseEtag, state: null);
+        }
+      }
+    } else {
+      nextUpdate = PendingRepairUpdate(
+        repairUuid: completed.serverUuid,
+        repairId: serverRepair?.id ?? completed.repairId,
+        equipmentName: serverRepair?.equipmentName ?? completed.equipmentName,
+        baseStatus: currentStatus,
+        createdAt: DateTime.now(),
+        comment: comment ?? serverRepair?.comment ?? completed.comment,
+        consumptions: List<RepairConsumption>.from(
+          consumptions ??
+              serverRepair?.actualConsumptions ??
+              completed.consumptions,
+        ),
+        submitForReview: submitForReview ?? false,
+        photoPaths: mergedPhotos,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        baseEtag: photosOnly ? null : defaultBaseEtag,
+        photosOnly: photosOnly,
+        sourceDraftLocalId: sourceDraftLocalId,
+        photoErrors: mergedPhotoErrors,
+      );
+    }
+
+    if (rejectIfNotOpen && notOpen && !nextUpdate.isRejected) {
+      final isPhotosOnly = nextUpdate.photosOnly;
+      nextUpdate = nextUpdate.markRejected(
+        reason: isPhotosOnly && currentStatus == RepairStatuses.underReview
+            ? RepairCardStrings.photosAfterSubmit
+            : repairNotOpenMessage(currentStatus),
+        serverStatus: currentStatus,
+        conflictKind: isPhotosOnly
+            ? RepairConflictKind.photosRejected.code
+            : currentStatus == RepairStatuses.closed
+                ? RepairConflictKind.repairClosed.code
+                : RepairConflictKind.other.code,
+      );
+    }
+
+    nextUpdate.ownerUuid ??= ownerUuid;
+    nextUpdate.ownerServer ??= ownerServer;
+    final updateKey = updateKeyOf(nextUpdate);
+    if (existing != null) {
+      final existingKey = updateKeyOf(existing);
+      if (existingKey != updateKey) {
+        await pendingRepairUpdateBox.delete(existingKey);
+      }
+    }
+    await pendingRepairUpdateBox.put(updateKey, nextUpdate);
+    repairsRevision.value++;
+    return updateKey;
+  }
+
+  /// Атомарно прикрепляет локальный снимок [photoPath] к черновику [localId].
+  ///
+  /// Если исходный черновик уже заменён (даже если сам исходник уже удалён),
+  /// находит его замену по детерминированному ключу. Если фоновая отправка
+  /// успела создать ремонт и удалить черновик, пока камера или диск
+  /// обрабатывали кадр, снимок не теряется, а переходит в `photosOnly`-запись
+  /// очереди правок созданного серверного ремонта (без `PATCH` полей).
+  Future<DraftPhotoAttachResult> attachPhotoToPendingRepair(
+    String localId,
+    String photoPath,
+  ) async {
+    final ownerUuid = _currentUserUuid;
+    final ownerServer = API.baseUrl;
+    final result = await _draftSwap.runExclusive(() async {
+      var target = pendingRepairBox.get(localId);
+      if (target == null || isSupersededDraft(target)) {
+        target = pendingRepairBox.get(
+          PendingRepair.withoutComponentId(localId),
+        );
+      }
+      if (target != null) {
+        final updated = target.photoPaths.contains(photoPath)
+            ? target
+            : target.copyWith(photoPaths: [...target.photoPaths, photoPath]);
+        updated.ownerUuid ??= target.ownerUuid ?? ownerUuid;
+        updated.ownerServer ??= target.ownerServer ?? ownerServer;
+        await _putPendingRepair(updated);
+        return DraftPhotoAttachResult(
+          outcome: DraftPhotoAttachOutcome.attachedToDraft,
+          draftLocalId: updated.localId,
+          serverUuid: updated.serverUuid,
+        );
+      }
+
+      final completed = _draftSwap.completedDraftFor(localId);
+      if (completed != null &&
+          isQueueOwner(
+            completed.ownerUuid,
+            ownerUuid,
+            ownerServer: completed.ownerServer,
+            currentServer: ownerServer,
+          )) {
+        await _upsertPendingUpdateForCompletedDraft(
+          completed: completed,
+          ownerUuid: completed.ownerUuid ?? ownerUuid,
+          ownerServer: completed.ownerServer ?? ownerServer,
+          addPhotoPaths: [photoPath],
+          photosOnly: true,
+          rejectIfNotOpen: true,
+        );
+        return DraftPhotoAttachResult(
+          outcome: DraftPhotoAttachOutcome.queuedForServerRepair,
+          serverUuid: completed.serverUuid,
+        );
+      }
+
+      return const DraftPhotoAttachResult(
+        outcome: DraftPhotoAttachOutcome.draftRemoved,
+      );
+    });
+    return result;
+  }
+
+  /// Удаляет черновик и файлы его снимков, на которые больше никто в очередях
+  /// не ссылается: иначе при обрыве между записью замены черновика и удалением
+  /// старого (или при переносе в правку) удаление старого стёрло бы файлы,
+  /// нужные новой записи.
+  Future<void> deletePendingRepair(String localId) =>
+      _draftSwap.runExclusive(() async {
+        final draft = pendingRepairBox.get(localId);
+        await pendingRepairBox.delete(localId);
+        if (draft != null && draft.photoPaths.isNotEmpty) {
+          final stillReferenced = referencedPhotoPaths;
+          final orphanPaths = [
+            for (final path in draft.photoPaths)
+              if (!stillReferenced.contains(path)) path,
+          ];
+          await RepairPhotoFiles.deleteAll(orphanPaths);
+        }
+        _refreshActiveRepairsCount();
+      });
 
   /// Все неотправленные правки ремонтов вошедшего обходчика — для блока «Не
   /// отправлено» в «Ремонтах»: правка, чей ремонт в списке не виден, иначе
@@ -1755,8 +2186,19 @@ class DataProvider {
     key ??= _myUpdateKey(repairUuid);
     if (key == null) return;
     final update = pendingRepairUpdateBox.get(key);
+    final sourceDraftId = update?.sourceDraftLocalId ?? '';
+    if (sourceDraftId.isNotEmpty) {
+      await ensureHandoffSourceSettled(sourceDraftId);
+    }
     await pendingRepairUpdateBox.delete(key);
-    if (update != null) await RepairPhotoFiles.deleteAll(update.photoPaths);
+    if (update != null && update.photoPaths.isNotEmpty) {
+      final stillReferenced = referencedPhotoPaths;
+      final orphanPaths = [
+        for (final path in update.photoPaths)
+          if (!stillReferenced.contains(path)) path,
+      ];
+      await RepairPhotoFiles.deleteAll(orphanPaths);
+    }
     repairsRevision.value++;
   }
 

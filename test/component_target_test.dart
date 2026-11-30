@@ -335,7 +335,8 @@ void main() {
       return stored;
     }
 
-    test('сохраняет и восстанавливает путь компонента и явное «всё оборудование»',
+    test(
+        'сохраняет и восстанавливает путь компонента и явное «всё оборудование»',
         () async {
       final withComponent = Task.fromJson(_taskJson(
         target: {

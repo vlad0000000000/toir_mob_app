@@ -79,7 +79,8 @@ void main() {
         ),
       ));
 
-      expect(find.byIcon(Icons.check_box_outline_blank_rounded), findsOneWidget);
+      expect(
+          find.byIcon(Icons.check_box_outline_blank_rounded), findsOneWidget);
       expect(find.text('Привод', findRichText: true), findsOneWidget);
 
       await tester.tap(find.byTooltip(RepairStrings.componentClearTooltip));
@@ -122,10 +123,13 @@ void main() {
         ),
       ));
 
-      expect(find.text(RepairStrings.componentAllEquipmentOption), findsOneWidget);
+      expect(
+          find.text(RepairStrings.componentAllEquipmentOption), findsOneWidget);
       expect(find.byType(SvgPicture), findsOneWidget);
-      expect(find.byIcon(Icons.check_box_outline_blank_rounded), findsOneWidget);
-      expect(find.byIcon(Icons.radio_button_unchecked_rounded), findsNWidgets(2));
+      expect(
+          find.byIcon(Icons.check_box_outline_blank_rounded), findsOneWidget);
+      expect(
+          find.byIcon(Icons.radio_button_unchecked_rounded), findsNWidgets(2));
       expect(find.text('Привод  DRIVE', findRichText: true), findsOneWidget);
       expect(
         find.text('Натяжной барабан НБ-1  NB-1', findRichText: true),
@@ -190,7 +194,8 @@ void main() {
       await tester.tap(find.text('Открыть'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Натяжной барабан НБ-1  NB-1', findRichText: true));
+      await tester
+          .tap(find.text('Натяжной барабан НБ-1  NB-1', findRichText: true));
       await tester.pumpAndSettle();
       expect(result?.component?.uuid, _nodeDrum.uuid);
 

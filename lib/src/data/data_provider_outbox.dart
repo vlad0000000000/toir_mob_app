@@ -76,8 +76,16 @@ extension DataProviderOutbox on DataProvider {
         continue;
       }
       if (!pendingRepairBox.containsKey(draft.localId)) continue;
-      await deletePendingRepair(draft.localId);
-      dropped++;
+      // Завершаем через `completePendingRepair`, а не `deletePendingRepair`:
+      // если у отклонённого черновика остались неподтверждённые снимки или
+      // более свежая правка формы, файлы не удалятся — остаток перейдёт в
+      // очередь правок созданного ремонта с видимой причиной отказа.
+      final completed = await completePendingRepair(
+        draft,
+        serverRepair: server,
+        submittedOnServer: true,
+      );
+      if (completed) dropped++;
     }
     final updates = [
       for (final update in pendingRepairUpdateBox.values)
@@ -118,6 +126,15 @@ extension DataProviderOutbox on DataProvider {
     final stored = _sameQueuedEdit(sent);
     if (stored == null) return;
     await pendingRepairUpdateBox.put(updateKeyOf(sent), mark(stored));
+  }
+
+  Future<bool> _dropPhotosOnlyUpdate(PendingRepairUpdate sent) async {
+    final key = updateKeyOf(sent);
+    final stored = pendingRepairUpdateBox.get(key);
+    if (stored == null) return true;
+    if (!stored.photosOnly || stored.hasPhotoWork) return false;
+    await deletePendingRepairUpdate(sent.repairUuid, key: key);
+    return true;
   }
 
   /// Поля правки [sent] уже на сервере. Запись удаляется, только если за
@@ -213,11 +230,30 @@ extension DataProviderOutbox on DataProvider {
   }
 
   Future<int> _syncPendingRepairsImpl() async {
+    // Долечиваем оборванную замену «на всё оборудование» под тем же замком,
+    // что и сама замена: фоновая очередь не может увидеть незавершённый `put`
+    // в памяти Hive и удалить исходный черновик до записи замены на диск.
+    // Сбой удаления отдельного остатка не прерывает проход и все остальные
+    // очереди — заменённый исходник исключается из снимка, а удаление
+    // повторится на следующем цикле.
+    final drafts = await _draftSwap.prepareOutboxSnapshot(
+      snapshot: () => pendingRepairBox.values.toList(),
+      containsKey: pendingRepairBox.containsKey,
+      delete: pendingRepairBox.delete,
+      handedOffDraftIds: _handedOffDraftIds,
+      persistSuperseded: _persistSupersededDraftIds,
+      onDeleteError: (localId, error) => _outboxLog.warning(
+        'не удалось удалить остаток заменённого черновика $localId: $error',
+      ),
+    );
     var sent = 0;
-    for (final draft in pendingRepairBox.values.toList()) {
+    for (final draft in drafts) {
       // Черновик другого обходчика с его токеном не уходит: ждёт, пока тот
       // снова войдёт на этом телефоне (п. 1.5 отчёта).
       if (!isMine(draft)) continue;
+      // Черновик прямо сейчас отправляется прямым POST с экрана создания —
+      // пропускаем, чтобы не гонять параллельный запрос до ответа формы.
+      if (_draftSwap.isDirectSubmitting(draft.localId)) continue;
       // Отклонённые не долбим на каждом цикле: причина никуда не денется
       // сама («Для этого оборудования уже есть ремонт»), а обходчик увидит
       // её в списке и решит — повторить вручную или удалить черновик.
@@ -243,26 +279,35 @@ extension DataProviderOutbox on DataProvider {
       bool switched() =>
           isStaleCacheGeneration(generation) || session != _accessSession;
       try {
+        var uploadedPhotos = <String>{};
+        Repair? createdRepair;
+        // Перед началом отправки перечитываем черновик под замком и проверяем
+        // наличие, владельца, замену и сессию: пока предыдущий черновик ждал
+        // сети, этот могли удалить с экрана, заменить или сменить аккаунт.
+        // Тело создания (включая норму ЗИП по правам текущей сессии) фиксируем
+        // здесь же — строго после проверки сессии.
+        final prepared = await _draftSwap.runExclusive(() async {
+          if (switched()) return null;
+          if (_draftSwap.isDirectSubmitting(current.localId)) return null;
+          final latest = pendingRepairBox.get(current.localId);
+          if (latest == null) return null;
+          if (isSupersededDraft(latest)) return null;
+          if (!isMine(latest) || latest.isRejected) return null;
+          if (latest.serverUuid != null || latest.isCreateFrozen) return latest;
+          final frozen = latest.freezeCreate(
+            normUuid:
+                sectionAccess.spareParts ? latest.consumptionNormUuid : null,
+          );
+          await pendingRepairBox.put(frozen.localId, frozen);
+          return frozen;
+        });
+        if (prepared == null || switched()) continue;
+        current = prepared;
+
         // Ремонт создаём только если его ещё нет: на повторном проходе
         // (например, когда доехал ремонт, но не доехали снимки) черновик уже
         // помнит серверный uuid.
         if (current.serverUuid == null) {
-          // Тело создания фиксируем при первой отправке и пишем **до**
-          // запроса: сервер сверяет ключ с телом, и повтор после потерянного
-          // ответа обязан совпасть, даже если обходчик с тех пор поправил
-          // комментарий или право на ЗИП пропало. Норма — только с правом:
-          // без него сервер отклоняет создание с нормой целиком.
-          if (!current.isCreateFrozen) {
-            current = current.freezeCreate(
-              normUuid:
-                  sectionAccess.spareParts ? current.consumptionNormUuid : null,
-            );
-            if (!pendingRepairBox.containsKey(current.localId)) continue;
-            await pendingRepairBox.put(current.localId, current);
-          }
-          // Фиксация тела — ожидание: сменись за него аккаунт, ремонт A
-          // создался бы от имени B. Тело уже записано — повтор A совпадёт.
-          if (switched()) continue;
           // Номер — до запроса: о ремонте прав ответ запроса, начатого позже
           // ([DataProvider.beginRepairRequest]).
           final createSeq = beginRepairRequest();
@@ -278,22 +323,24 @@ extension DataProviderOutbox on DataProvider {
             // сервер сам откроет ремонт сразу.
             schedule: current.schedule,
           );
+          createdRepair = repair;
           await upsertRepair(
             repair,
             generation: generation,
             requestSeq: createSeq,
           );
-          // Записываем uuid до загрузки снимков: если приложение убьют
-          // посреди неё, следующий проход не создаст второй ремонт. И при
-          // смене аккаунта тоже: черновик — запись A в общей очереди, и без
-          // uuid A, войдя снова, создал бы второй ремонт.
-          current = current.copyWith(serverUuid: repair.uuid);
-          // Черновик мог быть удалён с экрана, пока запрос был в полёте.
-          // Возвращать его в бокс нельзя: обходчик уже решил, что не хочет
-          // его видеть, а ремонт на сервере всё равно создан и придёт со
-          // следующей синхронизацией.
-          if (!pendingRepairBox.containsKey(current.localId)) continue;
-          await pendingRepairBox.put(current.localId, current);
+          // Записываем uuid до загрузки снимков под общим замком, перечитывая
+          // актуальный черновик: пока шёл запрос создания, обходчик мог
+          // добавить снимок или удалить черновик с экрана.
+          final saved = await _draftSwap.runExclusive(() async {
+            final latest = pendingRepairBox.get(current.localId);
+            if (latest == null) return null;
+            final next = latest.copyWith(serverUuid: repair.uuid);
+            await pendingRepairBox.put(next.localId, next);
+            return next;
+          });
+          if (saved == null) continue;
+          current = saved;
           if (switched()) continue;
         }
 
@@ -302,8 +349,12 @@ extension DataProviderOutbox on DataProvider {
         // расхода висел бы с пометкой «Не отправлено» до самой даты начала,
         // хотя сервер его уже принял.
         if (!current.hasWorkAfterCreate) {
-          await deletePendingRepair(current.localId);
-          sent++;
+          final completed = await completePendingRepair(
+            current,
+            uploadedPhotos: uploadedPhotos,
+            serverRepair: createdRepair,
+          );
+          if (completed) sent++;
           continue;
         }
 
@@ -323,21 +374,64 @@ extension DataProviderOutbox on DataProvider {
             ? created.isScheduled && created.startedAt.isAfter(now)
             : current.isScheduledAt(now);
         if (waitsForStart) continue;
-        final left = await _uploadPhotos(
+        final attemptedPhotos = List<String>.from(current.photoPaths);
+        final photoResult = await _uploadPhotos(
           current.serverUuid!,
-          current.photoPaths,
+          attemptedPhotos,
           stop: switched,
+          skipPaths: current.photoErrors.keys.toSet(),
         );
-        if (left.isNotEmpty) {
-          // Часть снимков не ушла — черновик остаётся в очереди ровно с
-          // ними. Отправленные уже вычеркнуты и повторно не полетят.
-          if (!pendingRepairBox.containsKey(current.localId)) continue;
-          await pendingRepairBox.put(
-            current.localId,
-            current.copyWith(photoPaths: left),
-          );
-          continue;
+        final left = photoResult.left;
+        final leftSet = left.toSet();
+        uploadedPhotos = {
+          for (final path in attemptedPhotos)
+            if (!leftSet.contains(path)) path,
+        };
+        if (attemptedPhotos.isNotEmpty) {
+          // Вычёркиваем только реально отправленные снимки из актуального
+          // черновика в боксе: пока шли запросы загрузки, обходчик мог снять
+          // ещё один кадр. При отказе сервера по конкретному снимку (`400` /
+          // пустой `2xx []`) сохраняем локальный файл и его причину в
+          // `photoErrors`, не затирая уже стоящий конфликт формы.
+          final afterPhotos = await _draftSwap.runExclusive(() async {
+            final latest = pendingRepairBox.get(current.localId);
+            if (latest == null) return null;
+            final remaining = [
+              for (final path in latest.photoPaths)
+                if (!uploadedPhotos.contains(path)) path,
+            ];
+            final mergedPhotoErrors = <String, String>{
+              for (final entry in latest.photoErrors.entries)
+                if (remaining.contains(entry.key)) entry.key: entry.value,
+              for (final entry in photoResult.rejectedPhotos.entries)
+                if (remaining.contains(entry.key)) entry.key: entry.value,
+            };
+            var next = latest.copyWith(
+              serverUuid: current.serverUuid ?? latest.serverUuid,
+              photoPaths: remaining,
+              photoErrors: mergedPhotoErrors,
+            );
+            if (mergedPhotoErrors.isNotEmpty &&
+                (!next.isRejected ||
+                    next.kind == RepairConflictKind.photosRejected)) {
+              next = next.markRejected(
+                reason: mergedPhotoErrors.values.first,
+                conflictKind: RepairConflictKind.photosRejected.code,
+              );
+            }
+            await pendingRepairBox.put(next.localId, next);
+            return next;
+          });
+          if (afterPhotos == null) continue;
+          current = afterPhotos;
+          if (current.photoPaths.isNotEmpty || current.isRejected) {
+            // Часть снимков не ушла, отклонена сервером или добавились новые.
+            continue;
+          }
         }
+        // Сессия могла смениться, пока грузились фото — завершать черновик
+        // прежнего аккаунта под чужим кэшем/сессией нельзя.
+        if (switched()) continue;
         // Последний шаг конвейера: расход, комментарий и — если обходчик уже
         // нажал «Отправить» — перевод в «На рассмотрении». Только теперь, по
         // порядку из п. 4.5.4: создание → фото → статус.
@@ -353,19 +447,28 @@ extension DataProviderOutbox on DataProvider {
         if (!commentChanged &&
             current.consumptions.isEmpty &&
             !current.submitForReview) {
-          await deletePendingRepair(current.localId);
-          sent++;
+          final completed = await completePendingRepair(
+            current,
+            uploadedPhotos: uploadedPhotos,
+            serverRepair: createdRepair ?? created,
+          );
+          if (completed) sent++;
           continue;
         }
         // Расход есть, а права на ЗИП уже нет — урезанной не отправляем,
         // иначе расход пропал бы вместе с черновиком. Держим с причиной
         // «нет прав» (см. [SectionAccess.consumptionsBlocked]).
         if (sectionAccess.consumptionsBlocked(current.consumptions)) {
-          if (!pendingRepairBox.containsKey(current.localId)) continue;
-          await pendingRepairBox.put(
-            current.localId,
-            current.markRejected(reason: repairNoRightsMessage),
-          );
+          await _draftSwap.runExclusive(() async {
+            final latest = pendingRepairBox.get(current.localId);
+            if (latest == null) return;
+            await pendingRepairBox.put(
+              current.localId,
+              latest
+                  .copyWith(serverUuid: current.serverUuid ?? latest.serverUuid)
+                  .markRejected(reason: repairNoRightsMessage),
+            );
+          });
           continue;
         }
         // Последний шаг — с токеном того, чей черновик.
@@ -388,8 +491,20 @@ extension DataProviderOutbox on DataProvider {
           generation: generation,
           requestSeq: finishSeq,
         );
-        await deletePendingRepair(current.localId);
-        sent++;
+        // Если аккаунт сменился пока летел финальный PATCH, не запускаем
+        // перенос под чужой сессией: при возврате исходного обходчика повтор
+        // с тем же `repairFinishKey` или `isSubmissionDelivered` чисто
+        // завершит запись в его собственной очереди.
+        if (switched()) continue;
+        final completed = await completePendingRepair(
+          current,
+          uploadedPhotos: uploadedPhotos,
+          serverRepair: finished,
+          submittedOnServer: current.submitForReview ||
+              finished.status == RepairStatuses.underReview ||
+              finished.status == RepairStatuses.closed,
+        );
+        if (completed) sent++;
       } catch (e) {
         // Аккаунт сменился, пока шёл запрос: отказ мог прийти и на токен B —
         // черновик A не помечаем, он уйдёт, когда A войдёт.
@@ -427,9 +542,12 @@ extension DataProviderOutbox on DataProvider {
                 current.commentChangedSinceCreate ? current.comment : null,
             consumptions: sectionAccess.consumptionsToSend(current.consumptions),
           )) {
-            if (!pendingRepairBox.containsKey(current.localId)) continue;
-            await deletePendingRepair(current.localId);
-            sent++;
+            final completed = await completePendingRepair(
+              current,
+              serverRepair: server,
+              submittedOnServer: true,
+            );
+            if (completed) sent++;
             continue;
           }
         }
@@ -458,16 +576,22 @@ extension DataProviderOutbox on DataProvider {
         // следующий разбор под A.
         if (switched()) blocking = null;
         // Удалён с экрана, пока летел запрос или шёл поиск, — пометку ставить
-        // некуда.
-        if (!pendingRepairBox.containsKey(current.localId)) continue;
-        await pendingRepairBox.put(
-          current.localId,
-          current.markRejected(
-            reason: reason,
-            conflictRepairUuid: blocking,
-            conflictKind: conflictKind,
-          ),
-        );
+        // некуда. Перечитываем актуальный черновик под замком, чтобы не
+        // затереть параллельно добавленный снимок.
+        await _draftSwap.runExclusive(() async {
+          final latest = pendingRepairBox.get(current.localId);
+          if (latest == null) return;
+          await pendingRepairBox.put(
+            current.localId,
+            latest
+                .copyWith(serverUuid: current.serverUuid ?? latest.serverUuid)
+                .markRejected(
+                  reason: reason,
+                  conflictRepairUuid: blocking,
+                  conflictKind: conflictKind,
+                ),
+          );
+        });
         _outboxLog.severe(
             'черновик ремонта ${current.localId} отклонён сервером: $e');
       }
@@ -475,7 +599,268 @@ extension DataProviderOutbox on DataProvider {
     return sent;
   }
 
-  /// Грузит снимки по одному и возвращает те, что отправить не удалось.
+  /// Атомарно завершает отправленный черновик под общим замком.
+  ///
+  /// Сверяет всю отправленную версию [current]: и фотографии, и поля формы
+  /// (комментарий, расход, флаг отправки на рассмотрение).
+  /// * Если форма не менялась и неподтверждённых фото нет — фиксирует
+  ///   [CompletedDraftInfo] и удаляет черновик (возвращает `true`).
+  /// * Если за время сетевых запросов обходчик сохранил более свежую правку
+  ///   формы или добавил снимок, а серверный ремонт уже создан — переносит
+  ///   остаток в очередь правок этого ремонта (`photosOnly: true`, если форма
+  ///   совпала и остались только фото; полноценный `PendingRepairUpdate`, если
+  ///   форма изменилась). При [submittedOnServer] (или статусе `under_review` /
+  ///   `closed`) сразу помечает остаток отказом с понятной причиной и
+  ///   сохраняет файлы, чтобы не зацикливаться на `409 repair_not_open`.
+  @visibleForTesting
+  Future<bool> completePendingRepair(
+    PendingRepair current, {
+    Set<String> uploadedPhotos = const {},
+    Repair? serverRepair,
+    bool submittedOnServer = false,
+  }) async {
+    final session = _accessSession;
+    ({String updateKey, String serverUuid, Repair serverRepair})? baseRefresh;
+    final completed = await _draftSwap.runExclusive(() async {
+      final latest = pendingRepairBox.get(current.localId);
+      if (latest == null) return true;
+      final remainingPhotos = [
+        for (final path in latest.photoPaths)
+          if (!uploadedPhotos.contains(path)) path,
+      ];
+      final sameForm = latest.sameFormAs(
+        comment: current.comment,
+        consumptions: current.consumptions,
+        submitForReview: current.submitForReview,
+      );
+      final serverUuid = current.serverUuid ?? latest.serverUuid;
+      final ownerUuid = latest.ownerUuid ?? current.ownerUuid;
+      final ownerServer = latest.ownerServer ?? current.ownerServer;
+      final ownSession = isQueueOwner(
+        ownerUuid,
+        _currentUserUuid,
+        ownerServer: ownerServer,
+        currentServer: API.baseUrl,
+      );
+      final cached = serverRepair ??
+          (ownSession && serverUuid != null && serverUuid.isNotEmpty
+              ? repairBox.get(serverUuid)
+              : null);
+      final effectiveStatus = cached?.status ??
+          (submittedOnServer
+              ? RepairStatuses.underReview
+              : RepairStatuses.open);
+      final lockedOnServer = submittedOnServer ||
+          effectiveStatus == RepairStatuses.underReview ||
+          effectiveStatus == RepairStatuses.closed;
+
+      final CompletedDraftInfo? completedInfo =
+          serverUuid != null && serverUuid.isNotEmpty
+              ? CompletedDraftInfo(
+                  serverUuid: serverUuid,
+                  repairId: cached?.id ?? 0,
+                  equipmentName: cached?.equipmentName ?? latest.equipmentName,
+                  status: effectiveStatus,
+                  comment: cached?.comment ?? current.comment,
+                  consumptions: List<RepairConsumption>.from(
+                    cached?.actualConsumptions ?? current.consumptions,
+                  ),
+                  ownerUuid: ownerUuid,
+                  ownerServer: ownerServer,
+                )
+              : null;
+
+      if (sameForm && remainingPhotos.isEmpty) {
+        if (completedInfo != null) {
+          _draftSwap.recordCompletedDraft(current.localId, completedInfo);
+        }
+        await pendingRepairBox.delete(current.localId);
+        if (latest.photoPaths.isNotEmpty) {
+          final stillReferenced = referencedPhotoPaths;
+          final orphanPaths = [
+            for (final path in latest.photoPaths)
+              if (!stillReferenced.contains(path)) path,
+          ];
+          await RepairPhotoFiles.deleteAll(orphanPaths);
+        }
+        _refreshActiveRepairsCount();
+        return true;
+      }
+
+      if (completedInfo != null) {
+        // Пишем `PendingRepairUpdate` с `sourceDraftLocalId` и `unknownBaseEtag`
+        // (для изменённой формы):
+        // * при падении до удаления `PendingRepair` наличие `sourceDraftLocalId`
+        //   завершит перенос на старте без двойной отправки;
+        // * `unknownBaseEtag` защищает чужие изменения администратора на
+        //   сервере до подтверждения ETag после снятия замка.
+        final remainingPhotoErrors = <String, String>{
+          for (final entry in latest.photoErrors.entries)
+            if (remainingPhotos.contains(entry.key)) entry.key: entry.value,
+        };
+        final updateKey = await _upsertPendingUpdateForCompletedDraft(
+          completed: completedInfo,
+          ownerUuid: completedInfo.ownerUuid,
+          ownerServer: completedInfo.ownerServer,
+          comment: sameForm ? null : latest.comment,
+          consumptions: sameForm ? null : latest.consumptions,
+          submitForReview: sameForm ? null : latest.submitForReview,
+          addPhotoPaths: remainingPhotos,
+          addPhotoErrors: remainingPhotoErrors,
+          photosOnly: sameForm,
+          rejectIfNotOpen: lockedOnServer,
+          sourceDraftLocalId: current.localId,
+          defaultBaseEtag: sameForm ? null : unknownBaseEtag,
+          allowServerCacheLookup: ownSession,
+        );
+        _draftSwap.recordCompletedDraft(current.localId, completedInfo);
+        if (_draftSwap.markSuperseded(current.localId)) {
+          final persisted =
+              await _persistSupersededDraftIds(_draftSwap.supersededIds);
+          if (!persisted) {
+            _draftSwap.clearSuperseded(current.localId);
+          }
+        }
+        // Черновик удаляем ПОСЛЕ сохранения `PendingRepairUpdate` и отметки
+        // переноса: файлы из `remainingPhotos` уже удерживаются в
+        // `pendingRepairUpdateBox`.
+        try {
+          await pendingRepairBox.delete(current.localId);
+          if (_draftSwap.clearSuperseded(current.localId)) {
+            await _persistSupersededDraftIds(_draftSwap.supersededIds);
+          }
+        } catch (e) {
+          _outboxLog.warning(
+            'не удалось удалить перенесённый черновик ${current.localId}: $e',
+          );
+        }
+        if (latest.photoPaths.isNotEmpty) {
+          final stillReferenced = referencedPhotoPaths;
+          final orphanPaths = [
+            for (final path in latest.photoPaths)
+              if (!stillReferenced.contains(path)) path,
+          ];
+          await RepairPhotoFiles.deleteAll(orphanPaths);
+        }
+        if (!sameForm && !lockedOnServer && ownSession && serverRepair != null) {
+          baseRefresh = (
+            updateKey: updateKey,
+            serverUuid: serverUuid!,
+            serverRepair: serverRepair,
+          );
+        }
+        _refreshActiveRepairsCount();
+        return false;
+      }
+
+      await pendingRepairBox.put(
+        current.localId,
+        latest.copyWith(photoPaths: remainingPhotos),
+      );
+      _refreshActiveRepairsCount();
+      return false;
+    });
+
+    if (baseRefresh != null && session == _accessSession) {
+      await _refreshTransferredEditBase(
+        updateKey: baseRefresh!.updateKey,
+        repairUuid: baseRefresh!.serverUuid,
+        serverRepair: baseRefresh!.serverRepair,
+        session: session,
+      );
+    }
+    return completed;
+  }
+
+  /// Подтягивает ETag версии [serverRepair] для правки [updateKey],
+  /// перенесённой из черновика с защитным `unknownBaseEtag`.
+  ///
+  /// * Старый сервер без `edit-state` (404/405) — снимает `unknownBaseEtag`,
+  ///   чтобы правка ушла без `If-Match`.
+  /// * Актуальный сервер вернул состояние, совпадающее с [serverRepair] —
+  ///   ставит реальный `etag` и `state`, и правка уйдёт без ложного 412.
+  /// * Ремонт уже успели изменить (или нет связи) — оставляет `unknownBaseEtag`,
+  ///   и при отправке сервер вернёт 412 вместо тихой перезаписи.
+  Future<void> _refreshTransferredEditBase({
+    required String updateKey,
+    required String repairUuid,
+    required Repair serverRepair,
+    required int session,
+  }) async {
+    RepairEditBase? base;
+    var unsupported = false;
+    try {
+      base = await api.getRepairEditState(repairUuid);
+    } catch (error) {
+      unsupported = isEditStateUnsupported(error);
+    }
+    if (session != _accessSession) return;
+    final stored = pendingRepairUpdateBox.get(updateKey);
+    if (stored == null ||
+        stored.isRejected ||
+        stored.baseEtag != unknownBaseEtag) {
+      return;
+    }
+    if (unsupported) {
+      await pendingRepairUpdateBox.put(updateKey, stored.withoutBase());
+      return;
+    }
+    if (base == null || !editStateMatchesRepair(base.state, serverRepair)) {
+      return;
+    }
+    await pendingRepairUpdateBox.put(
+      updateKey,
+      stored.withBase(etag: base.etag, state: base.state),
+    );
+  }
+
+  /// Гарантирует перед отправкой или удалением перенесённой правки
+  /// (`sourceDraftLocalId`), что исходный черновик не сможет «воскреснуть»
+  /// после того, как правка уйдёт из `pendingRepairUpdateBox`.
+  ///
+  /// Возвращает `true`, если исходного черновика уже нет в `pendingRepairBox`,
+  /// его удалось удалить прямо сейчас либо его отметка в `_supersededIds`
+  /// надёжно записана на диск в `stringBox`. Если обе записи на диск не
+  /// удались, возвращает `false`: отправку перенесённой правки откладываем,
+  /// чтобы её `sourceDraftLocalId` продолжал удерживать исходник подавленным.
+  @visibleForTesting
+  Future<bool> ensureHandoffSourceSettled(String sourceDraftLocalId) {
+    if (sourceDraftLocalId.isEmpty) return Future.value(true);
+    return _draftSwap.runExclusive(() async {
+      if (!pendingRepairBox.containsKey(sourceDraftLocalId)) {
+        if (_draftSwap.clearSuperseded(sourceDraftLocalId)) {
+          await _persistSupersededDraftIds(_draftSwap.supersededIds);
+        }
+        return true;
+      }
+      var markPersisted = _draftSwap.supersededIds.contains(sourceDraftLocalId);
+      if (!markPersisted) {
+        _draftSwap.markSuperseded(sourceDraftLocalId);
+        markPersisted =
+            await _persistSupersededDraftIds(_draftSwap.supersededIds);
+        if (!markPersisted) {
+          _draftSwap.clearSuperseded(sourceDraftLocalId);
+        }
+      }
+      try {
+        await pendingRepairBox.delete(sourceDraftLocalId);
+        if (_draftSwap.clearSuperseded(sourceDraftLocalId)) {
+          await _persistSupersededDraftIds(_draftSwap.supersededIds);
+        }
+        _refreshActiveRepairsCount();
+        return true;
+      } catch (e) {
+        _outboxLog.warning(
+          'не удалось удалить исходный черновик $sourceDraftLocalId '
+          'перед отправкой перенесённой правки: $e',
+        );
+        return markPersisted;
+      }
+    });
+  }
+
+  /// Грузит снимки по одному и возвращает те, что отправить не удалось, и
+  /// карту окончательных отказов по конкретным файлам (`path -> причина`).
   ///
   /// По одному, а не пачкой, — намеренно: сервер принимает список файлов
   /// одним запросом, но если он оборвётся на середине, узнать, какие снимки
@@ -483,8 +868,10 @@ extension DataProviderOutbox on DataProvider {
   /// один запрос: успех означает ровно один принятый снимок, и путь тут же
   /// вычёркивается, а файл удаляется.
   ///
-  /// Первая же неудача прекращает проход: связь пропала — остальные всё
-  /// равно не уйдут, а долбить сервер незачем.
+  /// Первая же временная неудача прекращает проход: связь пропала — остальные
+  /// всё равно не уйдут, а долбить сервер незачем. Окончательный отказ по
+  /// конкретному файлу (`400`, `413`, `422` или пустой ответ `2xx []`)
+  /// фиксируется в `rejectedPhotos[path]` и НЕ блокирует остальные снимки.
   ///
   /// Дополнительно каждый снимок уходит со своим `Idempotency-Key`. Один файл
   /// на запрос защищает от дубля только тогда, когда ответ дошёл; если же
@@ -497,23 +884,45 @@ extension DataProviderOutbox on DataProvider {
   /// [stop] — проверка конвейера «сменился аккаунт или вышли» (`switched()`:
   /// поколение кэша и номер сессии): сработала — следующий снимок не шлём
   /// (ушёл бы с чужим токеном или без него), он остаётся в оставшихся.
-  Future<List<String>> _uploadPhotos(
+  Future<({List<String> left, Map<String, String> rejectedPhotos})>
+      _uploadPhotos(
     String repairUuid,
     List<String> paths, {
     required bool Function() stop,
+    Set<String> skipPaths = const {},
   }) async {
     final left = <String>[];
+    final rejectedPhotos = <String, String>{};
     var failed = false;
     for (final path in paths) {
+      if (skipPaths.contains(path)) {
+        // Снимок уже отклонён сервером в прошлом проходе — сохраняем файл на
+        // диске до решения обходчика, но не мешаем отправке остальных фото.
+        left.add(path);
+        continue;
+      }
       if (failed || stop()) {
         left.add(path);
         continue;
       }
-      final bytes = await RepairPhotoFiles.read(path);
-      if (bytes == null) {
-        // Файла нет — вычёркиваем: ждать его бессмысленно.
+      final readResult = await RepairPhotoFiles.readForUpload(path);
+      if (readResult.status == PhotoReadStatus.missing) {
+        // Файла действительно нет на диске — вычёркиваем: ждать его нечего.
         continue;
       }
+      if (readResult.status == PhotoReadStatus.ioError ||
+          readResult.bytes == null) {
+        // Временная ошибка чтения (файл занят, сбой диска) — не теряем путь,
+        // повторим на следующем цикле.
+        failed = true;
+        left.add(path);
+        _outboxLog.warning(
+          'не удалось прочитать снимок $path (повторим позже): '
+          '${readResult.error}',
+        );
+        continue;
+      }
+      final bytes = readResult.bytes!;
       // Ещё раз — после чтения: оно асинхронное, и сменись сессия, пока
       // читался файл, снимок A ушёл бы с токеном B. Путь остаётся в
       // оставшихся, дальше не шлём — как при обрыве связи.
@@ -524,20 +933,56 @@ extension DataProviderOutbox on DataProvider {
       }
       final session = _accessSession;
       try {
-        await api.uploadRepairPhotos(
+        final uploaded = await api.uploadRepairPhotos(
           repairUuid,
           [base64Encode(bytes)],
           idempotencyKey: RepairPhotoFiles.idempotencyKey(repairUuid, bytes),
         );
+        // Сервер допускает 2xx с пустым списком, если файл не прошёл валидацию
+        // при запросе с ключом идемпотентности — и при повторе вернёт тот же
+        // пустой список. Файл сохраняем, фиксируем причину отказа и НЕ
+        // блокируем следующие валидные снимки в этой же пачке.
+        final confirmed = uploaded.any(
+          (photo) => photo.uuid.isNotEmpty || photo.url.isNotEmpty,
+        );
+        if (!confirmed) {
+          left.add(path);
+          rejectedPhotos[path] = PhotoUploadRejectedException.defaultMessage;
+          _outboxLog.warning(
+            'сервер не подтвердил сохранение снимка $path в ремонт $repairUuid',
+          );
+          continue;
+        }
         await RepairPhotoFiles.delete(path);
       } catch (e) {
-        // Ремонт ушёл из «Открыт» — это не сбой связи, повтор на каждом
-        // проходе ничего не дал бы: решает вызывающий (ждать начала или
-        // пометить правку). Принятые снимки уже удалены с телефона, их путь
-        // следующая попытка просто пропустит.
-        if (e is RepairNotOpenException) rethrow;
+        // Ремонт ушёл из «Открыт» или нет прав/доступа — это не ошибка
+        // конкретного файла: решает вызывающий (ждать начала, проверить
+        // доступ или пометить всю запись). Принятые снимки уже удалены с
+        // телефона, их путь следующая попытка просто пропустит.
+        if (e is RepairNotOpenException ||
+            e is AccessDeniedException ||
+            e is WorkBlockedException) {
+          rethrow;
+        }
         if (e is AuthExpiredException) {
           _authExpiredFlag.raise(requestSession: session);
+          failed = true;
+          left.add(path);
+          _outboxLog.warning(
+              'снимок $path не загрузился в ремонт $repairUuid: $e');
+          continue;
+        }
+        // Окончательный отказ сервера по снимку (`400` лимит 10 фото / формат /
+        // размер, `413`, `422` и т.д.): повтор ничего не изменит. Файл
+        // оставляем на диске, запоминаем русскую причину и не блокируем
+        // остальные снимки.
+        if (e is ServerFailureException && !e.isTransient) {
+          left.add(path);
+          rejectedPhotos[path] = repairErrorMessage(e);
+          _outboxLog.warning(
+            'сервер отклонил снимок $path в ремонт $repairUuid: $e',
+          );
+          continue;
         }
         failed = true;
         left.add(path);
@@ -545,7 +990,7 @@ extension DataProviderOutbox on DataProvider {
             'снимок $path не загрузился в ремонт $repairUuid: $e');
       }
     }
-    return left;
+    return (left: left, rejectedPhotos: rejectedPhotos);
   }
 
   /// Удаляет снимки, убранные обходчиком без связи. Возвращает те, что
@@ -830,6 +1275,15 @@ extension DataProviderOutbox on DataProvider {
       // Ждём молча: когда ремонт начнётся, синхронизация принесёт его
       // открытым, и правка уйдёт сама. Данные при этом не теряются.
       if (repairBox.get(update.repairUuid)?.isScheduled ?? false) continue;
+      // Перенесённая из черновика правка не должна уходить и удаляться, пока
+      // исходный черновик не удалён с диска или не подавлен устойчивой
+      // отметкой в `stringBox` — иначе после перезапуска старый черновик
+      // снова станет активным и сможет перезаписать более свежие данные.
+      if ((update.sourceDraftLocalId ?? '').isNotEmpty) {
+        final settled =
+            await ensureHandoffSourceSettled(update.sourceDraftLocalId!);
+        if (!settled || switched()) continue;
+      }
       // Снаружи try по той же причине, что и у черновиков: в отказ должен
       // попасть объект с уже вычеркнутыми снимками и удалениями, а не
       // исходный — иначе следующая попытка проделает ту же работу заново.
@@ -838,10 +1292,11 @@ extension DataProviderOutbox on DataProvider {
         // Фотографии — до PATCH, а не после. PATCH может перевести ремонт в
         // «На рассмотрении», и после этого сервер снимки уже не примет.
         if (current.hasPhotoWork) {
-          final photosLeft = await _uploadPhotos(
+          final photoResult = await _uploadPhotos(
             current.repairUuid,
             current.photoPaths,
             stop: switched,
+            skipPaths: current.photoErrors.keys.toSet(),
           );
           final deletesLeft = await _deletePhotos(
             current.repairUuid,
@@ -856,15 +1311,45 @@ extension DataProviderOutbox on DataProvider {
           current = afterPhotoUpload(
             stored: stored,
             sent: current,
-            photosLeft: photosLeft,
+            photosLeft: photoResult.left,
             deletesLeft: deletesLeft,
           );
+          final mergedPhotoErrors = <String, String>{
+            for (final entry in current.photoErrors.entries)
+              if (current.photoPaths.contains(entry.key))
+                entry.key: entry.value,
+            for (final entry in photoResult.rejectedPhotos.entries)
+              if (current.photoPaths.contains(entry.key))
+                entry.key: entry.value,
+          };
+          if (mergedPhotoErrors.isNotEmpty) {
+            current = current.copyWith(photoErrors: mergedPhotoErrors);
+            // Не затираем уже стоящий конфликт формы (например, `412
+            // changedOnServer`): причина по снимкам хранится в `photoErrors`
+            // отдельно, а статус `photosRejected` ставим только если нет
+            // более приоритетного отказа формы.
+            if (!current.isRejected ||
+                current.kind == RepairConflictKind.photosRejected) {
+              current = current.markRejected(
+                reason: mergedPhotoErrors.values.first,
+                conflictKind: RepairConflictKind.photosRejected.code,
+              );
+            }
+          }
           await pendingRepairUpdateBox.put(updateKeyOf(current), current);
-          if (current.hasPhotoWork) {
-            // Связь пропала на фотографиях — поля отправим следующим проходом,
-            // вместе с оставшимися снимками.
+          if (current.hasPhotoWork || current.isRejected) {
+            // Связь пропала на фотографиях или сервер не принял снимок.
             continue;
           }
+        }
+        if (current.photosOnly) {
+          // Запись создавалась только ради снимков (поздний кадр после
+          // отправки черновика или оставшиеся фото после онлайн-сохранения):
+          // после подтверждения фото завершаем её без PATCH полей, чтобы не
+          // перезаписать чужие изменения на сервере без `If-Match`.
+          final dropped = await _dropPhotosOnlyUpdate(current);
+          if (dropped) sent++;
+          continue;
         }
         // Расход есть, а права на ЗИП уже нет — не отправляем урезанной:
         // запись после отправки удаляется, и расход пропал бы. Держим с
@@ -998,11 +1483,16 @@ extension DataProviderOutbox on DataProvider {
           await _markQueuedEdit(
             current,
             (stored) => stored.markRejected(
-              reason: repairNotOpenMessage(e.status),
+              reason: stored.photosOnly &&
+                      e.status == RepairStatuses.underReview
+                  ? RepairCardStrings.photosAfterSubmit
+                  : repairNotOpenMessage(e.status),
               serverStatus: e.status,
-              conflictKind: e.status == RepairStatuses.closed
-                  ? RepairConflictKind.repairClosed.code
-                  : RepairConflictKind.other.code,
+              conflictKind: stored.photosOnly
+                  ? RepairConflictKind.photosRejected.code
+                  : e.status == RepairStatuses.closed
+                      ? RepairConflictKind.repairClosed.code
+                      : RepairConflictKind.other.code,
             ),
           );
           _outboxLog.severe(
@@ -1185,24 +1675,92 @@ extension DataProviderOutbox on DataProvider {
   /// оборудование — когда выбранный компонент стал недоступен (`409
   /// inactive_component` / `422 invalid_component`).
   ///
-  /// Новый черновик получает свежий `localId` (`Idempotency-Key`), сохраняет
-  /// комментарий, расход, норму, дату, флаг «запланировать» и снимки. Старый
-  /// убираем из бокса напрямую, не трогая файлы снимков на диске — как в
-  /// [transferDraftToRepair].
-  Future<PendingRepair> recreateDraftWithoutComponent(
+  /// Операция идемпотентна и восстанавливаема после обрыва между записью и
+  /// удалением:
+  /// * ключ нового черновика ([PendingRepair.withoutComponentId]) вычисляется
+  ///   детерминированно от `draft.localId`, поэтому повторный вызов не создаст
+  ///   второй `Idempotency-Key`;
+  /// * если замена уже лежит в боксе (приложение упало после записи замены),
+  ///   она не перезаписывается — доудаляется только старый черновик;
+  /// * повторный параллельный вызов для того же `draft.localId` присоединяется
+  ///   к уже идущей операции.
+  Future<PendingRepair?> recreateDraftWithoutComponent(
     PendingRepair draft,
-  ) async {
-    // Если ремонт уже создан на сервере, пересоздавать нельзя — появился бы
-    // дубль ремонта.
-    if ((draft.serverUuid ?? '').isNotEmpty) return draft;
-    final replacement = draft.withoutComponent();
-    await addPendingRepair(replacement);
-    await pendingRepairBox.delete(draft.localId);
-    _refreshActiveRepairsCount();
-    // Свежий проход: идущий фоновый проход снял снимок бокса до добавления
-    // нового черновика и пропустил бы его.
-    await syncPendingRepairsFresh();
-    return replacement;
+  ) {
+    // Фиксируем владельца и сервер синхронно ДО ожидания замка.
+    final ownerUuid = draft.ownerUuid ?? _currentUserUuid;
+    final ownerServer = draft.ownerServer ?? API.baseUrl;
+    return _draftSwap.recreateWithoutComponent(
+      draft,
+      performSwap: () async {
+        // Повторно читаем черновик внутри замка: пока ждали, его могли
+        // удалить, обновить фото или успеть создать ремонт на сервере.
+        final current = pendingRepairBox.get(draft.localId);
+        if ((current?.serverUuid ?? '').isNotEmpty) return current!;
+        final replacementId = PendingRepair.withoutComponentId(draft.localId);
+        final existing = pendingRepairBox.get(replacementId);
+        if (existing == null && current == null) {
+          // Исходник уже удалён (или завершён) — не воскрешаем его из копии
+          // с экрана.
+          return null;
+        }
+        // Замену собираем из перечитанного `current`, накладывая введённые на
+        // экране комментарий и расход — так свежие снимки и владелец не
+        // потеряются.
+        final replacement = existing ??
+            current!
+                .copyWith(
+                  comment: draft.comment,
+                  consumptions: List<RepairConsumption>.from(
+                    draft.consumptions,
+                  ),
+                )
+                .withoutComponent();
+        replacement.ownerUuid ??= current?.ownerUuid ?? ownerUuid;
+        replacement.ownerServer ??= current?.ownerServer ?? ownerServer;
+        if (existing == null) {
+          await _putPendingRepair(replacement);
+        }
+        var markPersisted = _draftSwap.supersededIds.contains(draft.localId);
+        if (!markPersisted && _draftSwap.markSuperseded(draft.localId)) {
+          markPersisted =
+              await _persistSupersededDraftIds(_draftSwap.supersededIds);
+          if (!markPersisted) {
+            _draftSwap.clearSuperseded(draft.localId);
+          }
+        }
+        var originalDeleted = !pendingRepairBox.containsKey(draft.localId);
+        if (!originalDeleted) {
+          try {
+            await pendingRepairBox.delete(draft.localId);
+            originalDeleted = true;
+            if (_draftSwap.clearSuperseded(draft.localId)) {
+              await _persistSupersededDraftIds(_draftSwap.supersededIds);
+            }
+          } catch (e) {
+            // Замена уже на диске; если отметка в `stringBox` подтверждена,
+            // исходник останется скрытым и доудалится позже.
+            _outboxLog.warning(
+              'не удалось удалить заменённый черновик ${draft.localId}: $e',
+            );
+          }
+        }
+        if (!originalDeleted && !markPersisted) {
+          // Ни исходник не удалён, ни устойчивая отметка не записалась на
+          // диск: запускать отправку замены нельзя, иначе после перезапуска
+          // исходник вернётся в список и очередь.
+          _refreshActiveRepairsCount();
+          throw StateError(
+            'Не удалось зафиксировать замену черновика ${draft.localId}',
+          );
+        }
+        _refreshActiveRepairsCount();
+        return replacement;
+      },
+      // Свежий проход — строго после снятия замка: идущий фоновый проход снял
+      // снимок бокса до добавления нового черновика и пропустил бы его.
+      syncAfterSwap: syncPendingRepairsFresh,
+    );
   }
 
   /// Повторить отправку правки после разбора конфликта.
