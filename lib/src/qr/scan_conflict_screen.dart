@@ -580,8 +580,16 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     );
     if (!confirmed || !mounted) return;
     setState(() => _isBusy = true);
-    await GlobalState.dataProvider.deleteRejectedScan(_scan.key());
+    final waitSync =
+        await GlobalState.dataProvider.deleteRejectedScan(_scan.key());
     if (!mounted) return;
+    // Задачу удаляла прошлая версия — в список её вернёт только
+    // синхронизация (ревью 01.12.2026).
+    if (waitSync) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text(DialogStrings.tasksReturnAfterSync)),
+      );
+    }
     _close();
   }
 

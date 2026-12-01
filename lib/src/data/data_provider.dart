@@ -36,6 +36,7 @@ import '../model/queue_owned.dart';
 import '../model/usage_update.dart';
 import '../utils/company_time.dart';
 import '../utils/idempotency_key.dart';
+import '../utils/jwt_subject.dart';
 import '../utils/offline_error.dart';
 import '../exceptions/app_exceptions.dart';
 import '../../strings.dart';
@@ -112,6 +113,10 @@ bool isQueueOwner(
   if (userUuid == null || userUuid.isEmpty) return false;
   return owner == userUuid;
 }
+
+/// Владелец, сервер и поколение кэша, закреплённые за одним сохранением —
+/// [DataProvider.queueStamp].
+typedef QueueStamp = ({String? owner, String server, int generation});
 
 /// Запись очереди для сервера [ownerServer] относится к текущему серверу
 /// [currentServer] — без оглядки на владельца. Половина [isQueueOwner] для
@@ -490,8 +495,15 @@ class DataProvider {
   bool get hasPprInProgressWithTasks =>
       pprsWithTasks().any((ppr) => ppr.isInProgress);
 
+  /// Растёт с каждой записью списка ППР ([setActivePprs]). Догрузка осмотров
+  /// возвращает готовность задач, только если список за это время не
+  /// сменился (ревью 01.12.2026): иначе догрузка прежнего состава
+  /// подтвердила бы готовность нового, где осмотр ещё не загружен.
+  int pprListRevision = 0;
+
   void setActivePprs(List<Ppr> pprs) {
     _activePprs = pprs;
+    pprListRevision++;
     _pprPeriodicTaskUuids = {
       for (final ppr in pprs) ...ppr.periodicTaskUuids,
     };
@@ -639,7 +651,11 @@ class DataProvider {
         ? accountScopeId(API.baseUrl, user)
         : accountScopeId(API.baseUrl, 'login:$login');
     final switched = scope != activeAccountScope;
-    if (switched) await _activateAccount(scope);
+    if (switched) {
+      await _activateAccount(scope);
+      // Снятия отметок, отложенные, пока учётка была закрыта.
+      await applyPendingMarkReleases();
+    }
     // Отметки — после переключения: оборвись процесс посередине, следующий
     // запуск откроет прежнюю учётку целой, а не наполовину чужую.
     await stringBox.put(AccountDataStore.activeScopeKey, scope);
@@ -712,6 +728,11 @@ class DataProvider {
       companyBox = next.company;
       sessionBox = next.sessions;
       accountStateBox = next.state;
+      // Ещё раз — уже после подмены боксов (ревью 01.12.2026): проход,
+      // начатый между первым сбросом и подменой, взял поколение новой
+      // учётки, а данные запросил прежней, и его фиксация легла бы в боксы
+      // новой. Теперь такая фиксация устарела.
+      _commits.invalidate();
       _activeScope = scope;
       for (final box in previous) {
         try {
@@ -723,9 +744,11 @@ class DataProvider {
       _resetAccountMemory();
       _loadAccountMemory();
       CompanyTime.configure(companyTimezone);
-      await resyncRecoveredCacheBoxes(next.recovered);
+      await resyncRecoveredCacheBoxes(next.recovered, inMemory: next.inMemory);
+      await trustLegacyTaskCache();
       inventoryRevision.value++;
       sparePartsRevision.value++;
+      tasksRevision.value++;
       _dataLog.info('Сменилась учётка — открыты её данные ($scope)');
     });
   }
@@ -782,17 +805,59 @@ class DataProvider {
   int countMine<T extends QueueOwned>(Iterable<T> values) =>
       values.where(isMine).length;
 
-  /// Неотправленные осмотры вошедшего обходчика — вместе с «в полёте».
-  int get myQueuedScansCount =>
-      countMine(scanBox.values) + countMine(scanPendingBox.values);
+  /// Количество уникальных моих записей по паре «основной + в полёте» без
+  /// двойного подсчёта в микро-окне перекладки между боксами.
+  int _countUniqueMine<T extends QueueOwned>(Box<T> primary, Box<T> pending) {
+    final keys = <String>{};
+    for (final entry in primary.toMap().entries) {
+      if (isMine(entry.value)) keys.add(entry.key.toString());
+    }
+    for (final entry in pending.toMap().entries) {
+      if (isMine(entry.value)) keys.add(entry.key.toString());
+    }
+    return keys.length;
+  }
+
+  /// Количество уникальных моих неотклонённых записей по паре боксов:
+  /// pending-дубликат уже отклонённой записи из [primary] в счёт не идёт.
+  int _countUniquePendingOnlyMine<T extends QueueOwned>(
+    Box<T> primary,
+    Box<T> pending,
+    bool Function(T record) isRejected,
+  ) {
+    final activeKeys = <String>{};
+    final rejectedKeys = <String>{};
+    for (final entry in primary.toMap().entries) {
+      if (!isMine(entry.value)) continue;
+      final key = entry.key.toString();
+      if (isRejected(entry.value)) {
+        rejectedKeys.add(key);
+      } else {
+        activeKeys.add(key);
+      }
+    }
+    for (final entry in pending.toMap().entries) {
+      if (!isMine(entry.value)) continue;
+      final key = entry.key.toString();
+      if (!rejectedKeys.contains(key)) activeKeys.add(key);
+    }
+    return activeKeys.length;
+  }
+
+  /// Неотправленные осмотры вошедшего обходчика — вместе с «в полёте»,
+  /// без двойного подсчёта в момент перекладки между боксами.
+  int get myQueuedScansCount => _countUniqueMine(scanBox, scanPendingBox);
 
   /// Осмотры вошедшего обходчика, ожидающие повтора в `scanPendingBox`.
   int get myInFlightScansCount => countMine(scanPendingBox.values);
 
-  /// Неотправленные (не отклонённые) осмотры вошедшего обходчика.
-  int get myPendingScansOnlyCount =>
-      scanBox.values.where((scan) => !scan.isRejected && isMine(scan)).length +
-      countMine(scanPendingBox.values);
+  /// Неотправленные (не отклонённые) осмотры вошедшего обходчика — без
+  /// двойного подсчёта и без учёта дубликата в pending для уже отклонённого.
+  int get myPendingScansOnlyCount => _countUniquePendingOnlyMine(
+        scanBox,
+        scanPendingBox,
+        (scan) => scan.isRejected,
+      );
 
   /// «Сбросить осмотры»: удаляет неотправленные осмотры вошедшего обходчика —
   /// и в основном боксе, и «в полёте», вместе со служебными отметками
@@ -801,54 +866,196 @@ class DataProvider {
   ///
   /// Под замком очереди осмотров ([_scanQueueLock]): перекладка осмотра,
   /// начатая отправкой, не встанет между очисткой двух боксов.
-  Future<void> deleteMyScans() => _scanQueueLock.run(_deleteMyScansNow);
+  ///
+  /// Возвращает, сколько освободившихся задач нет в кэше (осмотр поставлен
+  /// прошлой версией, она задачу удаляла): они вернутся в список только после
+  /// синхронизации, и экран об этом говорит.
+  Future<int> deleteMyScans() {
+    // Чей сброс — в момент нажатия (ревью 01.12.2026): пока сброс ждёт
+    // замка, принудительный выход и вход другого не должны сделать своими
+    // его записи. Дальше владелец не перечитывается.
+    final stamp = queueStamp();
+    final scope = activeAccountScope;
+    return _scanQueueLock.run(() => _deleteMyScansNow(stamp, scope));
+  }
 
-  Future<void> _deleteMyScansNow() async {
+  Future<int> _deleteMyScansNow(QueueStamp stamp, String scope) async {
+    final keysByBox = <Box<Scan>, List<dynamic>>{};
     final removedKeys = <String>[];
-    final removedTaskUuids = <String>[];
+    final removedTaskUuids = <String>{};
     for (final box in [scanBox, scanPendingBox]) {
-      final mine = <dynamic>[];
+      final keys = <dynamic>[];
       for (final entry in box.toMap().entries) {
-        if (!isMine(entry.value)) continue;
-        mine.add(entry.key);
+        if (!_ownedBy(entry.value, stamp)) continue;
+        keys.add(entry.key);
         removedKeys.add(entry.key.toString());
         final taskUuid = entry.value.taskUuid;
         if (taskUuid != null && taskUuid.isNotEmpty) {
           removedTaskUuids.add(taskUuid);
         }
       }
-      if (mine.isNotEmpty) await box.deleteAll(mine);
+      keysByBox[box] = keys;
+    }
+    // Все осмотры владельца уходят — все их задачи освобождаются.
+    final missing = _missingTasks(removedTaskUuids, stamp);
+    // Намерение снять отметки — **до** удаления (ревью 01.12.2026): убей
+    // Android процесс между шагами, запуск доделает снятие, а не оставит
+    // задачи скрытыми навсегда. Не дошло до удаления — осмотры на месте, и
+    // применение снятия их увидит и отметки не тронет.
+    await _recordMarkReleases(removedTaskUuids, scope, stamp.owner);
+    for (final entry in keysByBox.entries) {
+      if (entry.value.isNotEmpty) await entry.key.deleteAll(entry.value);
     }
     for (final key in removedKeys) {
       await stringBox.delete('scan_pending_$key');
     }
-    for (final taskUuid in removedTaskUuids) {
-      await stringBox.delete('maintenance_task_$taskUuid');
+    await _dropLegacyMaintenanceMarks(removedTaskUuids);
+    await applyPendingMarkReleases();
+    invalidateScanTaskCache();
+    return missing;
+  }
+
+  /// Осмотр принадлежит владельцу и серверу, закреплённым в [stamp].
+  static bool _ownedBy(Scan scan, QueueStamp stamp) => isQueueOwner(
+        scan.ownerUuid,
+        stamp.owner,
+        ownerServer: scan.ownerServer,
+        currentServer: stamp.server,
+      );
+
+  /// Убирает общие отметки «ждать наработку» прошлой версии
+  /// (`maintenance_task_<задача>`) с задач [taskUuids], по которым в очереди не
+  /// осталось ничьих осмотров (ревью 01.12.2026): отметка общая на всех
+  /// обходчиков, и сброс одного не должен снимать её у другого. Новые записи
+  /// держат признак в себе ([Scan.waitsForUsage]).
+  Future<void> _dropLegacyMaintenanceMarks(Iterable<String> taskUuids) async {
+    final queued = {
+      for (final box in [scanBox, scanPendingBox])
+        for (final scan in box.values)
+          if (scan.taskUuid != null) scan.taskUuid!,
+    };
+    for (final uuid in taskUuids.toSet()) {
+      if (queued.contains(uuid)) continue;
+      await stringBox.delete('maintenance_task_$uuid');
     }
   }
 
-  /// Неотправленная наработка вошедшего обходчика — вместе с «в полёте».
+  /// Снятие отметки «задачу закрыл этот обходчик» с задач, по которым его
+  /// неотправленных осмотров больше нет (ревью 01.12.2026): «Сбросить
+  /// осмотры» или удаление отклонённого. Иначе сервер отдавал бы задачу как
+  /// активную, а синхронизация отбрасывала бы её по отметке и саму отметку не
+  /// снимала — задача была бы скрыта навсегда. Задача в кэше осталась
+  /// ([addScan]) и видна сразу; удалённую прошлой версией вернёт
+  /// синхронизация.
+  ///
+  /// Намерение пишется в общий `stringBox` ([_closedReleasePrefix]) **до**
+  /// удаления осмотров, с учёткой и владельцем на момент нажатия, и
+  /// применяется к этой учётке ([applyPendingMarkReleases]) одной фиксацией
+  /// кэша. Учётка успела смениться — снятие дождётся её следующего открытия и
+  /// не попадёт в чужие отметки.
+  Future<void> _recordMarkReleases(
+    Iterable<String> taskUuids,
+    String scope,
+    String? owner,
+  ) async {
+    final entries = {
+      for (final uuid in taskUuids)
+        if (uuid.isNotEmpty) '$_closedReleasePrefix$scope|$uuid': owner ?? '',
+    };
+    if (entries.isNotEmpty) await stringBox.putAll(entries);
+  }
+
+  /// Сколько задач [taskUuids] нет в кэше учётки [stamp] — с отметкой или без
+  /// (её могла убрать миграция): их удаляла прошлая версия, и в список они
+  /// вернутся только после синхронизации. Учётка сменилась — кэш чужой, `0`.
+  int _missingTasks(Iterable<String> taskUuids, QueueStamp stamp) {
+    if (isStaleCacheGeneration(stamp.generation)) return 0;
+    return taskUuids
+        .where((uuid) => uuid.isNotEmpty && !taskBox.containsKey(uuid))
+        .toSet()
+        .length;
+  }
+
+  /// Отложенные снятия отметок «закрыл я»: `<префикс><учётка>|<задача>`,
+  /// значение — владелец, чьи осмотры освободили задачу.
+  static const String _closedReleasePrefix = 'closed_release_v1:';
+
+  /// Применяет отложенные снятия отметок ([_recordMarkReleases]) к открытой
+  /// учётке — одной фиксацией кэша ([_commit]) с проверкой, что открыта она
+  /// же: смена учётки посередине не направит их в отметки другой. Задачу, по
+  /// которой у **того же владельца** снова стоит осмотр в очереди, не трогаем:
+  /// её отметку снимет судьба этого осмотра. Осмотры коллег не в счёт (ревью
+  /// 01.12.2026): отклонённый осмотр Б не должен навсегда оставить скрытой
+  /// задачу А. Применённое или неактуальное намерение удаляется.
+  /// Зовётся после снятия, на старте и после открытия учётки.
+  Future<void> applyPendingMarkReleases() async {
+    final scope = activeAccountScope;
+    final prefix = '$_closedReleasePrefix$scope|';
+    final pending = <String, String>{
+      for (final key in stringBox.keys)
+        if (key is String && key.startsWith(prefix))
+          key: stringBox.get(key) ?? '',
+    };
+    if (pending.isEmpty) return;
+    bool queuedFor(String uuid, String owner) {
+      for (final box in [scanBox, scanPendingBox]) {
+        for (final scan in box.values) {
+          if (scan.taskUuid != uuid) continue;
+          if (!isQueueRecordForServer(scan.ownerServer, API.baseUrl)) continue;
+          // Владелец не записан (намерение прошлой сборки) — в счёт любой.
+          if (owner.isEmpty || owner == '1' || scan.ownerUuid == owner) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    final release = {
+      for (final entry in pending.entries)
+        if (!queuedFor(entry.key.substring(prefix.length), entry.value))
+          entry.key.substring(prefix.length),
+    };
+    var applied = false;
+    await _commit(cacheGeneration, 'Отметки закрытия', () async {
+      // Учётку могли переключить между снимком и фиксацией: поколение уже
+      // новое, а ключи — прежней. Снятие — только в своей учётке.
+      if (activeAccountScope != scope) return;
+      applied = true;
+      for (final uuid in release) {
+        await accountStateBox.delete('$_closedTaskPrefix$uuid');
+      }
+      _closedTaskUuids = {
+        for (final entry in _closedTaskUuids.entries)
+          if (!release.contains(entry.key)) entry.key: entry.value,
+      };
+    });
+    if (applied) await stringBox.deleteAll(pending.keys);
+  }
+
+  /// Неотправленная наработка вошедшего обходчика — вместе с «в полёте»,
+  /// без двойного подсчёта при перекладке.
   int get myQueuedUsageCount =>
-      countMine(scanUsageBox.values) + countMine(scanUsagePendingBox.values);
+      _countUniqueMine(scanUsageBox, scanUsagePendingBox);
 
   /// Наработка вошедшего обходчика в `scanUsagePendingBox`.
   int get myInFlightUsageCount => countMine(scanUsagePendingBox.values);
 
-  /// Неотправленная (не отклонённая) наработка вошедшего обходчика.
-  int get myPendingUsageOnlyCount =>
-      scanUsageBox.values
-          .where((usage) => !usage.isRejected && isMine(usage))
-          .length +
-      countMine(scanUsagePendingBox.values);
+  /// Неотправленная (не отклонённая) наработка вошедшего обходчика — без
+  /// двойного подсчёта и без учёта pending-дубликата уже отклонённой записи.
+  int get myPendingUsageOnlyCount => _countUniquePendingOnlyMine(
+        scanUsageBox,
+        scanUsagePendingBox,
+        (usage) => usage.isRejected,
+      );
 
   /// Неотправленные правки ремонтов вошедшего обходчика.
   int get myQueuedRepairEditsCount => countMine(pendingRepairUpdateBox.values);
 
   /// Заявки «Проблема» вошедшего обходчика — вместе с «в полёте» и
-  /// отклонёнными.
+  /// отклонёнными, без двойного подсчёта при перекладке.
   int get myQueuedProblemReportsCount =>
-      countMine(periodicTaskBox.values) +
-      countMine(periodicTaskPendingBox.values);
+      _countUniqueMine(periodicTaskBox, periodicTaskPendingBox);
 
   /// Проставляет владельца и сервер записям очередей прошлых версий
   /// (`ownerUuid` / `ownerServer == null`) — аккаунт и сервер, под которыми
@@ -886,6 +1093,9 @@ class DataProvider {
         DateTime.now().toUtc().toIso8601String(),
       );
     }
+    // Переносы записей офлайн-входа на uuid, начатые входом, — целиком:
+    // сейчас ничего не в полёте ([adoptLoginQueueRecords]).
+    await resumeQueueAdoptions();
     await _scopePendingReads(ownerServer);
     // Ключи записей с владельцем и сервером — другие (оба входят в ключ, см.
     // [Scan.key]): переносим записи под них.
@@ -898,26 +1108,123 @@ class DataProvider {
 
   /// Переносит записи очередей, сделанные при офлайн-входе без uuid
   /// (владелец `login:<логин>`, см. [_currentUserUuid]), на подтверждённый
-  /// сервером uuid того же логина — после онлайн-входа
-  /// ([DataProviderRemote.login], ревью 01.12.2026). Без переноса вошедший
-  /// с uuid их не видел бы: они не его, и работа зависла бы в очереди
-  /// навсегда.
+  /// сервером uuid — после онлайн-входа ([DataProviderRemote.login], ревью
+  /// 01.12.2026). Без переноса вошедший с uuid их не видел бы: они не его, и
+  /// работа зависла бы в очереди навсегда.
   ///
-  /// Только записи того же сервера: тот же логин на другом стенде — другой
-  /// человек. Ключи идемпотентности (`eventId`, `mutationKey`) и связи
-  /// очереди сохраняются: меняется только владелец, а ключ записи в боксе
-  /// переносит [_rekeyQueues] — повторяемо, как на старте.
-  Future<void> adoptLoginQueueRecords(String login, String userUuid) async {
+  /// Связь — только по постоянному идентификатору пользователя на сервере:
+  /// `sub` токена локальной записи входа, под которой делали офлайн-работу,
+  /// равен `sub` токена этого входа ([jwtSubject]). Логин и пароль на
+  /// сервере можно поменять и отдать другому сотруднику — по ним владельца не
+  /// определить. Нет записи, у неё уже есть uuid, нет токена или `sub` другой
+  /// — записи остаются ничьими: их не отправит и не сбросит никто, работа
+  /// сохраняется до явного восстановления.
+  ///
+  /// Только записи того же сервера. Ключи идемпотентности (`eventId`,
+  /// `mutationKey`) и связи очереди сохраняются: меняется только владелец, а
+  /// ключ записи в боксе переносит [_rekeyQueues].
+  ///
+  /// Запись, чья отправка идёт прямо сейчас ([_inFlightQueueKeys]), не
+  /// трогается: отправка держит прежний ключ и по нему убирает запись после
+  /// ответа. Перенос запоминается ([_queueAdoptionPrefix]) и доделывается
+  /// каждым проходом очереди осмотров и на холодном старте
+  /// ([resumeQueueAdoptions]) — как только запись выйдет из полёта.
+  ///
+  /// Вызывать до того, как вход перезапишет локальную запись (`addUser`).
+  Future<void> adoptLoginQueueRecords(
+    String login,
+    String userUuid, {
+    required String accessToken,
+  }) async {
     final name = login.trim();
     final uuid = userUuid.trim();
     if (name.isEmpty || uuid.isEmpty) return;
-    final from = 'login:$name';
+    final local = userBox.get(name);
+    if (local == null || local.uuid.trim().isNotEmpty) return;
+    final offlineSubject = jwtSubject(local.JWTToken);
+    if (offlineSubject == null || offlineSubject != jwtSubject(accessToken)) {
+      return;
+    }
+    await stringBox.put(_queueAdoptionKey(name, API.baseUrl), uuid);
+    _hasQueueAdoptions = true;
+    await resumeQueueAdoptions();
+  }
+
+  /// Записи, отправка которых идёт прямо сейчас: от перекладки «в полёт» до
+  /// конца обработки ответа. Ключи записей в боксах очередей.
+  final Set<String> _inFlightQueueKeys = {};
+
+  @visibleForTesting
+  Set<String> get inFlightQueueKeys => _inFlightQueueKeys;
+
+  /// Запомненные переносы `login:<логин>` → uuid: `<префикс><сервер>|<логин>`.
+  static const String _queueAdoptionPrefix = 'queue_adopt_v2:';
+
+  /// Переносы промежуточной сборки — связь по логину и паролю, не по
+  /// постоянному id (ревью 01.12.2026). Не доделываются: записи остаются
+  /// ничьими до явного восстановления.
+  static const String _unverifiedAdoptionPrefix = 'queue_adopt_v1:';
+
+  static String _queueAdoptionKey(String login, String server) =>
+      '$_queueAdoptionPrefix${normalizeServerAddress(server)}|$login';
+
+  /// Доделывает запомненные переносы ([adoptLoginQueueRecords]) — всё, что
+  /// не в полёте. Перенос, после которого записей прежнего владельца не
+  /// осталось, забывается. Зовётся на холодном старте и в начале каждого
+  /// прохода очереди осмотров.
+  Future<void> resumeQueueAdoptions() async {
+    // Каждые пять секунд перебирать ключи незачем: переносов почти никогда нет.
+    if (_hasQueueAdoptions == false) return;
+    var pending = false;
+    for (final key in stringBox.keys.toList()) {
+      if (key is String && key.startsWith(_unverifiedAdoptionPrefix)) {
+        await stringBox.delete(key);
+        continue;
+      }
+      if (key is! String || !key.startsWith(_queueAdoptionPrefix)) continue;
+      final rest = key.substring(_queueAdoptionPrefix.length);
+      final split = rest.indexOf('|');
+      final uuid = (stringBox.get(key) ?? '').trim();
+      if (split <= 0 || uuid.isEmpty) {
+        await stringBox.delete(key);
+        continue;
+      }
+      final left = await _adoptLoginRecords(
+        rest.substring(split + 1),
+        uuid,
+        rest.substring(0, split),
+      );
+      if (left == 0) {
+        await stringBox.delete(key);
+      } else {
+        pending = true;
+      }
+    }
+    _hasQueueAdoptions = pending;
+  }
+
+  /// Есть ли запомненные переносы: `null` — ещё не проверяли с запуска.
+  bool? _hasQueueAdoptions;
+
+  /// Переносит записи `login:<login>` сервера [server] на [uuid], кроме тех,
+  /// что в полёте. Возвращает, сколько записей прежнего владельца осталось.
+  Future<int> _adoptLoginRecords(
+    String login,
+    String uuid,
+    String server,
+  ) async {
+    final from = 'login:$login';
     var moved = 0;
+    var left = 0;
     Future<void> adopt<T extends QueueOwned>(Box<T> box) async {
       for (final entry in box.toMap().entries) {
         final record = entry.value;
         if (record.ownerUuid != from) continue;
-        if (!isQueueRecordForServer(record.ownerServer, API.baseUrl)) continue;
+        if (!isQueueRecordForServer(record.ownerServer, server)) continue;
+        if (_inFlightQueueKeys.contains(entry.key.toString())) {
+          left++;
+          continue;
+        }
         _setOwner(record, uuid, server: false);
         await box.put(entry.key, record);
         moved++;
@@ -940,7 +1247,9 @@ class DataProvider {
         }));
     if (moved > 0) {
       _dataLog.info('Записи офлайн-входа перенесены на учётку: $moved');
+      refreshQueueCounters();
     }
+    return left;
   }
 
   /// Проставляет значение полю записей очередей, где его ещё нет, — во всех
@@ -1157,6 +1466,7 @@ class DataProvider {
     _loadAccountMemory();
     inventoryRevision.value++;
     sparePartsRevision.value++;
+    tasksRevision.value++;
   }
 
   /// Состояние в памяти, которое не перечитывается из боксов, а копится
@@ -1166,7 +1476,11 @@ class DataProvider {
     _myLocations = null;
     _myLocationsLoaded = false;
     _repairsCursor = null;
+    equipmentSyncFailed = false;
+    tasksSyncFailed = false;
     _fullResyncBases.clear();
+    _memoryOnlyBases.clear();
+    _sessionEtags.clear();
     _pprCompletedByMe = {};
     _pprCompletedByMeChecked = {};
     _pprAccessStale = false;
@@ -2307,17 +2621,30 @@ class DataProvider {
 
   /// Правка конкретного ремонта, если она есть в очереди и она моя: правку
   /// другого обходчика на этом телефоне карточка не показывает.
-  PendingRepairUpdate? pendingUpdateFor(String repairUuid) {
-    final key = _myUpdateKey(repairUuid);
+  ///
+  /// [stamp] — владелец и сервер, закреплённые за операцией (ревью
+  /// 01.12.2026): ответ на запрос, начатый под А, должен лечь в правку А, даже
+  /// если за время запроса вошёл Б.
+  PendingRepairUpdate? pendingUpdateFor(
+    String repairUuid, {
+    QueueStamp? stamp,
+  }) {
+    final key = _myUpdateKey(repairUuid, stamp: stamp);
     return key == null ? null : pendingRepairUpdateBox.get(key);
   }
 
+  /// Ключ, под которым лежит правка ремонта [repairUuid] владельца [stamp]
+  /// (без него — вошедшего). `null` — такой правки нет.
+  String? pendingUpdateKeyFor(String repairUuid, {QueueStamp? stamp}) =>
+      _myUpdateKey(repairUuid, stamp: stamp);
+
   /// Ключ, под которым лежит **моя** правка ремонта [repairUuid], — см.
   /// [pendingRepairUpdateKey]. `null` — моей правки нет (чужая не в счёт).
-  String? _myUpdateKey(String repairUuid) {
-    final me = _currentUserUuid;
+  String? _myUpdateKey(String repairUuid, {QueueStamp? stamp}) {
+    final me = stamp == null ? _currentUserUuid : stamp.owner;
+    final server = stamp?.server ?? API.baseUrl;
     if (me != null && me.isNotEmpty) {
-      final own = pendingRepairUpdateKey(repairUuid, me, API.baseUrl);
+      final own = pendingRepairUpdateKey(repairUuid, me, server);
       if (pendingRepairUpdateBox.containsKey(own)) return own;
     }
     // Прежние ключи — без сервера и без владельца. Перенос на старте их
@@ -2328,7 +2655,15 @@ class DataProvider {
       repairUuid,
     }) {
       final update = pendingRepairUpdateBox.get(key);
-      if (update != null && isMine(update)) return key;
+      if (update != null &&
+          isQueueOwner(
+            update.ownerUuid,
+            me,
+            ownerServer: update.ownerServer,
+            currentServer: server,
+          )) {
+        return key;
+      }
     }
     return null;
   }
@@ -2363,9 +2698,18 @@ class DataProvider {
     update.ownerUuid ??= _currentUserUuid;
     update.ownerServer ??= API.baseUrl;
     final key = updateKeyOf(update);
-    // Моя правка могла лежать под прежним ключом (без владельца) — переносим,
-    // иначе у ремонта оказалось бы две мои правки.
-    final previous = _myUpdateKey(update.repairUuid);
+    // Правка того же владельца могла лежать под прежним ключом (без
+    // владельца) — переносим, иначе у ремонта оказалось бы две его правки.
+    // Ищем по владельцу записи, а не вошедшего (ревью 01.12.2026): запись А,
+    // сохранённая после входа Б, не должна удалить правку Б.
+    final previous = _myUpdateKey(
+      update.repairUuid,
+      stamp: (
+        owner: update.ownerUuid,
+        server: update.ownerServer ?? API.baseUrl,
+        generation: cacheGeneration,
+      ),
+    );
     if (previous != null && previous != key) {
       await pendingRepairUpdateBox.delete(previous);
     }
@@ -2441,8 +2785,9 @@ class DataProvider {
     String repairUuid, {
     String? addPath,
     String? deleteUuid,
+    QueueStamp? stamp,
   }) async {
-    final key = _myUpdateKey(repairUuid);
+    final key = _myUpdateKey(repairUuid, stamp: stamp);
     final update = key == null ? null : pendingRepairUpdateBox.get(key);
     if (key == null || update == null) return false;
     await pendingRepairUpdateBox.put(
@@ -2473,8 +2818,12 @@ class DataProvider {
   /// обходчик назад или погибни процесс во время загрузки, кадр не пропадёт —
   /// его довезёт очередь тем же ключом идемпотентности. Здесь — уборка после
   /// подтверждения; работает и без открытой карточки.
-  Future<void> dropUploadedRepairPhoto(String repairUuid, String path) async {
-    final key = _myUpdateKey(repairUuid);
+  Future<void> dropUploadedRepairPhoto(
+    String repairUuid,
+    String path, {
+    QueueStamp? stamp,
+  }) async {
+    final key = _myUpdateKey(repairUuid, stamp: stamp);
     final update = key == null ? null : pendingRepairUpdateBox.get(key);
     if (key != null && update != null && update.photoPaths.contains(path)) {
       final left = [
@@ -2516,9 +2865,10 @@ class DataProvider {
   Future<void> markRepairPhotoRejected(
     String repairUuid,
     String path,
-    String reason,
-  ) async {
-    final key = _myUpdateKey(repairUuid);
+    String reason, {
+    QueueStamp? stamp,
+  }) async {
+    final key = _myUpdateKey(repairUuid, stamp: stamp);
     final update = key == null ? null : pendingRepairUpdateBox.get(key);
     if (key == null || update == null || !update.photoPaths.contains(path)) {
       return;
@@ -2690,6 +3040,66 @@ class DataProvider {
       inventoryBox.isNotEmpty ||
       accountStateBox.containsKey(_equipmentFullSyncKey);
 
+  /// Задачи учётки на телефоне загружались хотя бы раз целиком (в том числе
+  /// честно пустой ответ) — отдельно от оборудования ([hasAccountData], ревью
+  /// 01.12.2026): оборудование могло загрузиться, а задачи — упасть. Только
+  /// по отметке полного прохода, а не по непустому ящику: частично
+  /// загруженный набор (не пришёл список ППР или его осмотр) готовым к работе
+  /// без связи не считается.
+  bool get hasTaskData => accountStateBox.containsKey(tasksSyncedKey);
+
+  /// Когда проход задач в последний раз записан целиком.
+  static const String tasksSyncedKey = 'tasks_synced_at';
+
+  /// Готовность, снятая из-за нового состава ППР ([holdTaskReadiness]): её
+  /// возвращает догрузка осмотров ([releaseTaskReadinessHold]).
+  static const String tasksReadinessHoldKey = 'tasks_synced_ppr_hold';
+
+  /// Снимает готовность задач к работе без связи до догрузки осмотров
+  /// нового состава ППР (ревью 01.12.2026). Готовности не было — держать
+  /// нечего. Вызывать внутри фиксации кэша.
+  Future<void> holdTaskReadiness() async {
+    final ready = accountStateBox.get(tasksSyncedKey);
+    if (ready == null) return;
+    await accountStateBox.put(tasksReadinessHoldKey, ready);
+    await accountStateBox.delete(tasksSyncedKey);
+  }
+
+  /// Осмотры нового состава ППР догружены — готовность, снятая
+  /// [holdTaskReadiness], возвращается. Вызывать внутри фиксации кэша.
+  Future<void> releaseTaskReadinessHold() async {
+    if (!accountStateBox.containsKey(tasksReadinessHoldKey)) return;
+    await accountStateBox.put(
+      tasksSyncedKey,
+      DateTime.now().toUtc().toIso8601String(),
+    );
+    await accountStateBox.delete(tasksReadinessHoldKey);
+  }
+
+  /// Кэш задач прошлой версии (до [tasksSyncedKey]) — один раз считаем
+  /// готовым, если он не пуст: иначе после обновления без связи плашка
+  /// «загружены не полностью» висела бы у всех до первой синхронизации.
+  /// Дальше готовность ставит только полный проход ([syncTasks]).
+  Future<void> trustLegacyTaskCache() async {
+    if (accountStateBox.containsKey(_legacyTasksCheckedKey)) return;
+    // Ящик задач восстановлен с потерями или открыт в памяти — доверять
+    // нечему (ревью 01.12.2026).
+    final damaged = _fullResyncBases.contains(AccountDataStore.tasksBox) ||
+        _memoryOnlyBases.contains(AccountDataStore.tasksBox);
+    try {
+      if (!damaged &&
+          taskBox.isNotEmpty &&
+          !accountStateBox.containsKey(tasksSyncedKey)) {
+        await accountStateBox.put(tasksSyncedKey, 'legacy');
+      }
+      await accountStateBox.put(_legacyTasksCheckedKey, '1');
+    } catch (error) {
+      _dataLog.warning('Не удалось отметить кэш задач прошлой версии: $error');
+    }
+  }
+
+  static const String _legacyTasksCheckedKey = 'tasks_legacy_checked_v1';
+
   String getLastSyncDate() {
     final date = accountStateBox.get('last_sync_date');
     if (date == null) return '';
@@ -2729,13 +3139,17 @@ class DataProvider {
   /// Прервалась ли последняя запись каталога ЗИП.
   bool get isSparePartsWriteIncomplete =>
       _fullResyncBases.contains(AccountDataStore.sparePartsBox) ||
-      accountStateBox.get(_sparePartsWriteKey) == '1';
+      (!_memoryOnlyBases.contains(AccountDataStore.sparePartsBox) &&
+          accountStateBox.get(_sparePartsWriteKey) == '1');
 
   Future<void> markSparePartsWriteStarted() =>
       accountStateBox.put(_sparePartsWriteKey, '1');
 
   Future<void> markSparePartsWriteFinished() async {
-    await accountStateBox.delete(_sparePartsWriteKey);
+    // Бокс в памяти: на диске он неполный — отметка остаётся до запуска.
+    if (!_memoryOnlyBases.contains(AccountDataStore.sparePartsBox)) {
+      await accountStateBox.delete(_sparePartsWriteKey);
+    }
     _fullResyncBases.remove(AccountDataStore.sparePartsBox);
   }
 
@@ -2868,13 +3282,17 @@ class DataProvider {
 
   bool get isEquipmentWriteIncomplete =>
       _fullResyncBases.contains(AccountDataStore.inventoryBox) ||
-      accountStateBox.get(_equipmentWriteKey) == '1';
+      (!_memoryOnlyBases.contains(AccountDataStore.inventoryBox) &&
+          accountStateBox.get(_equipmentWriteKey) == '1');
 
   Future<void> markEquipmentWriteStarted() =>
       accountStateBox.put(_equipmentWriteKey, '1');
 
   Future<void> markEquipmentWriteFinished() async {
-    await accountStateBox.delete(_equipmentWriteKey);
+    // Бокс в памяти: на диске он неполный — отметка остаётся до запуска.
+    if (!_memoryOnlyBases.contains(AccountDataStore.inventoryBox)) {
+      await accountStateBox.delete(_equipmentWriteKey);
+    }
     _fullResyncBases.remove(AccountDataStore.inventoryBox);
   }
 
@@ -2886,13 +3304,17 @@ class DataProvider {
 
   bool get isTypicalProblemsWriteIncomplete =>
       _fullResyncBases.contains(AccountDataStore.typicalProblemsBox) ||
-      accountStateBox.get(_typicalProblemsWriteKey) == '1';
+      (!_memoryOnlyBases.contains(AccountDataStore.typicalProblemsBox) &&
+          accountStateBox.get(_typicalProblemsWriteKey) == '1');
 
   Future<void> markTypicalProblemsWriteStarted() =>
       accountStateBox.put(_typicalProblemsWriteKey, '1');
 
   Future<void> markTypicalProblemsWriteFinished() async {
-    await accountStateBox.delete(_typicalProblemsWriteKey);
+    // Бокс в памяти: на диске он неполный — отметка остаётся до запуска.
+    if (!_memoryOnlyBases.contains(AccountDataStore.typicalProblemsBox)) {
+      await accountStateBox.delete(_typicalProblemsWriteKey);
+    }
     _fullResyncBases.remove(AccountDataStore.typicalProblemsBox);
   }
 
@@ -2912,8 +3334,20 @@ class DataProvider {
   /// на диск не роняет запуск (ревью 01.12.2026): нет места или бокс отметок
   /// открыт в памяти — приложение всё равно стартует, а полный проход в этом
   /// сеансе случится по отметке в памяти.
-  Future<void> resyncRecoveredCacheBoxes(Iterable<String> boxNames) async {
+  ///
+  /// [inMemory] — справочники, открытые в памяти ([AccountBoxes.inMemory]):
+  /// файл на диске может быть неполным (Hive отрезал хвост, а переписать
+  /// не вышло). Их отметка полной синхронизации на диске не снимается до
+  /// конца сеанса, а свежий ETag хранится только в памяти: иначе следующий
+  /// запуск открыл бы неполный файл с новым курсором или ETag и не вернул
+  /// бы недостающее (ревью 01.12.2026).
+  Future<void> resyncRecoveredCacheBoxes(
+    Iterable<String> boxNames, {
+    Iterable<String> inMemory = const [],
+  }) async {
     _fullResyncBases.addAll(boxNames);
+    _memoryOnlyBases.addAll(inMemory);
+    boxNames = {...boxNames, ...inMemory};
     // Правило одно — у хранилища учётки: открытие ставит ту же отметку ещё
     // до правки файла ([AccountDataStore.open]).
     for (final name in boxNames) {
@@ -2932,10 +3366,33 @@ class DataProvider {
   /// снимается, когда полный проход справочника записан.
   final Set<String> _fullResyncBases = {};
 
+  /// Справочники текущей учётки, открытые в памяти
+  /// ([resyncRecoveredCacheBoxes]).
+  final Set<String> _memoryOnlyBases = {};
+
+  /// ETag справочников из [_memoryOnlyBases] — только на этот сеанс.
+  final Map<String, String> _sessionEtags = {};
+
   /// Сохранённый ETag справочника [base] — если справочнику не нужен полный
   /// проход ([_fullResyncBases]): иначе 304 подтвердил бы неполный бокс.
-  String? storedEtagFor(String key, String base) =>
-      _fullResyncBases.contains(base) ? null : accountStateBox.get(key);
+  /// Справочник в памяти — ETag этого сеанса, а не с диска.
+  String? storedEtagFor(String key, String base) {
+    if (_fullResyncBases.contains(base)) return null;
+    if (_memoryOnlyBases.contains(base)) return _sessionEtags[key];
+    return accountStateBox.get(key);
+  }
+
+  /// Запоминает ETag справочника [base], записанного целиком, и снимает с
+  /// него отметку полной синхронизации сеанса. Справочник в памяти — ETag
+  /// только в памяти: на диске его файл может быть неполным.
+  Future<void> saveLookupEtag(String key, String base, String? etag) async {
+    if (_memoryOnlyBases.contains(base)) {
+      if (etag != null) _sessionEtags[key] = etag;
+    } else if (etag != null) {
+      await accountStateBox.put(key, etag);
+    }
+    _fullResyncBases.remove(base);
+  }
 
   /// Граница последнего согласованного окна для ремонтов.
   ///
@@ -3323,30 +3780,56 @@ class DataProvider {
     _users = userBox.values.toList();
   }
 
-  addScan(Scan scan) async {
-    scan.ownerUuid ??= _currentUserUuid;
-    scan.ownerServer ??= API.baseUrl;
-    await scanBox.put(scan.key(), scan);
-    invalidateScanTaskCache();
-    if (scan.taskUuid != null) {
-      final taskUuid = scan.taskUuid!;
-      final task = taskBox.get(taskUuid);
-      // Наработку осмотр ТО везёт с собой — ждать отдельную ему незачем:
-      // порядок по оборудованию держит [isUsageOrderBlocked].
-      if (scan.periodicTaskUuid != null &&
+  /// Владелец, сервер и поколение кэша — один раз на всё сохранение формы
+  /// осмотра (ревью 01.12.2026). Форма пишет наработку, заявку и осмотры
+  /// несколькими `await`; принудительный выход (403) или вход другого
+  /// посередине не должен оставить часть записей без владельца или с чужим,
+  /// а задачу — спрятать уже в чужом кэше.
+  QueueStamp queueStamp() => (
+        owner: _currentUserUuid,
+        server: API.baseUrl,
+        generation: cacheGeneration,
+      );
+
+  /// Ставит осмотр в очередь. [stamp] — владелец и учётка, закреплённые за
+  /// всем сохранением ([queueStamp]); без него — текущие.
+  ///
+  /// Задачу осмотр прячет только в кэше той учётки, под которой его сделали:
+  /// сменилась учётка (поколение кэша устарело) — задачи и отметки текущей
+  /// не трогаем, задачу прежней спрячет индекс неотправленных осмотров.
+  ///
+  /// Саму задачу из кэша не удаляем (ревью 01.12.2026): её прячут отметка
+  /// «закрыл я» и индекс очереди. Удалили бы — сброс осмотра или удаление
+  /// отклонённого без связи не вернули бы задачу до синхронизации, и
+  /// повторить осмотр на месте было бы нельзя.
+  Future<void> addScan(Scan scan, {QueueStamp? stamp}) async {
+    final generation = stamp?.generation ?? cacheGeneration;
+    scan.ownerUuid ??= stamp == null ? _currentUserUuid : stamp.owner;
+    scan.ownerServer ??= stamp?.server ?? API.baseUrl;
+    final taskUuid = scan.taskUuid;
+    // Задача — до записи: после `await` кэш мог смениться.
+    final task = taskUuid == null || isStaleCacheGeneration(generation)
+        ? null
+        : taskBox.get(taskUuid);
+    // Закрытие ТО ждёт отправки наработки по оборудованию — признак в самой
+    // записи (ревью 01.12.2026), а не общей отметкой по задаче: общую
+    // снимал сброс одного обходчика и у другого. Наработку осмотр ТО,
+    // везущий её с собой, не ждёт: порядок держит [isUsageOrderBlocked].
+    if (task != null) {
+      scan.waitsForUsage = scan.periodicTaskUuid != null &&
           scan.periodicTaskUuid!.isNotEmpty &&
           scan.usageUpdates == null &&
-          isMaintenanceTask(task)) {
-        await stringBox.put('maintenance_task_$taskUuid', '1');
-      }
-      // С версией результата: вернут задачу ещё раз — версия вырастет, и
-      // отметка её не спрячет.
-      await markTaskClosedLocally(
-        taskUuid,
-        revision: scan.reviewRevision ?? task?.access?.reviewRevision ?? 0,
-      );
-      await taskBox.delete(taskUuid);
+          isMaintenanceTask(task);
     }
+    await scanBox.put(scan.key(), scan);
+    invalidateScanTaskCache();
+    if (taskUuid == null || isStaleCacheGeneration(generation)) return;
+    // С версией результата: вернут задачу ещё раз — версия вырастет, и
+    // отметка её не спрячет.
+    await markTaskClosedLocally(
+      taskUuid,
+      revision: scan.reviewRevision ?? task?.access?.reviewRevision ?? 0,
+    );
   }
 
   /// Задача ТО — та, закрытие которой сервер пересчитывает от счётчика.
@@ -3368,15 +3851,18 @@ class DataProvider {
         periodic.title.contains('Техническое обслуживание');
   }
 
-  addUsageScan(UsageUpdate scan) async {
-    scan.ownerUuid ??= _currentUserUuid;
-    scan.ownerServer ??= API.baseUrl;
+  Future<void> addUsageScan(UsageUpdate scan, {QueueStamp? stamp}) async {
+    scan.ownerUuid ??= stamp == null ? _currentUserUuid : stamp.owner;
+    scan.ownerServer ??= stamp?.server ?? API.baseUrl;
     await scanUsageBox.put(scan.key(), scan);
   }
 
-  addPeriodicTask(PeriodicTaskRequest taskRequest) async {
-    taskRequest.ownerUuid ??= _currentUserUuid;
-    taskRequest.ownerServer ??= API.baseUrl;
+  Future<void> addPeriodicTask(
+    PeriodicTaskRequest taskRequest, {
+    QueueStamp? stamp,
+  }) async {
+    taskRequest.ownerUuid ??= stamp == null ? _currentUserUuid : stamp.owner;
+    taskRequest.ownerServer ??= stamp?.server ?? API.baseUrl;
     await periodicTaskBox.put(taskRequest.key(), taskRequest);
   }
 
@@ -3479,6 +3965,17 @@ class DataProvider {
   /// экран продолжал бы держать чужое оборудование до повторного открытия.
   /// Та же механика, что у [sparePartsRevision] и [repairsRevision].
   final ValueNotifier<int> inventoryRevision = ValueNotifier<int>(0);
+
+  /// Растёт, когда проход задач записан целиком: плашка «данные не
+  /// загружены» ([hasTaskData]) перерисовывается и по задачам.
+  final ValueNotifier<int> tasksRevision = ValueNotifier<int>(0);
+
+  /// Последний проход справочника оборудования / задач в этом сеансе упал —
+  /// для итога ручной синхронизации (ревью 01.12.2026): оборудование могло
+  /// загрузиться, а задачи — нет, и «успешно» обмануло бы обходчика перед
+  /// уходом без связи.
+  bool equipmentSyncFailed = false;
+  bool tasksSyncFailed = false;
 
   /// Оборудование по локальному `id`. `null` — его нет в справочнике.
   ///
@@ -3856,6 +4353,8 @@ class DataProvider {
   /// задачу, закрытую неотправленным осмотром коллеги, иначе закрыли бы
   /// дважды. Кроме задачи, лично назначенной вошедшему
   /// ([_assignedToMeDespiteColleagueScan]): её переназначили на него, и
+  /// осмотр коллеги её уже не закроет. Чужие отклонённые и ничьи осмотры —
+  /// тоже нет: сами они не уйдут (ревью 01.12.2026).
   /// осмотр коллеги её уже не закроет. Осмотры **другого** сервера — нет
   /// ([isQueueRecordForServer]): у
   /// копии базы uuid задач совпадают, и неотправленный осмотр стенда A прятал
@@ -3874,6 +4373,14 @@ class DataProvider {
     for (final box in [scanBox, scanPendingBox]) {
       for (final scan in box.values) {
         if (!isQueueRecordForServer(scan.ownerServer, API.baseUrl)) continue;
+        // Чужой осмотр, который уже не уйдёт сам, задачу не держит (ревью
+        // 01.12.2026): отклонённый ждёт решения коллеги, ничей — владельца,
+        // которого может не быть, а владелец `login:<логин>` не подтверждён
+        // сервером (вход без uuid, перенос на uuid не подтвердился). На
+        // сервере задача открыта, и у вошедшего она была бы скрыта навсегда.
+        if (!isMine(scan) && _cannotLeaveOnItsOwn(scan)) {
+          continue;
+        }
         tasksInScans[scan.taskUuid ?? ''] = scan.taskUuid;
         (owners[scan.taskUuid ?? ''] ??= {}).add(scan.ownerUuid ?? '');
       }
@@ -3881,6 +4388,13 @@ class DataProvider {
     _scanTaskUuidsCache = tasksInScans;
     _scanTaskOwnersCache = owners;
     return tasksInScans;
+  }
+
+  /// Чужой осмотр сам уже не уйдёт: отклонён, без владельца или владелец не
+  /// подтверждён сервером (`login:<логин>`).
+  static bool _cannotLeaveOnItsOwn(Scan scan) {
+    final owner = (scan.ownerUuid ?? '').trim();
+    return scan.isRejected || owner.isEmpty || owner.startsWith('login:');
   }
 
   /// Чьи неотправленные осмотры закрывают задачу — к [_scannedTaskUuids].

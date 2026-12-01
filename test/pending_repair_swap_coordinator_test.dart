@@ -828,6 +828,169 @@ void main() {
           'Снимок больше допустимого размера');
       expect(stored.kind, RepairConflictKind.photosRejected);
     });
+
+    test(
+      'правка А, сохранённая после входа Б, не трогает правку Б того же '
+      'ремонта; снимок по закреплённому владельцу ложится к А (ревью '
+      '01.12.2026)',
+      () async {
+        GlobalState.authUser = makeUser('userA', 'uuid-a');
+        final stampA = provider.queueStamp();
+        GlobalState.authUser = makeUser('userB', 'uuid-b');
+        PendingRepairUpdate edit(String comment) => PendingRepairUpdate(
+              repairUuid: 'r-1',
+              repairId: 1,
+              equipmentName: 'Насос',
+              baseStatus: RepairStatuses.open,
+              createdAt: DateTime(2026, 12, 1),
+              comment: comment,
+              consumptions: const [],
+              submitForReview: false,
+            );
+        // Правка Б — под ключом прошлой версии (только uuid ремонта).
+        final editB = edit('Б')
+          ..ownerUuid = 'uuid-b'
+          ..ownerServer = API.baseUrl;
+        await provider.pendingRepairUpdateBox.put('r-1', editB);
+
+        final editA = edit('А')
+          ..ownerUuid = stampA.owner
+          ..ownerServer = stampA.server;
+        await provider.savePendingRepairUpdate(editA);
+
+        expect(provider.pendingUpdateFor('r-1')?.comment, 'Б');
+        expect(provider.pendingUpdateFor('r-1', stamp: stampA)?.comment, 'А');
+
+        await provider.addPhotoToQueuedRepairUpdate(
+          'r-1',
+          addPath: '/tmp/a.jpg',
+          stamp: stampA,
+        );
+        expect(
+          provider.pendingUpdateFor('r-1', stamp: stampA)?.photoPaths,
+          ['/tmp/a.jpg'],
+        );
+        expect(provider.pendingUpdateFor('r-1')?.photoPaths, isEmpty);
+      },
+    );
+
+    test(
+      'ручной перенос черновика восстанавливаем: правка ссылается на '
+      'исходник, исходник удалён (ревью 01.12.2026)',
+      () async {
+        GlobalState.authUser = makeUser('userA', 'uuid-a');
+        final draft = _draft(
+          localId: 'draft-manual',
+          photoPaths: const [],
+          ownerUuid: 'uuid-a',
+          ownerServer: API.baseUrl,
+        );
+        await provider.addPendingRepair(draft);
+        final target = Repair(
+          id: 7,
+          uuid: 'srv-7',
+          status: RepairStatuses.open,
+          equipmentUuid: 'eq-1',
+          equipmentName: 'Компрессор',
+          createdAt: DateTime(2026, 11, 29, 10),
+          startedAt: DateTime(2026, 11, 29, 10),
+          comment: 'Было',
+        );
+
+        await provider.transferDraftToRepair(draft, target);
+
+        final update = provider.pendingUpdateFor('srv-7');
+        expect(update?.sourceDraftLocalId, 'draft-manual');
+        expect(
+          provider.pendingRepairBox.containsKey('draft-manual'),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'ручной перенос черновика А со сменой на Б во время ожидания прошлого '
+      'переноса не смешивает данные А в правку Б (ревью 01.12.2026)',
+      () async {
+        GlobalState.authUser = makeUser('userA', 'uuid-a');
+        final stampA = provider.queueStamp();
+
+        // У А уже есть незавершённый прошлый перенос в srv-7 и новый черновик.
+        final prevDraftA = _draft(
+          localId: 'prev-a',
+          photoPaths: const [],
+          ownerUuid: 'uuid-a',
+          ownerServer: API.baseUrl,
+        ).copyWith(comment: 'Старый черновик А');
+        final draftA = _draft(
+          localId: 'draft-a',
+          photoPaths: const [],
+          ownerUuid: 'uuid-a',
+          ownerServer: API.baseUrl,
+        ).copyWith(comment: 'Комментарий А');
+        await provider.addPendingRepair(prevDraftA);
+        await provider.addPendingRepair(draftA);
+        await provider.savePendingRepairUpdate(
+          PendingRepairUpdate(
+            repairUuid: 'srv-7',
+            repairId: 7,
+            equipmentName: 'Компрессор',
+            baseStatus: RepairStatuses.open,
+            createdAt: DateTime(2026, 11, 29, 9),
+            comment: 'Правка А',
+            sourceDraftLocalId: 'prev-a',
+            ownerUuid: 'uuid-a',
+            ownerServer: API.baseUrl,
+          ),
+        );
+
+        // У Б по тому же ремонту лежит своя правка.
+        await provider.savePendingRepairUpdate(
+          PendingRepairUpdate(
+            repairUuid: 'srv-7',
+            repairId: 7,
+            equipmentName: 'Компрессор',
+            baseStatus: RepairStatuses.open,
+            createdAt: DateTime(2026, 11, 29, 9, 30),
+            comment: 'Правка Б',
+            ownerUuid: 'uuid-b',
+            ownerServer: API.baseUrl,
+          ),
+        );
+
+        final target = Repair(
+          id: 7,
+          uuid: 'srv-7',
+          status: RepairStatuses.open,
+          equipmentUuid: 'eq-1',
+          equipmentName: 'Компрессор',
+          createdAt: DateTime(2026, 11, 29, 10),
+          startedAt: DateTime(2026, 11, 29, 10),
+          comment: 'На сервере',
+        );
+
+        // Начинаем перенос под А и сразу переключаемся на Б, пока ждёт
+        // ensureHandoffSourceSettled('prev-a').
+        final transferring = provider.transferDraftToRepair(draftA, target);
+        GlobalState.authUser = makeUser('userB', 'uuid-b');
+        await provider.ensureAccountScope('uuid-b');
+        await transferring;
+
+        // Правка Б осталась нетронутой.
+        final updateB = provider.pendingUpdateFor('srv-7');
+        expect(updateB?.ownerUuid, 'uuid-b');
+        expect(updateB?.comment, 'Правка Б');
+        expect(updateB?.sourceDraftLocalId, isNull);
+
+        // Данные А легли строго в правку А, оба исходных черновика А удалены.
+        final updateA = provider.pendingUpdateFor('srv-7', stamp: stampA);
+        expect(updateA?.ownerUuid, 'uuid-a');
+        expect(updateA?.comment, 'Правка А\nКомментарий А');
+        expect(updateA?.sourceDraftLocalId, 'draft-a');
+        expect(provider.pendingRepairBox.containsKey('prev-a'), isFalse);
+        expect(provider.pendingRepairBox.containsKey('draft-a'), isFalse);
+      },
+    );
   });
 
   group('End-to-end repair outbox synchronization', () {

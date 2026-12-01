@@ -138,7 +138,7 @@ class _LoginScreenState extends State<LoginScreen> {
       API.retryConnectionNow();
       try {
         final currentUser = await dataProvider.login(
-            loginController.text, passwordController.text);
+            loginController.text.trim(), passwordController.text);
         if (currentUser != null) {
           // Та же ли ещё сессия. Во время начальной синхронизации сервер мог
           // закрыть доступ компании — тогда обходчика уже вывели, и

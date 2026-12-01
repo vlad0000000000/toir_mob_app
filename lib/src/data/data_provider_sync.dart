@@ -21,6 +21,7 @@ extension DataProviderSync on DataProvider {
   /// редко, и сервер умеет отдавать только изменившееся.
   Future<void> syncInventory() async {
     _isLoading = true;
+    final generation = cacheGeneration;
     try {
       // Инкрементально — только когда есть от чего отсчитывать и бокс цел.
       // Иначе полный проход: он же переводит бокс на ключи по uuid, без
@@ -31,7 +32,6 @@ extension DataProviderSync on DataProvider {
       //
       // Поколение — один раз на весь проход, включая откат с дельты на полный:
       // запись должна принадлежать тому аккаунту, под которым проход начался.
-      final generation = cacheGeneration;
       // Номер событий `equipment_changed` на начало прохода — по нему видно,
       // какие события свежее ответа ([DataProvider._withFresherEquipmentEvent]).
       // Тоже один раз на весь проход; закрывается в `finally` ниже.
@@ -50,7 +50,9 @@ extension DataProviderSync on DataProvider {
         endInventoryEventWindow(fromSeq);
       }
       await _loadArchivedEquipmentIfNeeded(generation);
+      if (!isStaleCacheGeneration(generation)) equipmentSyncFailed = false;
     } catch (e, s) {
+      if (!isStaleCacheGeneration(generation)) equipmentSyncFailed = true;
       // Стек кладём в само сообщение: слушатель в `main.dart` печатает только
       // `record.message`, поэтому третьим аргументом он бы просто потерялся.
       _syncLog.severe('Failed sync inventory: $e\n$s');
@@ -272,10 +274,11 @@ extension DataProviderSync on DataProvider {
         await accountStateBox.delete(periodicityRulesEtagKey);
         await periodicityRuleBox.clear();
         await periodicityRuleBox.addAll(rules);
-        if (result.etag != null) {
-          await accountStateBox.put(periodicityRulesEtagKey, result.etag!);
-        }
-        _fullResyncBases.remove(AccountDataStore.periodicityRulesBox);
+        await saveLookupEtag(
+          periodicityRulesEtagKey,
+          AccountDataStore.periodicityRulesBox,
+          result.etag,
+        );
       });
     } catch (e) {
       _syncLog.warning('Failed sync periodicity rules: $e');
@@ -305,10 +308,11 @@ extension DataProviderSync on DataProvider {
         await accountStateBox.delete(usageUnitTypesEtagKey);
         await usageUnitBox.clear();
         await usageUnitBox.addAll(units);
-        if (result.etag != null) {
-          await accountStateBox.put(usageUnitTypesEtagKey, result.etag!);
-        }
-        _fullResyncBases.remove(AccountDataStore.usageUnitsBox);
+        await saveLookupEtag(
+          usageUnitTypesEtagKey,
+          AccountDataStore.usageUnitsBox,
+          result.etag,
+        );
       });
     } catch (e) {
       _syncLog.warning('Failed sync usage unit types: $e');
@@ -823,11 +827,12 @@ extension DataProviderSync on DataProvider {
   /// Не нужны, когда подразделений нет (сервер без ролей) или роль видит
   /// все: тогда всё оборудование своё. Один-два лёгких запроса раз в минуту
   /// вместе со справочниками — подразделения обходчику меняют на лету.
-  Future<void> syncMyLocations() async {
+  Future<void> syncMyLocations({int? generation}) async {
+    final passGeneration = generation ?? cacheGeneration;
+    if (isStaleCacheGeneration(passGeneration)) return;
     final profile = accessProfile.value;
     if (profile == null || profile.allDivisions) return;
     try {
-      final generation = cacheGeneration;
       const limit = 100;
       final uuids = <String>{};
       for (var offset = 0;; offset += limit) {
@@ -836,7 +841,7 @@ extension DataProviderSync on DataProvider {
         if (page.length < limit) break;
         _guardPagingLimit(offset + limit);
       }
-      await _commit(generation, 'Помещения подразделений', () async {
+      await _commit(passGeneration, 'Помещения подразделений', () async {
         await saveMyLocationUuids(uuids);
       });
     } catch (e) {
@@ -881,10 +886,11 @@ extension DataProviderSync on DataProvider {
         _equipmentState = states;
         await accountStateBox.delete(equipmentStatesEtagKey);
         await equipmentStateBox.put('equipment_state', states);
-        if (result.etag != null) {
-          await accountStateBox.put(equipmentStatesEtagKey, result.etag!);
-        }
-        _fullResyncBases.remove(AccountDataStore.equipmentStatesBox);
+        await saveLookupEtag(
+          equipmentStatesEtagKey,
+          AccountDataStore.equipmentStatesBox,
+          result.etag,
+        );
       });
     } catch (e) {
       _syncLog.warning('Failed sync equipment states: $e');
@@ -949,11 +955,20 @@ extension DataProviderSync on DataProvider {
     }
   }
 
-  // Метод синхронизации задач
-  Future<void> syncTasks() async {
+  /// Синхронизация задач. [pprLoaded] — итог [syncPpr] того же вызова: весь
+  /// ли набор ППР на руках. `null` — ППР в этот раз не запрашивали: набор
+  /// ППР из кэша, и отметку готовности ([DataProvider.tasksSyncedKey]) такой
+  /// проход не ставит, а снимает только при явной неполноте.
+  ///
+  /// [generation] — поколение кэша всего вызова «ППР → задачи» (ревью
+  /// 01.12.2026): учётка сменилась после ППР — проход задач не начинается,
+  /// иначе итог ППР прежней учётки снял бы готовность у новой.
+  Future<void> syncTasks({bool? pprLoaded, int? generation}) async {
+    final passGeneration = generation ?? cacheGeneration;
+    if (isStaleCacheGeneration(passGeneration)) return;
     _isLoading = true;
     try {
-      final generation = cacheGeneration;
+      final generation = passGeneration;
       // Три независимых постраничных прохода — тянем их параллельно, а не
       // один за другим. Третий — возвращённые на доработку: у них статус
       // `closed`, ни в плановые, ни в открытые они не попадают.
@@ -971,26 +986,65 @@ extension DataProviderSync on DataProvider {
       // Осмотры задач ППР добираем до записи в ящик: очистка и заливка
       // должны быть одной операцией, иначе между ними раздел «ППР»
       // ненадолго пропадает из списков.
-      for (final task in await loadPprInspections(tasksDict.keys.toSet())) {
+      final ppr = await loadPprInspections(tasksDict.keys.toSet());
+      for (final task in ppr.tasks) {
         tasksDict[task.uuid] = task;
+      }
+      // Не загрузившиеся осмотры ППР — прежние из кэша, а проход считается
+      // незавершённым (ревью 01.12.2026): частичный набор не должен ни
+      // вытеснить доступные осмотры, ни сойти за готовность к работе без
+      // связи.
+      for (final uuid in ppr.failed) {
+        final cached = taskBox.get(uuid);
+        if (cached != null) tasksDict[uuid] = cached;
       }
       // Что сервер вообще отдал в этот раз — считаем до фильтрации: по этому
       // набору ниже снимаются отработавшие отметки.
       final returned = tasksDict.keys.toSet();
+      // Осмотры ППР, закрытые обходчиком, не запрашиваются, пока стоит
+      // отметка — оставляем их из кэша: снимут осмотр из очереди без связи —
+      // задача должна вернуться в список сразу (ревью 01.12.2026).
+      for (final uuid in _pprInspectionUuids) {
+        if (tasksDict.containsKey(uuid) || !isTaskClosedLocally(uuid)) continue;
+        final cached = taskBox.get(uuid);
+        if (cached != null) tasksDict[uuid] = cached;
+      }
+      // Готовность к работе без связи — только за полный набор на диске: не
+      // при ящике задач в памяти, не при недогруженных осмотрах ППР и не при
+      // упавшем списке ППР (ревью 01.12.2026).
+      final partial = ppr.failed.isNotEmpty ||
+          pprLoaded == false ||
+          _memoryOnlyBases.contains(AccountDataStore.tasksBox);
+      final complete = !partial && pprLoaded == true;
       // Задачи и отметки закрытых — одной фиксацией: и то и другое данные
       // аккаунта, и смена аккаунта не должна вклиниться между ними.
       await _commit(generation, 'Задачи', () async {
-        // Закрытые обходчиком в ящик не возвращаем. Иначе полная перезапись
-        // отменяла бы `taskBox.delete` из `addScan`: осмотр в этот момент
-        // ещё лежит в очереди, сервер честно отдаёт задачу как `scheduled`,
-        // и она всплывала обратно в списке. Сам же экран и запускал эту
-        // гонку — `mainSync()` вызывается сразу после отправки.
-        // Возвращённую на доработку после закрытия — не прячем: её версия
-        // результата новее отметки.
-        tasksDict.removeWhere(
-            (uuid, task) => isTaskClosedLocally(uuid, access: task.access));
-        await taskBox.clear();
+        // Закрытые обходчиком остаются в ящике (ревью 01.12.2026): из
+        // списков их прячут отметка «закрыл я» и индекс очереди
+        // ([DataProvider._isTaskAvailable]), а снимут осмотр без связи —
+        // задача вернётся сразу. Возвращённую на доработку после закрытия
+        // отметка не прячет: её версия результата новее.
+        // Без `clear()` (ревью 01.12.2026): сначала новый набор поверх
+        // прежнего, потом удаление лишнего. Оборвись процесс между шагами —
+        // в ящике останется больше задач, но не пусто.
+        final stale = [
+          for (final key in taskBox.keys)
+            if (!tasksDict.containsKey(key)) key,
+        ];
         await taskBox.putAll(tasksDict);
+        if (stale.isNotEmpty) await taskBox.deleteAll(stale);
+        // Неполный набор снимает прежнюю отметку (ревью 01.12.2026): вчерашняя
+        // готовность не должна прятать сегодняшнюю дыру.
+        if (complete) {
+          await accountStateBox.put(
+            DataProvider.tasksSyncedKey,
+            DateTime.now().toUtc().toIso8601String(),
+          );
+          await accountStateBox.delete(DataProvider.tasksReadinessHoldKey);
+        } else if (partial) {
+          await accountStateBox.delete(DataProvider.tasksSyncedKey);
+          await accountStateBox.delete(DataProvider.tasksReadinessHoldKey);
+        }
         // Отметка нужна ровно до тех пор, пока сервер сам не перестанет
         // считать задачу активной. Как только он её не вернул — снимаем,
         // иначе отметки копились бы в боксе без конца.
@@ -1002,7 +1056,12 @@ extension DataProviderSync on DataProvider {
         // сами, когда осмотр уйдёт из состава актуального ППР.
         await pruneClosedTasks(returned.union(_pprInspectionUuids));
       });
+      if (!isStaleCacheGeneration(generation)) {
+        tasksSyncFailed = partial;
+        tasksRevision.value++;
+      }
     } catch (e, stack) {
+      if (!isStaleCacheGeneration(passGeneration)) tasksSyncFailed = true;
       _syncLog.severe('Error syncing tasks: $e\n$stack');
     } finally {
       _isLoading = false;
@@ -1017,27 +1076,66 @@ extension DataProviderSync on DataProvider {
   /// если задачи перечитывать не нужно), поэтому вызывать до [syncTasks].
   ///
   /// При выключенном [FeatureFlags.pprEnabled] не ходит в сеть.
-  Future<void> syncPpr() async {
-    if (!FeatureFlags.pprEnabled) return;
+  ///
+  /// Результат — весь ли набор ППР учётки на руках (ревью 01.12.2026): его
+  /// передают проходу задач того же вызова ([syncTasks] `pprLoaded`), а не
+  /// общим флагом — поздний ответ прошлой учётки не должен решать за
+  /// новую. `true` — загружен или раздел неприменим (функция выключена, у
+  /// учётки нет права `ppr.view`); `false` — сбой или ответ прежней учётки.
+  Future<bool> syncPpr({int? generation}) async {
+    if (!FeatureFlags.pprEnabled) return true;
+    generation ??= cacheGeneration;
+    if (isStaleCacheGeneration(generation)) return false;
+    // Права на ППР нет по подтверждённому профилю — сервер ответил бы 403, и
+    // задачи учётки никогда не считались бы загруженными. Раздел для неё
+    // неприменим: прежний снимок (право могли снять) — долой.
+    final profile = accessProfile.value;
+    if (profile != null &&
+        profile.hasBusinessAccess &&
+        !profile.permissions.contains(Perm.pprView)) {
+      return _commit(generation, 'ППР', () async {
+        setActivePprs(const []);
+        await accountStateBox.delete(DataProvider.pprCacheKey);
+      });
+    }
     _isLoading = true;
     try {
-      final generation = cacheGeneration;
       // Смена доступа во время запроса — ответ ещё прежней области.
       final accessEpoch = _pprAccessEpoch;
       final pprs = await api.getActivePprs();
+      var accessChanged = false;
       final committed = await _commit(generation, 'ППР', () async {
+        // Доступ сменился, пока шёл запрос (ревью 01.12.2026): ответ — ещё
+        // прежней области, и записать его значило бы вернуть в кэш то, что
+        // новый проход уже убрал (например, после отзыва `ppr.view`).
+        if (accessEpoch != _pprAccessEpoch) {
+          accessChanged = true;
+          return;
+        }
         // Сервер отдаёт в ППР только задачи области обходчика
         // (`ppr_waiting.dart`): ждущие можно показывать.
-        if (accessEpoch == _pprAccessEpoch) _pprAccessStale = false;
+        _pprAccessStale = false;
+        // В составе появились осмотры, которых нет в кэше, — готовность к
+        // работе без связи снимается до записи нового списка (ревью
+        // 01.12.2026): не догрузятся или оборвётся процесс — предупреждение
+        // будет видно. Вернёт её догрузка осмотров ([syncPprInspections]) или
+        // полный проход задач.
+        final missing = pprs.any(
+          (ppr) =>
+              ppr.inspectionUuids.any((uuid) => !taskBox.containsKey(uuid)),
+        );
+        if (missing) await holdTaskReadiness();
         setActivePprs(pprs);
         await accountStateBox.put(DataProvider.pprCacheKey,
             jsonEncode(pprs.map((ppr) => ppr.toJson()).toList()));
       });
       // Проход прошлого аккаунта: прогресс по чужим ППР считать незачем.
-      if (!committed) return;
+      if (!committed || accessChanged) return false;
       await syncPprCompletedByMe(generation: generation);
+      return true;
     } catch (e) {
       _syncLog.warning('Failed sync PPR: $e');
+      return false;
     } finally {
       _isLoading = false;
     }
@@ -1089,17 +1187,27 @@ extension DataProviderSync on DataProvider {
   ///
   /// Общая выборка ([TaskApi.getCurrentTasks]) отдаёт осмотр только пока не
   /// вышел его срок, а задача ППР актуальна, пока ППР не закрыт, — поэтому
-  /// такие осмотры берём поштучно по uuid из состава ППР.
-  Future<List<Task>> loadPprInspections(Set<String> have) async {
+  /// такие осмотры берём поштучно по uuid из состава ППР. `failed` — uuid,
+  /// загрузка которых не удалась (сеть, сбой сервера): прежние их копии
+  /// вызывающий оставляет из кэша.
+  Future<({List<Task> tasks, Set<String> failed})> loadPprInspections(
+    Set<String> have,
+  ) async {
     final Set<String> missing = {};
     for (final ppr in activePprs) {
       for (final uuid in ppr.inspectionUuids) {
-        if (!have.contains(uuid) && !isTaskClosedLocally(uuid)) {
+        // Закрытый обходчиком не запрашиваем — его копия в кэше. Кроме
+        // удалённого прошлой версией при постановке осмотра в очередь:
+        // снимок нужен, чтобы задача вернулась, если осмотр снимут (ревью
+        // 01.12.2026).
+        if (!have.contains(uuid) &&
+            (!isTaskClosedLocally(uuid) || !taskBox.containsKey(uuid))) {
           missing.add(uuid);
         }
       }
     }
     final List<Task> tasks = [];
+    final Set<String> failed = {};
     for (final uuid in missing) {
       try {
         final task = await api.getTaskByUuid(uuid);
@@ -1107,10 +1215,11 @@ extension DataProviderSync on DataProvider {
           tasks.add(task);
         }
       } catch (e) {
+        failed.add(uuid);
         _syncLog.warning('Failed to load PPR inspection $uuid: $e');
       }
     }
-    return tasks;
+    return (tasks: tasks, failed: failed);
   }
 
   /// Добавляет недостающие осмотры ППР в ящик задач, не трогая остальные.
@@ -1118,11 +1227,20 @@ extension DataProviderSync on DataProvider {
   /// (главный экран).
   Future<void> syncPprInspections() async {
     final generation = cacheGeneration;
+    final revision = pprListRevision;
     final have = taskBox.keys.map((key) => key.toString()).toSet();
-    final tasks = await loadPprInspections(have);
-    if (tasks.isEmpty) return;
+    final result = await loadPprInspections(have);
+    final tasks = result.tasks;
     await _commit(generation, 'Осмотры ППР', () async {
-      await taskBox.putAll({for (final task in tasks) task.uuid: task});
+      if (tasks.isNotEmpty) {
+        await taskBox.putAll({for (final task in tasks) task.uuid: task});
+      }
+      // Догрузили всё, из-за чего список ППР снял готовность, — вернуть её.
+      // Только для того же состава: новый список с тех пор принёс свои
+      // осмотры, их догрузит следующий проход.
+      if (result.failed.isEmpty && revision == pprListRevision) {
+        await releaseTaskReadinessHold();
+      }
     });
   }
 
@@ -1187,17 +1305,21 @@ extension DataProviderSync on DataProvider {
     if (API.isServerKnownUnreachable) return;
     await Future.wait([
       syncInventory(),
-      syncPpr().then((_) => syncTasks()),
+      // Одно поколение на оба этапа: сменилась учётка — проход прекращается.
+      syncPpr(generation: generation).then(
+        (loaded) => syncTasks(pprLoaded: loaded, generation: generation),
+      ),
       syncTypicalProblems(),
       syncPeriodicityRules(),
       syncUsageUnitTypes(),
       syncEquipmentStates(),
       syncConsumptionNorms(),
       syncMyRepairs(),
-      // Флаги компании — внутри: они приходят в `/user/me`, а у сервера
-      // прошлой версии профиль сам дозапросит `/v1/company/me`.
-      syncAccessProfile(),
-      syncMyLocations(),
+      // Флаги компании и свежий профиль — до помещений подразделений: если
+      // администратор сузил роль с «Все подразделения» до конкретных,
+      // `syncMyLocations` увидит уже новый профиль в том же проходе.
+      syncAccessProfile()
+          .then((_) => syncMyLocations(generation: generation)),
       // Каталог ЗИП вернулся в общий проход — теперь он инкрементальный.
       // Исключали его, когда каждый проход перекачивал десятки тысяч позиций
       // сотнями страниц; сейчас в устоявшемся состоянии это один запрос с
@@ -1390,6 +1512,10 @@ extension DataProviderSync on DataProvider {
     // Отладочный показ (`PREVIEW_SUPPORT_STATUS`) — и в окне синхронизации.
     final support = previewSupportStatus(DateTime.now()) ?? supportStatus.value;
     return SyncReport(
+      notLoaded: [
+        if (equipmentSyncFailed) DialogStrings.syncDataPartEquipment,
+        if (tasksSyncFailed) DialogStrings.syncDataPartTasks,
+      ],
       workBlocked: support?.workBlocked ?? false,
       storeUri: support?.safeUpdateUri,
       scansWereQueued: queueWas > 0,

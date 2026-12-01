@@ -357,10 +357,11 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       return;
     }
 
+    // Учётка сменилась за время записи: черновик — работа того, кто нажал
+    // «Создать» (владелец проставлен до первого ожидания), и остаётся в
+    // очереди (ревью 01.12.2026) — уйдёт, когда он войдёт снова. Удалять
+    // его значило бы потерять ремонт. Прямой запрос — уже не под его сессией.
     if (provider.isStaleCacheGeneration(generation)) {
-      try {
-        await provider.deletePendingRepair(draft.localId);
-      } catch (_) {}
       provider.endDirectRepairSubmit(draft.localId);
       if (mounted) setState(() => _isSaving = false);
       return;

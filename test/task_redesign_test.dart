@@ -740,5 +740,75 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'EquipmentDetailScreen и BlockTasksScreen обновляются по tasksRevision, а dispose очищает onSelectionChanged',
+      (tester) async {
+        const machine = InventoryRecord(
+          id: 99,
+          uuid: 'eq-1',
+          name: 'Насос живой',
+          typeModel: 'Н-1',
+          serialNumber: '001',
+        );
+        await tester.runAsync(() async {
+          await GlobalState.dataProvider.taskBox.clear();
+          await GlobalState.dataProvider.taskBox.put(
+            't-live-1',
+            _task(
+              uuid: 't-live-1',
+              title: 'Первая задача блока',
+              componentUuid: 'c-block-1',
+              segments: const ['Привод'],
+            ),
+          );
+        });
+
+        final controller = EquipmentDetailController();
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, __) => EquipmentDetailScreen(
+                machine: machine,
+                controller: controller,
+              ),
+            ),
+          ],
+        );
+        await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+        await tester.pumpAndSettle();
+        expect(controller.onSelectionChanged, isNotNull);
+        expect(find.text('1'), findsOneWidget);
+
+        // Открываем экран блока и имитируем приход второй задачи фоновой синхронизацией.
+        await tester.tap(find.text('Привод'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Ежедневно'));
+        await tester.pumpAndSettle();
+        expect(find.text('Первая задача блока'), findsOneWidget);
+        expect(find.text('Вторая задача блока'), findsNothing);
+
+        await tester.runAsync(() async {
+          await GlobalState.dataProvider.taskBox.put(
+            't-live-2',
+            _task(
+              uuid: 't-live-2',
+              title: 'Вторая задача блока',
+              componentUuid: 'c-block-1',
+              segments: const ['Привод'],
+            ),
+          );
+        });
+        GlobalState.dataProvider.tasksRevision.value++;
+        await tester.pumpAndSettle();
+        expect(find.text('Вторая задача блока'), findsOneWidget);
+
+        // Убираем дерево — внешний контроллер должен освободить колбэк State.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        expect(controller.onSelectionChanged, isNull);
+      },
+    );
   });
 }

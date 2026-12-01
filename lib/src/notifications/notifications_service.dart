@@ -667,8 +667,15 @@ class NotificationsService {
     _pprSyncDebounce?.cancel();
     _pprSyncDebounce = Timer(const Duration(seconds: 1), () async {
       try {
-        await GlobalState.dataProvider.syncPpr();
-        await GlobalState.dataProvider.syncTasks();
+        final provider = GlobalState.dataProvider;
+        // Одно поколение на оба этапа (ревью 01.12.2026): сменилась учётка —
+        // итог ППР прежней не решает за новую.
+        final generation = provider.cacheGeneration;
+        final pprLoaded = await provider.syncPpr(generation: generation);
+        await provider.syncTasks(
+          pprLoaded: pprLoaded,
+          generation: generation,
+        );
       } catch (e) {
         debugPrint('Failed to sync PPR on SSE signal: $e');
       }

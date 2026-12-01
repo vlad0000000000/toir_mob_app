@@ -205,6 +205,14 @@ class GlobalState {
   static DateTime? _cacheTime;
   static const Duration _cacheDuration = Duration(seconds: 10);
 
+  /// Сбрасывает 10-секундный кэш доступности сервера: явное действие
+  /// обходчика («Синхронизировать данные», «Войти») или живой ответ сервера
+  /// не должны упираться в устаревший локальный `false`.
+  static void invalidateConnectionCache() {
+    _cachedResult = null;
+    _cacheTime = null;
+  }
+
   static Future<bool> get hasConnectionToServer async {
     // Имитация офлайна — отвечаем мгновенно, минуя кэш
     if (API.simulateOffline) {

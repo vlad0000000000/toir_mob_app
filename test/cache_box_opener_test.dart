@@ -7,6 +7,7 @@ import 'package:hive_ce/hive.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/data/cache_box_opener.dart';
 import 'package:qr_scan_industry/src/data/conditional_cache.dart';
+import 'package:qr_scan_industry/src/data/data_provider.dart';
 import 'package:qr_scan_industry/src/model/inventory_record.dart';
 
 import 'support/test_data_provider.dart';
@@ -644,6 +645,77 @@ void main() {
       await provider.markEquipmentWriteFinished();
 
       expect(provider.isEquipmentWriteIncomplete, isFalse);
+    });
+
+    test(
+      'справочник в памяти: полный проход сеанса не снимает отметку на '
+      'диске, ETag — только в памяти (ревью 01.12.2026)',
+      () async {
+        final provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+
+        await provider.resyncRecoveredCacheBoxes(
+          const ['inventory', 'equipment_states'],
+          inMemory: const ['inventory', 'equipment_states'],
+        );
+        expect(provider.isEquipmentWriteIncomplete, isTrue);
+
+        await provider.markEquipmentWriteFinished();
+        // В этом сеансе бокс полон — дальше дельта.
+        expect(provider.isEquipmentWriteIncomplete, isFalse);
+        // На диске файл неполный — следующий запуск сделает полный проход.
+        expect(
+          provider.accountStateBox.get('equipment_write_in_progress'),
+          '1',
+        );
+
+        await provider.saveLookupEtag(
+          'etag_equipment_states',
+          'equipment_states',
+          '"s1"',
+        );
+        expect(
+          provider.storedEtagFor('etag_equipment_states', 'equipment_states'),
+          '"s1"',
+        );
+        expect(
+          provider.accountStateBox.containsKey('etag_equipment_states'),
+          isFalse,
+        );
+      },
+    );
+
+    test('справочник на диске: ETag записывается, отметка сеанса снята',
+        () async {
+      final provider = await testDataProvider();
+      GlobalState.dataProvider = provider;
+      await provider.resyncRecoveredCacheBoxes(const ['usage_units']);
+
+      await provider.saveLookupEtag(
+        'etag_usage_unit_types',
+        'usage_units',
+        '"u2"',
+      );
+
+      expect(provider.accountStateBox.get('etag_usage_unit_types'), '"u2"');
+      expect(
+        provider.storedEtagFor('etag_usage_unit_types', 'usage_units'),
+        '"u2"',
+      );
+    });
+
+    test('задачи загружены — отдельно от оборудования (ревью 01.12.2026)',
+        () async {
+      final provider = await testDataProvider();
+      GlobalState.dataProvider = provider;
+      await provider.accountStateBox.put('equipment_full_sync_at', 'x');
+
+      expect(provider.hasAccountData, isTrue);
+      expect(provider.hasTaskData, isFalse);
+
+      // Честно пустой ответ задач — тоже загружены.
+      await provider.accountStateBox.put(DataProvider.tasksSyncedKey, 'x');
+      expect(provider.hasTaskData, isTrue);
     });
     test('остальные справочники и пустой список ничего не трогают', () async {
       final provider = await testDataProvider();

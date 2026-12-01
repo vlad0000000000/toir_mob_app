@@ -14,6 +14,7 @@ import 'package:qr_scan_industry/src/model/task_access.dart';
 import 'package:qr_scan_industry/src/model/user.dart';
 import 'package:qr_scan_industry/src/tasks/equipment_detail_controller.dart';
 import 'package:qr_scan_industry/src/tasks/equipment_detail_screen.dart';
+import 'package:qr_scan_industry/src/tasks/task_components.dart';
 import 'package:qr_scan_industry/src/tasks/task_layout.dart';
 
 import 'support/test_data_provider.dart';
@@ -47,6 +48,7 @@ Task _realTask({
   String status = 'scheduled',
   String? componentUuid,
   String? path,
+  List<String?>? pathCodes,
 }) =>
     Task(
       uuid: uuid,
@@ -84,6 +86,7 @@ Task _realTask({
       ),
       targetPath: path ?? '',
       targetComponentUuid: componentUuid ?? '',
+      targetPathCodes: pathCodes,
     );
 
 const _rework = 'На доработку';
@@ -521,6 +524,67 @@ void main() {
       },
     );
 
+    testWidgets(
+      'длинный код блока на 360 px не вытесняет название и не переполняет '
+      'строку (ревью 01.12.2026)',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        const longCode = 'ПРИВОД-ГЛАВНЫЙ-0001-0002-0003-0004';
+        // Запись в Hive — настоящий ввод-вывод: вне фейкового времени теста.
+        await tester.runAsync(
+          () => GlobalState.dataProvider.taskBox.put(
+            't-coded',
+            _realTask(
+              uuid: 't-coded',
+              title: 'Проверить муфту',
+              componentUuid: 'cmp-coded',
+              path: 'Приводной механизм главного конвейера › Муфта',
+              pathCodes: const [longCode, 'МФТ-1'],
+            ),
+          ),
+        );
+        const machine = InventoryRecord(
+          id: 1,
+          uuid: 'eq-1',
+          name: 'Станок С-1',
+          typeModel: 'С-1',
+          serialNumber: 'SN-01',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: EquipmentDetailScreen(
+                machine: machine,
+                isModal: true,
+                controller: EquipmentDetailController(),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('Приводной механизм главного конвейера'),
+          findsOneWidget,
+        );
+        final code = find.text(longCode);
+        expect(code, findsOneWidget);
+        expect(
+          tester.getSize(code).width,
+          lessThanOrEqualTo(TaskComponentCode.maxWidth),
+        );
+        expect(tester.takeException(), isNull);
+
+        // Вид блока: тот же код в заголовке.
+        await tester.tap(find.text('Приводной механизм главного конвейера'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
     testWidgets(
       'поиск по имени узла скрывает пустые ветки и раскрывает путь до задачи',
       (tester) async {

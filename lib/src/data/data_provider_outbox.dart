@@ -1661,57 +1661,136 @@ extension DataProviderOutbox on DataProvider {
   ///   Количества по совпадающим позициям не складываются: расход — это
   ///   списание со склада, и удваивать его молча нельзя. Такую позицию
   ///   обходчик поправит руками в карточке.
+  ///
+  /// Восстанавливаемо, как автоматический перенос (ревью 01.12.2026): правка
+  /// получателя пишется со ссылкой на исходник (`sourceDraftLocalId`), а
+  /// исходник помечается заменённым до удаления. Оборвись процесс между
+  /// записью правки и удалением черновика — исходник не уйдёт на сервер вторым
+  /// ремонтом и не перенесётся повторно, а старт доудалит его
+  /// ([ensureHandoffSourceSettled]).
   Future<void> transferDraftToRepair(PendingRepair draft, Repair target) async {
-    // Основой берём уже лежащую в очереди правку этого ремонта, а не только
-    // серверное состояние: обходчик мог править ремонт офлайн раньше, и ключ
-    // бокса — `repairUuid`, то есть запись здесь ровно одна. Без этого
-    // перенос затирал прошлую правку вместе с её комментарием, расходом и
-    // ещё не уехавшими снимками.
-    final existing = pendingUpdateFor(target.uuid);
-    final baseComment = (existing?.comment ?? target.comment ?? '').trim();
-    final baseConsumptions =
-        existing?.consumptions ?? target.actualConsumptions;
+    // Фиксируем владельца и сервер синхронно ДО любого `await`: если за время
+    // ожидания `ensureHandoffSourceSettled` на телефоне войдёт коллега Б,
+    // данные А не должны лечь в правку Б (ревью 01.12.2026).
+    final initialStamp = queueStamp();
+    final ownerUuid = (draft.ownerUuid?.isNotEmpty == true)
+        ? draft.ownerUuid
+        : initialStamp.owner;
+    final ownerServer = (draft.ownerServer?.isNotEmpty == true)
+        ? draft.ownerServer!
+        : initialStamp.server;
+    final stamp = (
+      owner: ownerUuid,
+      server: ownerServer,
+      generation: initialStamp.generation,
+    );
 
-    final comments = <String>[
-      if (baseComment.isNotEmpty) baseComment,
-      if (draft.comment.trim().isNotEmpty &&
-          !baseComment.contains(draft.comment.trim()))
-        draft.comment.trim(),
-    ];
-
-    final merged = List<RepairConsumption>.from(baseConsumptions);
-    final present = merged.map((item) => item.sparePartUuid).toSet();
-    for (final item in draft.consumptions) {
-      if (present.add(item.sparePartUuid)) merged.add(item);
+    // У правки получателя (того же владельца!) уже есть свой исходник от
+    // прошлого переноса — доводим его, прежде чем ссылка перезапишется.
+    final previousSource =
+        pendingUpdateFor(target.uuid, stamp: stamp)?.sourceDraftLocalId;
+    if ((previousSource ?? '').isNotEmpty && previousSource != draft.localId) {
+      if (!await ensureHandoffSourceSettled(previousSource!)) {
+        throw StateError('прежний перенос в этот ремонт не завершён');
+      }
     }
 
-    await savePendingRepairUpdate(PendingRepairUpdate(
-      repairUuid: target.uuid,
-      repairId: target.id,
-      equipmentName: target.equipmentName,
-      // Статус, от которого правка отсчитывается, — тот же, что был у прошлой
-      // правки: она уже привязана к состоянию, которое обходчик видел.
-      baseStatus: existing?.baseStatus ?? target.status,
-      createdAt: DateTime.now(),
-      comment: comments.join('\n'),
-      consumptions: merged,
-      // Снимки переезжают вместе с остальным — файлы уже на устройстве, и
-      // терять их при переносе нельзя. К снимкам прошлой правки добавляем
-      // снимки черновика.
-      photoPaths: [...?existing?.photoPaths, ...draft.photoPaths],
-      // Удаления, о которых сервер ещё не знает, тоже нельзя потерять.
-      deletedPhotoUuids: existing?.deletedPhotoUuids ?? const [],
-      // Намерение отправить на рассмотрение сохраняем от любой из сторон.
-      submitForReview:
-          (existing?.submitForReview ?? false) || draft.submitForReview,
-      // Основа для If-Match — прошлой правки: на ней она и держится.
-      baseEtag: existing?.baseEtag,
-      baseState: existing?.baseState,
-    ));
-    // Черновик убираем из бокса напрямую: deletePendingRepair снёс бы и файлы
-    // снимков, которые только что перешли к правке.
-    await pendingRepairBox.delete(draft.localId);
-    _refreshActiveRepairsCount();
+    // Слияние, запись правки и удаление исходника — под `_draftSwap.runExclusive`
+    // и строго под закреплённым `stamp` (А): смена учётки на Б не перенаправит
+    // запись в очередь Б, а повторный вызов не продублирует данные.
+    final transferred = await _draftSwap.runExclusive(() async {
+      final currentDraft = pendingRepairBox.get(draft.localId);
+      final existing = pendingUpdateFor(target.uuid, stamp: stamp);
+      if (currentDraft == null) {
+        return existing?.sourceDraftLocalId == draft.localId;
+      }
+      if ((currentDraft.serverUuid ?? '').isNotEmpty) {
+        return false;
+      }
+
+      // Основой берём уже лежащую в очереди правку этого ремонта того же
+      // владельца, а не только серверное состояние: обходчик мог править
+      // ремонт офлайн раньше.
+      final baseComment = (existing?.comment ?? target.comment ?? '').trim();
+      final baseConsumptions =
+          existing?.consumptions ?? target.actualConsumptions;
+
+      final draftComment = draft.comment.trim();
+      final comments = <String>[
+        if (baseComment.isNotEmpty) baseComment,
+        if (draftComment.isNotEmpty && !baseComment.contains(draftComment))
+          draftComment,
+      ];
+
+      final merged = List<RepairConsumption>.from(baseConsumptions);
+      final present = merged.map((item) => item.sparePartUuid).toSet();
+      for (final item in draft.consumptions) {
+        if (present.add(item.sparePartUuid)) merged.add(item);
+      }
+
+      final mergedPhotos = <String>[
+        ...?existing?.photoPaths,
+        for (final path in currentDraft.photoPaths)
+          if (!(existing?.photoPaths.contains(path) ?? false)) path,
+        for (final path in draft.photoPaths)
+          if (!(existing?.photoPaths.contains(path) ?? false) &&
+              !currentDraft.photoPaths.contains(path))
+            path,
+      ];
+
+      await savePendingRepairUpdate(PendingRepairUpdate(
+        repairUuid: target.uuid,
+        repairId: target.id,
+        equipmentName: target.equipmentName,
+        // Статус, от которого правка отсчитывается, — тот же, что был у
+        // прошлой правки: она уже привязана к состоянию, которое обходчик видел.
+        baseStatus: existing?.baseStatus ?? target.status,
+        createdAt: DateTime.now(),
+        comment: comments.join('\n'),
+        consumptions: merged,
+        // Снимки переезжают вместе с остальным — файлы уже на устройстве, и
+        // терять их при переносе нельзя.
+        photoPaths: mergedPhotos,
+        // Удаления, о которых сервер ещё не знает, тоже нельзя потерять.
+        deletedPhotoUuids: existing?.deletedPhotoUuids ?? const [],
+        // Намерение отправить на рассмотрение сохраняем от любой из сторон.
+        submitForReview:
+            (existing?.submitForReview ?? false) || draft.submitForReview,
+        // Основа для If-Match — прошлой правки: на ней она и держится.
+        baseEtag: existing?.baseEtag,
+        baseState: existing?.baseState,
+        sourceDraftLocalId: draft.localId,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+      ));
+      // Исходник — заменённым до удаления: обрыв между шагами не отправит его.
+      if (_draftSwap.markSuperseded(draft.localId)) {
+        final persisted =
+            await _persistSupersededDraftIds(_draftSwap.supersededIds);
+        if (!persisted) _draftSwap.clearSuperseded(draft.localId);
+      }
+      // Черновик убираем из бокса напрямую: deletePendingRepair снёс бы и файлы
+      // снимков, которые только что перешли к правке.
+      await pendingRepairBox.delete(draft.localId);
+      if (_draftSwap.clearSuperseded(draft.localId)) {
+        await _persistSupersededDraftIds(_draftSwap.supersededIds);
+      }
+      _refreshActiveRepairsCount();
+      return true;
+    });
+
+    if (!transferred) return;
+    // Если за время переноса сессия сменилась, правка уже безопасно лежит в
+    // очереди А и уедет при его возврате — не запускаем отправку под токеном Б.
+    if (isStaleCacheGeneration(stamp.generation) ||
+        !isQueueOwner(
+          ownerUuid,
+          _currentUserUuid,
+          ownerServer: ownerServer,
+          currentServer: API.baseUrl,
+        )) {
+      return;
+    }
     // Связь может быть прямо сейчас — тогда правка уедет, не дожидаясь цикла.
     await syncPendingRepairUpdates();
   }
@@ -1884,6 +1963,7 @@ extension DataProviderOutbox on DataProvider {
       final generation = cacheGeneration;
       bool switched() =>
           isStaleCacheGeneration(generation) || session != _accessSession;
+      _inFlightQueueKeys.add(key);
       try {
         // Ключ показания — один раз, до первой отправки, и в бокс вместе с
         // перекладкой ниже ([UsageUpdate.eventId]): повтор после потерянного
@@ -1935,6 +2015,8 @@ extension DataProviderOutbox on DataProvider {
         refreshRejectedUsageCount();
         _outboxLog
             .severe('наработка $key отклонена сервером: ${usage.lastError}');
+      } finally {
+        _inFlightQueueKeys.remove(key);
       }
     }
   }
@@ -1944,6 +2026,20 @@ extension DataProviderOutbox on DataProvider {
   Future<void> _returnUsageToQueue(String key, UsageUpdate usage) async {
     await scanUsageBox.put(key, usage);
     await scanUsagePendingBox.delete(key);
+  }
+
+  /// Восстановление `scanUsagePendingBox` на холодном старте: возвращает
+  /// зависшие «в полёте» показания наработки в `scanUsageBox` и убирает
+  /// дубликаты после прерванной перекладки, не затирая уже лежащую в
+  /// `scanUsageBox` запись (например, отклонённую сервером).
+  Future<void> recoverPendingUsageScans() async {
+    for (final usage in scanUsagePendingBox.values.toList()) {
+      final key = usage.key();
+      if (!scanUsageBox.containsKey(key)) {
+        await scanUsageBox.put(key, usage);
+      }
+      await scanUsagePendingBox.delete(key);
+    }
   }
 
   /// Защита от параллельного запуска: 5-секундный цикл (startScanSyncing) и
@@ -1973,6 +2069,10 @@ extension DataProviderOutbox on DataProvider {
       );
 
   Future<void> _syncScansImpl({bool requeuePendingNow = false}) async {
+    // Переносы записей офлайн-входа на uuid, ждавшие конца отправки
+    // ([DataProvider.adoptLoginQueueRecords]): записи, вышедшие из полёта,
+    // переходят новому владельцу сразу, а не на следующем холодном старте.
+    await resumeQueueAdoptions();
     // Проверяем pending-сканы: возвращаем в scanBox те, что прождали 120 с,
     // потеряли/повредили timestamp в stringBox (обрыв между записью и
     // таймстампом) либо были запрошены на немедленный повтор кнопкой
@@ -1989,9 +2089,10 @@ extension DataProviderOutbox on DataProvider {
           timestamp == null ||
           (now - timestamp) ~/ 1000 >= 120;
       // Удалённый, пока шёл проход («Сбросить осмотры»), не воскрешаем.
+      // Если в `scanBox` уже лежит запись с тем же ключом (дубликат после
+      // прерванного `_moveScan`), не затираем её старой копией из pending.
       if (shouldRequeue && scanPendingBox.containsKey(key)) {
-        await _moveScan(scan, from: scanPendingBox, to: scanBox);
-        await stringBox.delete(timestampKey);
+        await _requeuePendingScan(key, timestampKey: timestampKey);
       }
     }
 
@@ -2027,7 +2128,9 @@ extension DataProviderOutbox on DataProvider {
           taskUuid.isNotEmpty &&
           scan.periodicTaskUuid != null &&
           scan.periodicTaskUuid!.isNotEmpty &&
-          stringBox.get('maintenance_task_$taskUuid') == '1';
+          // Признак записи; у записи прошлой версии — общая отметка.
+          (scan.waitsForUsage ??
+              stringBox.get('maintenance_task_$taskUuid') == '1');
 
       // Если есть наработка по этому оборудованию, задачи ТО ждем ее отправки
       if (isMaintenancePeriodicTask &&
@@ -2089,6 +2192,10 @@ extension DataProviderOutbox on DataProvider {
         await stringBox.delete(timestampKey);
       }
 
+      // В полёте — до конца обработки ответа: перенос владельца
+      // ([DataProvider.adoptLoginQueueRecords]) такую запись не трогает.
+      final flightKey = scan.key();
+      _inFlightQueueKeys.add(flightKey);
       try {
         // Сначала фиксируем timestamp, потом перекладываем в pending — чтобы
         // обрыв процесса между операциями не оставил запись без таймстампа.
@@ -2098,10 +2205,22 @@ extension DataProviderOutbox on DataProvider {
         // бокса, а не берём из снимка прохода — иначе удалённый осмотр
         // переложился бы в pending и ушёл, закрыв задачу и списав ЗИП уже
         // после подтверждённого сброса.
-        final queued = scanBox.get(scan.key());
+        var queued = scanBox.get(scan.key());
         if (queued == null) {
           await stringBox.delete(timestampKey);
           continue;
+        }
+        // Запись прошлой версии без ключа события — ключ до первой отправки
+        // и в бокс (ревью 01.12.2026): потеряйся ответ, повтор уйдёт с ним же,
+        // и сервер не заведёт второй осмотр. Запись, уже уходившую без ключа,
+        // это не спасает — её первый запрос сервер не узнает.
+        if ((queued.eventId ?? '').isEmpty) {
+          queued = queued.withEventId(Scan.newEventId());
+          await scanBox.put(scan.key(), queued);
+          if (!scanBox.containsKey(scan.key())) {
+            await stringBox.delete(timestampKey);
+            continue;
+          }
         }
         sent = queued;
         await _moveScan(queued, from: scanBox, to: scanPendingBox);
@@ -2122,8 +2241,11 @@ extension DataProviderOutbox on DataProvider {
           // Успешно - удаляем из всех хранилищ
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
+          // Общая отметка прошлой версии — только если по задаче не осталось
+          // ничьих осмотров (ревью 01.12.2026): её держит и чужой осмотр, в
+          // том числе для другого стенда с тем же uuid задачи.
           if (scan.taskUuid != null) {
-            await stringBox.delete('maintenance_task_${scan.taskUuid}');
+            await _dropLegacyMaintenanceMarks([scan.taskUuid!]);
           }
           // Сервер списал ЗИП — уменьшаем локальные остатки, не дожидаясь
           // синхронизации каталога: до неё целую минуту предупреждение о
@@ -2171,8 +2293,11 @@ extension DataProviderOutbox on DataProvider {
           // обходчик увидел бы ошибку по благополучно закрытой задаче.
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
+          // Общая отметка прошлой версии — только если по задаче не осталось
+          // ничьих осмотров (ревью 01.12.2026): её держит и чужой осмотр, в
+          // том числе для другого стенда с тем же uuid задачи.
           if (scan.taskUuid != null) {
-            await stringBox.delete('maintenance_task_${scan.taskUuid}');
+            await _dropLegacyMaintenanceMarks([scan.taskUuid!]);
           }
           // Наш прошлый запрос дошёл — значит списание сервер выполнил, а мы
           // об этом не узнали. Остатки уменьшаем так же, как при успехе — и с
@@ -2233,6 +2358,8 @@ extension DataProviderOutbox on DataProvider {
         await stringBox.put(timestampKey, now.toString());
         _outboxLog.warning(
             'осмотр ${scan.key()} не отправлен, вернётся через 120 с: $e');
+      } finally {
+        _inFlightQueueKeys.remove(flightKey);
       }
     }
   }
@@ -2317,20 +2444,73 @@ extension DataProviderOutbox on DataProvider {
     );
   }
 
+  /// Безопасно возвращает осмотр [key] из `scanPendingBox` в `scanBox`.
+  ///
+  /// Если под тем же ключом запись уже есть в `scanBox` (прерванная перекладка
+  /// `_moveScan`, когда процесс упал между `to.put` и `from.delete`), не
+  /// затирает её устаревшей копией из pending (например, отклонённый осмотр
+  /// или исправленный расход ЗИП), а просто убирает зависший дубликат.
+  Future<void> _requeuePendingScan(
+    String key, {
+    required String timestampKey,
+  }) =>
+      _scanQueueLock.run(() async {
+        final pending = scanPendingBox.get(key);
+        if (pending == null) return;
+        final existing = scanBox.get(key);
+        if (existing == null) {
+          await scanBox.put(key, pending);
+        } else if (!existing.isRejected &&
+            (existing.eventId ?? '').isEmpty &&
+            (pending.eventId ?? '').isNotEmpty) {
+          // Сохраняем ключ события, если он успел записаться в pending-копию.
+          await scanBox.put(key, existing.withEventId(pending.eventId!));
+        }
+        await scanPendingBox.delete(key);
+        await stringBox.delete(timestampKey);
+      });
+
+  /// Восстановление `scanPendingBox` на холодном старте (до запуска очередей):
+  /// переносит застрявшие «в полёте» осмотры в `scanBox` и устраняет дубликаты
+  /// в обоих боксах, оставшиеся после прерванного `_moveScan`, не затирая
+  /// отклонённые записи в `scanBox` (ревью 01.12.2026).
+  Future<void> recoverPendingScans() async {
+    for (final scan in scanPendingBox.values.toList()) {
+      final key = scan.key();
+      await _requeuePendingScan(key, timestampKey: 'scan_pending_$key');
+    }
+  }
+
   /// Снимает отметку об отказе — обходчик решил повторить отправку.
   ///
   /// Осмысленно после того, как причина устранена: администратор пополнил
   /// склад. Если нет, сервер откажет тем же текстом, и экран разрешения
   /// конфликта откроется снова.
   Future<void> retryRejectedScan(String key) async {
-    final scan = scanBox.get(key);
-    if (scan == null || !scan.isRejected) return;
-    scan.lastError = null;
-    // Числа нехватки принадлежали прошлому отказу. Не снять их — и после
-    // отказа по другой причине экран показал бы позиции, к которым новый
-    // отказ отношения не имеет.
-    scan.lastShortages = null;
-    await scanBox.put(key, scan);
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null ||
+          !scan.isRejected ||
+          !DataProvider._ownedBy(scan, stamp)) {
+        return false;
+      }
+      // Сначала убираем возможный дубликат в pending, затем снимаем отказ в
+      // scanBox: обрыв между шагами оставит на диске только отклонённую запись.
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      scan.lastError = null;
+      // Числа нехватки принадлежали прошлому отказу. Не снять их — и после
+      // отказа по другой причине экран показал бы позиции, к которым новый
+      // отказ отношения не имеет.
+      scan.lastShortages = null;
+      await scanBox.put(key, scan);
+      return true;
+    });
+    if (!updated) return;
     refreshRejectedScansCount();
     invalidateScanTaskCache();
     // Свежий проход: идущий снял снимок, когда осмотр ещё был отклонён.
@@ -2356,15 +2536,25 @@ extension DataProviderOutbox on DataProvider {
     required String? actualConsumptions,
     required String? consumptionNames,
   }) async {
-    final scan = scanBox.get(key);
-    if (scan == null) return;
-    final updated = scan.copyWithConsumption(
-      actualConsumptions: actualConsumptions,
-      consumptionNames: consumptionNames,
-    )
-      ..lastError = null
-      ..lastShortages = null;
-    await scanBox.put(key, updated);
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null || !DataProvider._ownedBy(scan, stamp)) return false;
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      final next = scan.copyWithConsumption(
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+      )
+        ..lastError = null
+        ..lastShortages = null;
+      await scanBox.put(key, next);
+      return true;
+    });
+    if (!updated) return;
     refreshRejectedScansCount();
     invalidateScanTaskCache();
     await syncScansFresh();
@@ -2372,19 +2562,60 @@ extension DataProviderOutbox on DataProvider {
 
   /// Выбрасывает отклонённый осмотр. Отдельно от «Сбросить осмотры»:
   /// та кнопка сносит очередь целиком, включая те, что ещё уйдут сами.
-  Future<void> deleteRejectedScan(String key) async {
-    final scan = scanBox.get(key);
-    if (scan == null) return;
-    await scanBox.delete(key);
-    if (scan.taskUuid != null) {
-      // Пометка «ждать наработку» больше не нужна: осмотра, которого она
-      // касалась, нет.
-      await stringBox.delete('maintenance_task_${scan.taskUuid}');
-    }
-    refreshRejectedScansCount();
-    // Задача снова свободна — кэш очередей о ней ещё помнит и прятал бы её
-    // из списков до следующего захода в «Задачи».
-    invalidateScanTaskCache();
+  ///
+  /// `true` — задачи нет в кэше (осмотр поставлен прошлой версией, она задачу
+  /// удаляла): в список она вернётся только после синхронизации.
+  ///
+  /// Владелец и учётка — на момент вызова, то есть подтверждения удаления
+  /// (ревью 01.12.2026): смена учётки за время записи на диск не направит
+  /// снятие отметки в чужую. Намерение снять отметку — до удаления, как у
+  /// «Сбросить осмотры». Если после прерванной перекладки `_moveScan` под тем
+  /// же ключом осталась копия в `scanPendingBox`, удаляем обе под одним замком.
+  Future<bool> deleteRejectedScan(String key) {
+    final stamp = queueStamp();
+    final scope = activeAccountScope;
+    return _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null) return false;
+      if (!DataProvider._ownedBy(scan, stamp)) return false;
+      final taskUuid = scan.taskUuid ?? '';
+      // Задача освобождается, только если других осмотров того же владельца
+      // по ней не осталось.
+      final otherOwn = taskUuid.isNotEmpty &&
+          [scanBox, scanPendingBox].any(
+            (box) => box.toMap().entries.any(
+                  (entry) =>
+                      entry.key.toString() != key &&
+                      entry.value.taskUuid == taskUuid &&
+                      DataProvider._ownedBy(entry.value, stamp),
+                ),
+          );
+      final freed =
+          taskUuid.isEmpty || otherOwn ? const <String>[] : [taskUuid];
+      final missing = _missingTasks(freed, stamp);
+      await _recordMarkReleases(freed, scope, stamp.owner);
+      // Сначала удаляем дубликат из scanPendingBox (и его таймстамп), и только
+      // затем отклонённую запись из scanBox: обрыв между шагами оставит на
+      // диске только отклонённую запись в scanBox, и холодный старт не вернёт
+      // её в активную отправку (ревью 01.12.2026).
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      await scanBox.delete(key);
+      if (taskUuid.isNotEmpty) {
+        // Общая отметка «ждать наработку» прошлой версии — только если по
+        // задаче не осталось ничьих осмотров: она общая на всех обходчиков.
+        await _dropLegacyMaintenanceMarks([taskUuid]);
+      }
+      await applyPendingMarkReleases();
+      refreshRejectedScansCount();
+      // Задача снова свободна — кэш очередей о ней ещё помнит и прятал бы её
+      // из списков до следующего захода в «Задачи».
+      invalidateScanTaskCache();
+      return missing > 0;
+    });
   }
 
   /// Один проход за раз, повторный вызов присоединяется — как у осмотров.
@@ -2409,6 +2640,41 @@ extension DataProviderOutbox on DataProvider {
         () => _syncPeriodicTasksImpl(requeuePendingNow: requeuePendingNow),
       );
 
+  /// Безопасно возвращает заявку «Проблема» [key] из `periodicTaskPendingBox`
+  /// в `periodicTaskBox`, не затирая уже лежащую в `periodicTaskBox` копию
+  /// (например, отклонённую после прерванного переноса) и сохраняя `serverUuid`,
+  /// если заявка уже успела создаться на сервере.
+  Future<void> _requeuePendingPeriodicTask(
+    String key, {
+    required String timestampKey,
+  }) async {
+    final pending = periodicTaskPendingBox.get(key);
+    if (pending == null) return;
+    final existing = periodicTaskBox.get(key);
+    if (existing == null) {
+      await periodicTaskBox.put(key, pending);
+    } else if (!existing.isRejected &&
+        existing.serverUuid == null &&
+        pending.serverUuid != null) {
+      await periodicTaskBox.put(key, existing.withServerUuid(pending.serverUuid!));
+    }
+    await periodicTaskPendingBox.delete(key);
+    await stringBox.delete(timestampKey);
+  }
+
+  /// Восстановление `periodicTaskPendingBox` на холодном старте: возвращает
+  /// зависшие «в полёте» заявки в `periodicTaskBox` и подчищает дубликаты,
+  /// оставшиеся после прерванной перекладки, не затирая отклонённые записи.
+  Future<void> recoverPendingPeriodicTasks() async {
+    for (final task in periodicTaskPendingBox.values.toList()) {
+      final key = task.key();
+      await _requeuePendingPeriodicTask(
+        key,
+        timestampKey: 'periodic_task_pending_$key',
+      );
+    }
+  }
+
   Future<void> _syncPeriodicTasksImpl({bool requeuePendingNow = false}) async {
     // Проверяем pending-задачи: возвращаем в periodicTaskBox те, что прождали
     // 120 с, остались без валидного timestamp либо запрошены на немедленный
@@ -2425,10 +2691,7 @@ extension DataProviderOutbox on DataProvider {
           timestamp == null ||
           (now - timestamp) ~/ 1000 >= 120;
       if (shouldRequeue && periodicTaskPendingBox.containsKey(key)) {
-        // Сначала кладём в основной бокс, потом удаляем из pending.
-        await periodicTaskBox.put(key, task);
-        await periodicTaskPendingBox.delete(key);
-        await stringBox.delete(timestampKey);
+        await _requeuePendingPeriodicTask(key, timestampKey: timestampKey);
       }
     }
 
@@ -2457,6 +2720,8 @@ extension DataProviderOutbox on DataProvider {
       final session = _accessSession;
       bool switched() =>
           isStaleCacheGeneration(generation) || session != _accessSession;
+      final flightKey = task.key();
+      _inFlightQueueKeys.add(flightKey);
       try {
         // Сначала фиксируем timestamp и пишем в pending, потом убираем из
         // основного бокса — чтобы падение процесса не потеряло заявку.
@@ -2524,10 +2789,13 @@ extension DataProviderOutbox on DataProvider {
         // «Проблема» тогда не будет вовсе. Возвращаем в основной бокс с
         // причиной — до ручного повтора или смены доступа.
         if (!created && isProblemReportRejected(e)) {
-          await periodicTaskPendingBox.delete(task.key());
-          await stringBox.delete(timestampKey);
+          // Сначала сохраняем отклонённую копию в основной бокс, и только
+          // потом убираем запись из pending: обрыв между шагами не потеряет
+          // заявку, а `_requeuePendingPeriodicTask` не затрёт отказ.
           await periodicTaskBox.put(task.key(),
               current.withRejection(problemReportRejectionReason(e)));
+          await periodicTaskPendingBox.delete(task.key());
+          await stringBox.delete(timestampKey);
           // Полоса на главной — сразу, а не после ручной синхронизации.
           refreshRejectedProblemReportsCount();
           _outboxLog.warning(
@@ -2543,6 +2811,8 @@ extension DataProviderOutbox on DataProvider {
                 'повтор через 120 с: $e'
             : 'периодическая задача ${task.key()} не отправлена,'
                 ' вернётся через 120 с: $e');
+      } finally {
+        _inFlightQueueKeys.remove(flightKey);
       }
     }
   }

@@ -741,8 +741,12 @@ class _QRResultScreenState extends State<QRResultScreen>
   }
 
   addScans(List<Scan> scans, List<UsageUpdate> usageScans) async {
+    final provider = GlobalState.dataProvider;
+    // Владелец и учётка — одни на всё сохранение (ревью 01.12.2026): выход
+    // или вход другого посреди записи не должен разделить пакет.
+    final stamp = provider.queueStamp();
     for (var usageParameter in usageScans) {
-      await GlobalState.dataProvider.addUsageScan(usageParameter);
+      await provider.addUsageScan(usageParameter, stamp: stamp);
     }
 
     for (var scan in scans) {
@@ -765,9 +769,9 @@ class _QRResultScreenState extends State<QRResultScreen>
           // Ключ события — один на все повторы отправки этой заявки.
           eventId: Scan.newEventId(),
         );
-        await GlobalState.dataProvider.addPeriodicTask(periodicTask);
+        await provider.addPeriodicTask(periodicTask, stamp: stamp);
       }
-      await GlobalState.dataProvider.addScan(scan);
+      await provider.addScan(scan, stamp: stamp);
     }
   }
 
@@ -832,12 +836,28 @@ class _QRResultScreenState extends State<QRResultScreen>
         ),
       ),
       bottomNavigationBar: _SubmitBar(
-        onSubmit: () => _submit(dataProvider),
+        onSubmit: _isSubmitting ? null : () => _submit(dataProvider),
       ),
     );
   }
 
+  /// Отправка уже идёт — с первого нажатия до конца записи или отмены (ревью
+  /// 01.12.2026). Второе нажатие, пока Hive пишет первый пакет, создало бы
+  /// второй осмотр или заявку с новыми ключами событий, и сервер принял бы
+  /// их как отдельные.
+  bool _isSubmitting = false;
+
   Future<void> _submit(DataProvider dataProvider) async {
+    if (_isSubmitting) return;
+    setState(() => _isSubmitting = true);
+    try {
+      await _submitNow(dataProvider);
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
+  }
+
+  Future<void> _submitNow(DataProvider dataProvider) async {
     final isDemoMode = widget.machine.uuid == DemoEquipment.demoUuid;
     if (isDemoMode) {
       Settings.onboardingStep = 4;
@@ -1629,7 +1649,8 @@ class _StateChipState extends State<_StateChip> with ControllerListenerMixin {
 /// Sticky bottom CTA для отправки осмотра. Surface фон + тонкая верхняя
 /// граница из outlineVariant, primary FilledButton 56px высоты с иконкой.
 class _SubmitBar extends StatelessWidget {
-  final VoidCallback onSubmit;
+  /// `null` — отправка уже идёт, кнопка неактивна.
+  final VoidCallback? onSubmit;
   const _SubmitBar({required this.onSubmit});
 
   @override

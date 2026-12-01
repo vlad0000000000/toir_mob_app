@@ -688,6 +688,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final repair = _repair;
     if (repair == null || _isSaving || _isPhotoBusy) return;
     if (!_stillEditable()) return;
+    // Чья правка — в момент нажатия, до первого ожидания (ревью 01.12.2026):
+    // принудительный выход и вход другого за время ожидания ETag или запроса
+    // не должны сделать правку чужой или задеть правку вошедшего.
+    final stamp = GlobalState.dataProvider.queueStamp();
     // Черновик никуда не отправляем: правки ложатся обратно в очередь, а
     // очередь сама решит порядок — создание, фото, потом статус.
     if (_isDraft) {
@@ -787,6 +791,32 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       ),
     );
     final base = _baseForEdit();
+    // Правка — в очередь **до** запроса, с ключом и телом этого нажатия (ревью
+    // 01.12.2026): погибни процесс или смени учётку во время запроса, её
+    // довезёт очередь тем же ключом, и сервер не применит её дважды. Прежнее
+    // состояние очереди — чтобы вернуть его при окончательном отказе.
+    final before = provider.pendingUpdateFor(repair.uuid, stamp: stamp);
+    try {
+      await _queueUpdate(
+        submitForReview: submitForReview,
+        clearRejection: true,
+        sent: sent,
+        stamp: stamp,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      _showSnack(message: _messageOf(e), ok: false);
+      return;
+    }
+    // Учётка сменилась, пока ждали ETag или писали очередь: прямой запрос
+    // ушёл бы с токеном другого. Правка уже в очереди владельца — уйдёт с
+    // его входом.
+    if (provider.isStaleCacheGeneration(stamp.generation) ||
+        provider.queueStamp().owner != stamp.owner) {
+      if (mounted) setState(() => _isSaving = false);
+      return;
+    }
     try {
       final updated = await API().sendRepairUpdate(
         repair.uuid,
@@ -808,7 +838,11 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       // файлы кадров, которые сервер ни разу не видел: `deletePendingRepairUpdate`
       // чистит и диск. Поэтому оставляем запись ровно с фотографической
       // работой, а всё остальное приводим к тому, что теперь на сервере.
-      await _dropQueuedFieldsKeepingPhotos(updated);
+      await _dropQueuedFieldsKeepingPhotos(
+        updated,
+        stamp: stamp,
+        sentKey: sent.key,
+      );
       if (!mounted) return;
       setState(() {
         _applyRepair(updated);
@@ -829,7 +863,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         // Сдвинулось только время изменения — отправляем на новый ETag
         // молча, один раз.
         if (!rebased && isSameRepairEditState(base.state, e.current)) {
-          final existing = _pendingUpdate;
+          final existing = provider.pendingUpdateFor(repair.uuid, stamp: stamp);
           if (existing != null) {
             await GlobalState.dataProvider.savePendingRepairUpdate(
               existing.rebased(etag: e.currentEtag, state: state),
@@ -844,7 +878,11 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         }
         // Правку не теряем и не отправляем молча поверх: в «Не отправлено»
         // с тем, что на сервере сейчас, — решает обходчик.
-        await _queueUpdate(submitForReview: submitForReview, stale: e);
+        await _queueUpdate(
+          submitForReview: submitForReview,
+          stale: e,
+          stamp: stamp,
+        );
         if (!mounted) return;
         setState(() => _isSaving = false);
         _showSnack(message: RepairCardStrings.changedOnServerSnack, ok: false);
@@ -859,6 +897,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           submitForReview: submitForReview,
           clearRejection: true,
           sent: sent,
+          stamp: stamp,
         );
         if (!mounted) return;
         setState(() => _isSaving = false);
@@ -878,6 +917,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         await _queueUpdate(
           submitForReview: submitForReview,
           clearRejection: true,
+          stamp: stamp,
         );
         if (!mounted) return;
         setState(() => _isSaving = false);
@@ -885,11 +925,45 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         _load();
         return;
       }
+      // Окончательный отказ: правка, поставленная в очередь перед запросом,
+      // уйти не должна — возвращаем очередь к прежнему состоянию.
+      await _restoreQueueAfterRefusal(before, stamp: stamp, sentKey: sent.key);
+      if (!mounted) return;
       setState(() => _isSaving = false);
       _showSnack(message: _messageOf(e), ok: false);
       // На рассмотрении или закрыт — показываем ремонт таким, какой он есть.
       if (e is RepairNotOpenException) _load();
     }
+  }
+
+  /// Возвращает очередь к состоянию до нажатия [before], если в ней всё ещё
+  /// правка с ключом этого нажатия [sentKey]: прямой запрос получил
+  /// окончательный отказ, и правка не должна уйти фоновой очередью.
+  Future<void> _restoreQueueAfterRefusal(
+    PendingRepairUpdate? before, {
+    required QueueStamp stamp,
+    required String sentKey,
+  }) async {
+    final provider = GlobalState.dataProvider;
+    final key = provider.pendingUpdateKeyFor(widget.repairUuid, stamp: stamp);
+    final current =
+        key == null ? null : provider.pendingRepairUpdateBox.get(key);
+    if (current == null || current.mutationKey != sentKey) return;
+    if (before == null) {
+      await provider.deletePendingRepairUpdate(
+        widget.repairUuid,
+        key: key,
+        // Снимок, добавленный за время запроса, оставляет запись: его файл
+        // есть только на телефоне.
+        stillDeletable: (record) =>
+            record.mutationKey == sentKey && !record.hasPhotoWork,
+      );
+      return;
+    }
+    // Снимки, добавленные за время запроса, — тоже работа владельца.
+    await provider.savePendingRepairUpdate(
+      before.copyWith(photoPaths: current.photoPaths),
+    );
   }
 
   /// Пишет форму обратно в черновик. При [submitForReview] помечает, что
@@ -1112,6 +1186,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
 
   Future<void> _addPhoto() async {
     final repair = _repair;
+    // Чей снимок — в момент нажатия, до камеры и записи на диск (ревью
+    // 01.12.2026): принудительный выход и вход другого за это время не
+    // должны положить кадр в чужую очередь или отправить его чужой сессией.
+    final stamp = GlobalState.dataProvider.queueStamp();
     if (repair == null || _isPhotoBusy || !_editable) return;
     final source = await showModalBottomSheet<ImageSource>(
       context: context,
@@ -1217,7 +1295,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     try {
       bytes = await picked.readAsBytes();
       path = await RepairPhotoFiles.save(bytes);
-      await _queuePhotoChange(addPath: path);
+      await _queuePhotoChange(addPath: path, stamp: stamp);
     } catch (e) {
       if (!mounted) return;
       setState(() => _isPhotoBusy = false);
@@ -1228,6 +1306,14 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // Сама загрузка — отдельно от перечитывания карточки: снимок, который
     // сервер принял, не должен получить отметку «отклонено» из-за отказа на
     // следующем GET (ремонт тем временем передали другому — 404).
+    // Учётка сменилась — прямую загрузку не делаем: кадр уже в очереди
+    // владельца и уйдёт с его входом.
+    final provider = GlobalState.dataProvider;
+    if (provider.isStaleCacheGeneration(stamp.generation) ||
+        provider.queueStamp().owner != stamp.owner) {
+      if (mounted) setState(() => _isPhotoBusy = false);
+      return;
+    }
     Object? uploadError;
     try {
       final uploaded = await API().uploadRepairPhotos(
@@ -1248,7 +1334,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // должен оставлять карточку запертой. Запись в очереди при этом остаётся —
     // очередь завершит её тем же ключом идемпотентности.
     try {
-      await _finishPhotoUpload(repair, path, uploadError);
+      await _finishPhotoUpload(repair, path, uploadError, stamp);
     } catch (error) {
       if (mounted) _showSnack(message: _messageOf(error), ok: false);
     } finally {
@@ -1261,12 +1347,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     Repair repair,
     String path,
     Object? uploadError,
+    QueueStamp stamp,
   ) async {
     final provider = GlobalState.dataProvider;
     // Очередь — до проверки `mounted`: итог загрузки обязан дойти до неё и
     // тогда, когда карточку уже закрыли.
     if (uploadError == null) {
-      await provider.dropUploadedRepairPhoto(repair.uuid, path);
+      await provider.dropUploadedRepairPhoto(repair.uuid, path, stamp: stamp);
       if (!mounted) return;
       try {
         await _reloadAfterPhotoChange();
@@ -1287,7 +1374,12 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (e is PhotoUploadRejectedException || isPhotoRejectedByServer(e)) {
       final reason =
           e is PhotoUploadRejectedException ? e.message : _messageOf(e);
-      await provider.markRepairPhotoRejected(repair.uuid, path, reason);
+      await provider.markRepairPhotoRejected(
+        repair.uuid,
+        path,
+        reason,
+        stamp: stamp,
+      );
       if (!mounted) return;
       setState(() => _isPhotoBusy = false);
       _showSnack(message: reason, ok: false);
@@ -1308,7 +1400,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     }
     // Ремонт ушёл из работы или доступа нет — снимок сюда уже не попадёт:
     // убираем кадр из очереди, как и прежде, и показываем причину.
-    await provider.dropUploadedRepairPhoto(repair.uuid, path);
+    await provider.dropUploadedRepairPhoto(repair.uuid, path, stamp: stamp);
     if (!mounted) return;
     setState(() => _isPhotoBusy = false);
     _showSnack(message: _messageOf(e), ok: false);
@@ -1350,14 +1442,19 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// поля (ревью 01.12.2026): несохранённый ввод формы с кнопкой «добавить
   /// фото» в очередь не уходит. Правки нет — новая, только ради снимков
   /// (`photosOnly`).
-  Future<void> _queuePhotoChange({String? addPath, String? deleteUuid}) async {
+  Future<void> _queuePhotoChange({
+    String? addPath,
+    String? deleteUuid,
+    QueueStamp? stamp,
+  }) async {
     final added = await GlobalState.dataProvider.addPhotoToQueuedRepairUpdate(
       widget.repairUuid,
       addPath: addPath,
       deleteUuid: deleteUuid,
+      stamp: stamp,
     );
     if (added) return;
-    await _queueUpdate(addPath: addPath, deleteUuid: deleteUuid);
+    await _queueUpdate(addPath: addPath, deleteUuid: deleteUuid, stamp: stamp);
   }
 
   /// Убирает из очереди то, что уже уехало, сохранив незагруженные снимки.
@@ -1367,12 +1464,32 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// отправляет — они уходят своими запросами из очереди. Снял снимок без
   /// связи, дождался сети и нажал «Сохранить» раньше очередного прохода —
   /// и кадр пропадал, так и не загрузившись.
-  Future<void> _dropQueuedFieldsKeepingPhotos(Repair updated) async {
+  ///
+  /// [stamp] и [sentKey] — владелец и ключ отправленной правки (ревью
+  /// 01.12.2026): убирается только **та** запись, что ушла этим запросом, —
+  /// под ключом её владельца и с тем же ключом отправки. Пока шёл запрос,
+  /// мог войти другой, и его правка того же ремонта не должна пострадать.
+  Future<void> _dropQueuedFieldsKeepingPhotos(
+    Repair updated, {
+    QueueStamp? stamp,
+    String? sentKey,
+  }) async {
     final provider = GlobalState.dataProvider;
-    final queued = provider.pendingUpdateFor(widget.repairUuid);
+    final key = provider.pendingUpdateKeyFor(widget.repairUuid, stamp: stamp);
+    final queued =
+        key == null ? null : provider.pendingRepairUpdateBox.get(key);
     if (queued == null) return;
+    // Правку с тех пор пересохранили — это уже другая версия, её поля ещё
+    // не уходили.
+    if (sentKey != null && queued.mutationKey != sentKey) return;
     if (!queued.hasPhotoWork) {
-      await provider.deletePendingRepairUpdate(widget.repairUuid);
+      await provider.deletePendingRepairUpdate(
+        widget.repairUuid,
+        key: key,
+        stillDeletable: (current) =>
+            !current.hasPhotoWork &&
+            (sentKey == null || current.mutationKey == sentKey),
+      );
       return;
     }
     final remainingPhotoErrors = <String, String>{
@@ -1395,6 +1512,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       sourceDraftLocalId: queued.sourceDraftLocalId,
       photoErrors: remainingPhotoErrors,
     );
+    // Владелец — прежний: запись остаётся правкой того, кто её начал.
+    kept
+      ..ownerUuid = queued.ownerUuid
+      ..ownerServer = queued.ownerServer;
     if (remainingPhotoErrors.isNotEmpty) {
       kept = kept.markRejected(
         reason: remainingPhotoErrors.values.first,
@@ -1431,10 +1552,14 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     ({String key, String body})? sent,
     StaleRevisionException? stale,
     String? photoRejectedReason,
+    QueueStamp? stamp,
   }) async {
     final repair = _repair!;
     final provider = GlobalState.dataProvider;
-    final existing = provider.pendingUpdateFor(repair.uuid);
+    // [stamp] — владелец операции, закреплённый до первого ожидания (ревью
+    // 01.12.2026): правка ложится к тому, кто её начал, даже если за время
+    // записи или запроса вошёл другой.
+    final existing = provider.pendingUpdateFor(repair.uuid, stamp: stamp);
     final isPhotoOnlyAction = (addPath != null || deleteUuid != null) &&
         submitForReview == null &&
         !clearRejection &&
@@ -1571,6 +1696,11 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         _editBaseSpent = true;
       }
       _spentEdit = queued;
+    }
+    if (stamp != null) {
+      queued
+        ..ownerUuid = stamp.owner
+        ..ownerServer = stamp.server;
     }
     await provider.savePendingRepairUpdate(queued);
   }

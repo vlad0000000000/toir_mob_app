@@ -80,16 +80,60 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
   @override
   void initState() {
     super.initState();
-    equipment = createEquipment(widget.machine);
+    equipment = createEquipment(_resolveMachine());
     _selectionController = widget.controller ?? EquipmentDetailController();
     _selectionController.onSelectionChanged = _handleSelectionChanged;
+    final provider = GlobalState.dataProvider;
+    provider.tasksRevision.addListener(_onDataChanged);
+    provider.inventoryRevision.addListener(_onDataChanged);
+    provider.accessProfile.addListener(_onDataChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant EquipmentDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      if (_selectionController.onSelectionChanged == _handleSelectionChanged) {
+        _selectionController.onSelectionChanged = null;
+      }
+      _selectionController = widget.controller ?? EquipmentDetailController();
+      _selectionController.onSelectionChanged = _handleSelectionChanged;
+    }
+    if (oldWidget.machine.uuid != widget.machine.uuid) {
+      equipment = createEquipment(_resolveMachine());
+    }
   }
 
   @override
   void dispose() {
+    final provider = GlobalState.dataProvider;
+    provider.tasksRevision.removeListener(_onDataChanged);
+    provider.inventoryRevision.removeListener(_onDataChanged);
+    provider.accessProfile.removeListener(_onDataChanged);
+    if (_selectionController.onSelectionChanged == _handleSelectionChanged) {
+      _selectionController.onSelectionChanged = null;
+    }
     _searchDebounce?.cancel();
     _searchController.dispose();
     super.dispose();
+  }
+
+  InventoryRecord _resolveMachine() {
+    for (final record in GlobalState.dataProvider.inventoryRecords) {
+      if (record.uuid == widget.machine.uuid) return record;
+    }
+    return widget.machine;
+  }
+
+  void _onDataChanged() {
+    if (!mounted) return;
+    setState(() {
+      equipment = createEquipment(_resolveMachine());
+      if (_activeModalBlockKey != null &&
+          _rawBlockByKey(_activeModalBlockKey!) == null) {
+        _activeModalBlockKey = null;
+      }
+    });
   }
 
   void _handleSelectionChanged() {
@@ -190,7 +234,9 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
   }
 
   Equipment createEquipment(InventoryRecord machine) {
-    final tasks = GlobalState.dataProvider.getTasksForMachine(machine.uuid);
+    final provider = GlobalState.dataProvider;
+    provider.invalidateScanTaskCache();
+    final tasks = provider.getTasksForMachine(machine.uuid);
     return Equipment(
       machine,
       buildTaskLayout(
@@ -216,6 +262,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     }
     final sourceBlock =
         _rawBlockByKey(displayedSection.key) ?? displayedSection;
+    final blockKey = sourceBlock.key;
     Navigator.of(context).push(
       PageRouteBuilder<void>(
         transitionDuration: Duration.zero,
@@ -223,6 +270,13 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
         pageBuilder: (_, __, ___) => BlockTasksScreen(
           block: sourceBlock,
           initialGroups: _filter.groups,
+          blockResolver: () {
+            final latest = createEquipment(_resolveMachine());
+            for (final section in latest.layout.components) {
+              if (section.key == blockKey) return section;
+            }
+            return null;
+          },
         ),
       ),
     );
@@ -409,14 +463,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
                   const SizedBox(width: 8),
                   const TaskCodeDot(size: 4),
                   const SizedBox(width: 8),
-                  Text(
-                    code,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
+                  TaskComponentCode(code, fontSize: 13),
                 ],
               ],
             ),
@@ -617,14 +664,7 @@ class _BlockDrillRow extends StatelessWidget {
                           const SizedBox(width: 7),
                           const TaskCodeDot(),
                           const SizedBox(width: 7),
-                          Text(
-                            code,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w500,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
+                          TaskComponentCode(code, fontSize: 12.5),
                         ],
                       )
                     : Text(

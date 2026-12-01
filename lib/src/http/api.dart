@@ -372,6 +372,7 @@ class API {
   /// Сервер ответил — неважно чем: связь есть, окно снимаем.
   static void markServerReachable() {
     _unreachableUntil = null;
+    GlobalState.invalidateConnectionCache();
   }
 
   /// Забыть отметку недоступности перед действием, которое обходчик запустил
@@ -382,6 +383,7 @@ class API {
   /// приложение обязано честно сходить в сеть.
   static void retryConnectionNow() {
     _unreachableUntil = null;
+    GlobalState.invalidateConnectionCache();
   }
 
   /// Бросает [SocketException], если включена имитация офлайна.

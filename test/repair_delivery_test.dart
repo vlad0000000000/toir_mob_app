@@ -140,5 +140,19 @@ void main() {
       final trouble = const SyncReport(scansLeft: true).troubles.single;
       expect(trouble.opensRepairs, isFalse);
     });
+
+    test(
+      'не загрузились задачи — не «успешно», а пункт с тем, что не готово '
+      '(ревью 01.12.2026)',
+      () {
+        const report = SyncReport(
+          notLoaded: [DialogStrings.syncDataPartTasks],
+        );
+        final trouble = report.troubles.single;
+        expect(trouble.title, DialogStrings.syncDataNotLoadedTitle);
+        expect(trouble.body, contains('задачи'));
+        expect(trouble.rejected, isFalse);
+      },
+    );
   });
 }

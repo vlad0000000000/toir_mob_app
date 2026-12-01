@@ -54,7 +54,7 @@ These break user data or the build if ignored. Full detail lives in the skill.
 ```bash
 flutter pub get
 flutter analyze     # baseline: 93 infos, zero warnings/errors; any warning is your regression
-flutter test        # baseline: green, 892 tests in 75 files
+flutter test        # baseline: green, 934 tests in 76 files
 flutter run -d <device>
 ```
 

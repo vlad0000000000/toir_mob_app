@@ -296,7 +296,7 @@ class _QRActionsState extends State<QRActions> {
   Future<void> _onResetScans() async {
     // Только свои: неотправленные осмотры другого аккаунта на этом телефоне
     // ждут его входа (п. 1.5 отчёта).
-    await GlobalState.dataProvider.deleteMyScans();
+    final waitSync = await GlobalState.dataProvider.deleteMyScans();
     GlobalState.dataProvider.refreshRejectedScansCount();
     // Очередь опустела — задачи снова должны стать активными. Без сброса
     // кэша они остались бы скрытыми до первого захода в «Задачи».
@@ -307,6 +307,8 @@ class _QRActionsState extends State<QRActions> {
       icon: Icons.check_circle_outline_rounded,
       tone: DialogTone.success,
       title: DialogStrings.scansReset,
+      // Часть задач удаляла прошлая версия — вернёт только синхронизация.
+      body: waitSync > 0 ? DialogStrings.tasksReturnAfterSync : null,
     );
   }
 

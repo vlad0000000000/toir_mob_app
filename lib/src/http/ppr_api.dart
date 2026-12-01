@@ -21,19 +21,38 @@ extension PprApi on API {
 
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
 
-    final listUrl = Uri.parse(
-        '${API.baseUrl}/v1/company/ppr/?limit=100&statuses=QUEUED&statuses=IN_PROGRESS');
-    final listResponse = await _client.get(
-      listUrl,
-      headers: {'Authorization': 'Bearer ${API.jwtToken}'},
-    ).timeout(API._readTimeout);
+    // Постранично (ревью 01.12.2026): сервер отдаёт не больше 100 за раз, и
+    // 101-й ППР со своими осмотрами иначе не попал бы в кэш. Конец — по
+    // `X-Total-Count`, а без него — по неполной странице. Сбой любой
+    // страницы обрывает всю загрузку: неполный список хуже прежнего снимка.
+    const pageSize = 100;
+    const maxPages = 50;
+    final List<dynamic> pprs = [];
+    for (var page = 0; page < maxPages; page++) {
+      final listUrl = Uri.parse('${API.baseUrl}/v1/company/ppr/'
+          '?limit=$pageSize&skip=${page * pageSize}'
+          '&statuses=QUEUED&statuses=IN_PROGRESS');
+      final listResponse = await _client.get(
+        listUrl,
+        headers: {'Authorization': 'Bearer ${API.jwtToken}'},
+      ).timeout(API._readTimeout);
 
-    if (listResponse.statusCode != 200 && listResponse.statusCode != 201) {
-      throw Exception('Failed to load PPR list: ${listResponse.statusCode}');
+      if (listResponse.statusCode != 200 && listResponse.statusCode != 201) {
+        throw Exception('Failed to load PPR list: ${listResponse.statusCode}');
+      }
+
+      final List<dynamic> items =
+          jsonDecode(utf8Decoder.convert(listResponse.bodyBytes));
+      pprs.addAll(items);
+      final total = int.tryParse(listResponse.headers['x-total-count'] ?? '');
+      if (total != null ? pprs.length >= total : items.length < pageSize) {
+        break;
+      }
+      if (items.isEmpty) break;
+      if (page == maxPages - 1) {
+        throw Exception('PPR list exceeds $maxPages pages');
+      }
     }
-
-    final List<dynamic> pprs =
-        jsonDecode(utf8Decoder.convert(listResponse.bodyBytes));
 
     final List<Ppr> result = [];
     for (final ppr in pprs) {

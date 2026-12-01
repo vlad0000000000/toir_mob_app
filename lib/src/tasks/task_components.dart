@@ -405,6 +405,36 @@ class TaskCodeDot extends StatelessWidget {
   }
 }
 
+/// Код компонента рядом с названием (`target.path_codes`). Ширина
+/// ограничена, длинный код обрезается многоточием (ревью 01.12.2026): иначе
+/// на 360 px он вытеснил бы название или переполнил строку.
+class TaskComponentCode extends StatelessWidget {
+  final String code;
+  final double fontSize;
+
+  const TaskComponentCode(this.code, {super.key, required this.fontSize});
+
+  /// Наибольшая ширина кода: название блока важнее.
+  static const double maxWidth = 112;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: maxWidth),
+      child: Text(
+        code,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: fontSize,
+          fontWeight: FontWeight.w500,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+}
+
 /// Цвет вертикальной направляющей ветки дерева (макет 3).
 Color taskTreeLineColor(BuildContext context, {bool secondary = false}) {
   final theme = Theme.of(context);
@@ -668,9 +698,8 @@ class TaskRowItem extends StatelessWidget {
                   style: IconButton.styleFrom(
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     padding: EdgeInsets.zero,
-                    minimumSize: nested
-                        ? const Size(32, 32)
-                        : const Size(36, 36),
+                    minimumSize:
+                        nested ? const Size(32, 32) : const Size(36, 36),
                   ),
                   constraints: nested
                       ? const BoxConstraints.tightFor(width: 32, height: 32)

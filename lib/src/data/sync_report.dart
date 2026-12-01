@@ -48,7 +48,13 @@ class SyncReport {
   /// дал.
   final Uri? storeUri;
 
+  /// Что из данных для работы без связи не загрузилось в этот раз
+  /// (оборудование, задачи) — ревью 01.12.2026. Без этого пункта окно
+  /// сказало бы «успешно», а обходчик ушёл бы без задач.
+  final List<String> notLoaded;
+
   const SyncReport({
+    this.notLoaded = const [],
     this.noConnection = false,
     this.scansWereQueued = false,
     this.scansLeft = false,
@@ -85,6 +91,12 @@ class SyncReport {
             rejected: true,
             opensStore: storeUri != null,
             isWorkBlocked: true,
+          ),
+        // Сразу за ним: без этих данных без связи работать нечем.
+        if (notLoaded.isNotEmpty)
+          SyncTrouble(
+            title: DialogStrings.syncDataNotLoadedTitle,
+            body: DialogStrings.syncDataNotLoadedBody(notLoaded),
           ),
         for (final reason in problemReportReasons)
           SyncTrouble(

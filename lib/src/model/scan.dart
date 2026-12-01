@@ -156,6 +156,15 @@ class Scan implements QueueOwned {
   final String? taskTitle;
   final String? equipmentName;
 
+  /// Закрытие задачи ТО ждёт, пока уйдёт наработка по оборудованию
+  /// (`DataProvider.addScan`). Признак записи, а не общая отметка
+  /// `maintenance_task_<задача>` (ревью 01.12.2026): общую снимал сброс одного
+  /// обходчика и у другого, и его ТО уходило раньше его же показаний.
+  ///
+  /// `null` — запись прошлой версии: решает прежняя общая отметка. Не
+  /// `final`: ставится при постановке в очередь. В [key] не входит.
+  bool? waitsForUsage;
+
   /// Повторная сдача возвращённого результата ([reviewRevision]).
   bool get isRework => reviewRevision != null;
 
@@ -214,6 +223,7 @@ class Scan implements QueueOwned {
       ownerServer: ownerServer,
       taskTitle: taskTitle,
       equipmentName: equipmentName,
+      waitsForUsage: waitsForUsage,
     );
   }
 
@@ -249,6 +259,38 @@ class Scan implements QueueOwned {
         ownerServer: ownerServer,
         taskTitle: taskTitle,
         equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
+      );
+
+  /// Копия с ключом события [id] — для записи прошлой версии без [eventId]
+  /// перед первой отправкой (ревью 01.12.2026): иначе повтор после
+  /// потерянного ответа создал бы второй осмотр. Остальное — как есть, ключ
+  /// записи в боксе тот же.
+  Scan withEventId(String id) => Scan(
+        files: files,
+        periodicTaskUuid: periodicTaskUuid,
+        equipmentUuid: equipmentUuid,
+        resultStatus: resultStatus,
+        comment: comment,
+        faultUuid: faultUuid,
+        isOtherFault: isOtherFault,
+        taskUuid: taskUuid,
+        priority: priority,
+        createdAt: createdAt,
+        closedAt: closedAt,
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+        lastError: lastError,
+        lastShortages: lastShortages,
+        eventId: id,
+        usageKeys: usageKeys,
+        usageUpdates: usageUpdates,
+        reviewRevision: reviewRevision,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        taskTitle: taskTitle,
+        equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
       );
 
   /// Ключ, под которым запись лежала до привязки очередей к аккаунту, — без
@@ -309,7 +351,8 @@ class Scan implements QueueOwned {
       this.ownerUuid,
       this.ownerServer,
       this.taskTitle,
-      this.equipmentName});
+      this.equipmentName,
+      this.waitsForUsage});
 
   Map<String, dynamic> toJson() {
     var result = <String, dynamic>{
@@ -345,7 +388,7 @@ class ScanAdapter extends TypeAdapter<Scan> {
 
   @override
   Scan read(BinaryReader reader) {
-    var files = reader.read().cast<String>();
+    var files = (reader.read() as List?)?.cast<String>();
     var periodicTaskUuid = reader.read();
     var equipmentUuid = reader.read();
     var resultStatus = reader.read();
@@ -434,6 +477,12 @@ class ScanAdapter extends TypeAdapter<Scan> {
       taskTitle = null;
       equipmentName = null;
     }
+    bool? waitsForUsage;
+    try {
+      waitsForUsage = reader.read() as bool?;
+    } catch (_) {
+      waitsForUsage = null; // записи до признака ожидания — по общей отметке
+    }
     return Scan(
       files: files,
       periodicTaskUuid: periodicTaskUuid,
@@ -458,6 +507,7 @@ class ScanAdapter extends TypeAdapter<Scan> {
       ownerServer: ownerServer,
       taskTitle: taskTitle,
       equipmentName: equipmentName,
+      waitsForUsage: waitsForUsage,
     );
   }
 
@@ -487,5 +537,6 @@ class ScanAdapter extends TypeAdapter<Scan> {
     writer.write(obj.ownerServer);
     writer.write(obj.taskTitle);
     writer.write(obj.equipmentName);
+    writer.write(obj.waitsForUsage);
   }
 }

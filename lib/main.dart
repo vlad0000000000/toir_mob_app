@@ -214,19 +214,22 @@ Future<void> main() async {
   // Справочникам, из которых при открытии выброшены нечитаемые записи, —
   // полный проход при следующей синхронизации: дельта «что изменилось с тех
   // пор» выброшенные записи не вернула бы.
-  await dataProvider.resyncRecoveredCacheBoxes(account.recovered);
+  await dataProvider.resyncRecoveredCacheBoxes(
+    account.recovered,
+    inMemory: account.inMemory,
+  );
+  await dataProvider.trustLegacyTaskCache();
+  // Снятия отметок «закрыл я», отложенные до открытия этой учётки.
+  await dataProvider.applyPendingMarkReleases();
   // Данные учёток, в которые не входили 30 дней, — долой. Фоном: запуск их
   // не ждёт, а текущую учётку очистка не трогает никогда.
   unawaited(dataProvider.purgeStaleAccounts());
 
-  // Осмотры, застрявшие «в полёте» после гибели процесса, — обратно в
-  // очередь. Сначала положить в основной бокс, потом убрать из pending, и по
-  // снимку: оборвись процесс между шагами, осмотр останется в обоих боксах
-  // (безвредно, проверки исключают по ключу), а не пропадёт из обоих.
-  for (final scan in dataProvider.scanPendingBox.values.toList()) {
-    await dataProvider.scanBox.put(scan.key(), scan);
-    await dataProvider.scanPendingBox.delete(scan.key());
-  }
+  // Осмотры и заявки «Проблема», застрявшие «в полёте» после гибели процесса,
+  // — обратно в очередь (без перезаписи уже отклонённых записей в основных
+  // боксах и с очисткой дубликатов после прерванной перекладки).
+  await dataProvider.recoverPendingScans();
+  await dataProvider.recoverPendingPeriodicTasks();
 
   // То же самое для наработки — и по гораздо более серьёзному поводу.
   //
@@ -251,10 +254,7 @@ Future<void> main() async {
   // Кладём в основной бокс до удаления из pending, а не после: оборвись
   // процесс посередине, лишняя копия лучше потерянного показания. Снимок
   // списка (`toList`) — потому что бокс правится прямо в цикле.
-  for (final usage in dataProvider.scanUsagePendingBox.values.toList()) {
-    await dataProvider.scanUsageBox.put(usage.key(), usage);
-    await dataProvider.scanUsagePendingBox.delete(usage.key());
-  }
+  await dataProvider.recoverPendingUsageScans();
 
   // Долечиваем оборванную замену черновика ремонта «на всё оборудование» до
   // показа списка: иначе при офлайн-запуске в списке были бы видны оба

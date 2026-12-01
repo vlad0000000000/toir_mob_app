@@ -60,6 +60,9 @@ class _HookedStrings implements Box<String> {
   Future<void> deleteAll(Iterable<dynamic> keys) => _inner.deleteAll(keys);
 
   @override
+  Future<void> putAll(Map<dynamic, String> entries) => _inner.putAll(entries);
+
+  @override
   bool containsKey(dynamic key) => _inner.containsKey(key);
 
   @override
@@ -467,4 +470,127 @@ void main() {
     // Ошибка не держит замок, и действия не перемежаются.
     expect(log, ['a+', 'a-', 'b+', 'b-', 'c+', 'c-']);
   });
+
+  test(
+    'список ППР забирается постранично до X-Total-Count (ревью 01.12.2026)',
+    () async {
+      final skips = <String?>[];
+      server.listen((req) async {
+        await req.drain<void>();
+        final path = req.uri.path;
+        req.response.headers.contentType = ContentType.json;
+        if (path == '/v1/company/ppr/') {
+          final skip = int.parse(req.uri.queryParameters['skip'] ?? '0');
+          skips.add(req.uri.queryParameters['skip']);
+          final count = skip == 0 ? 100 : 1;
+          req.response
+            ..headers.set('X-Total-Count', '101')
+            ..write(jsonEncode([
+              for (var i = 0; i < count; i++) {'uuid': 'ppr-${skip + i}'},
+            ]));
+        } else {
+          final uuid = path.split('/').last;
+          req.response.write(jsonEncode({
+            'uuid': uuid,
+            'title': uuid,
+            'status': 'IN_PROGRESS',
+            'tasks': const [],
+          }));
+        }
+        await req.response.close();
+      });
+
+      final pprs = await provider.api.getActivePprs();
+
+      expect(skips, ['0', '100']);
+      expect(pprs, hasLength(101));
+      expect(pprs.last.uuid, 'ppr-100');
+    },
+  );
+
+  test(
+    'новый осмотр в составе ППР снимает готовность задач до его догрузки '
+    '(ревью 01.12.2026)',
+    () async {
+      server.listen((req) async {
+        await req.drain<void>();
+        final path = req.uri.path;
+        req.response.headers.contentType = ContentType.json;
+        if (path == '/v1/company/ppr/') {
+          req.response
+            ..headers.set('X-Total-Count', '1')
+            ..write(jsonEncode([
+              {'uuid': 'ppr-1'},
+            ]));
+        } else if (path == '/v1/company/ppr/ppr-1') {
+          req.response.write(jsonEncode({
+            'uuid': 'ppr-1',
+            'title': 'ППР',
+            'status': 'IN_PROGRESS',
+            'tasks': [
+              {
+                'active_membership': true,
+                'periodic_task': {'uuid': 'pt-new'},
+                'inspection': {
+                  'uuid': 'insp-new',
+                  'result_status': 'scheduled',
+                },
+              },
+            ],
+          }));
+        } else {
+          req.response.write('[]');
+        }
+        await req.response.close();
+      });
+      await provider.accountStateBox.put(DataProvider.tasksSyncedKey, 'x');
+
+      expect(await provider.syncPpr(), isTrue);
+
+      expect(provider.hasTaskData, isFalse);
+      expect(
+        provider.accountStateBox
+            .containsKey(DataProvider.tasksReadinessHoldKey),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'осмотр прошлой версии без ключа события получает его до первой '
+    'отправки и хранит для повтора (ревью 01.12.2026)',
+    () async {
+      final keys = <String?>[];
+      server.listen((req) async {
+        await req.drain<void>();
+        keys.add(req.headers.value('idempotency-key'));
+        req.response
+          ..statusCode = 503
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'detail': 'busy'}));
+        await req.response.close();
+      });
+      final legacy = Scan(
+        taskUuid: 'task-legacy',
+        resultStatus: 'closed',
+        files: const [],
+        comment: 'Ок',
+        priority: '',
+        equipmentUuid: 'eq-1',
+        faultUuid: '',
+        periodicTaskUuid: 'pt-1',
+        ownerUuid: 'user-1',
+        ownerServer: API.baseUrl,
+      );
+      await provider.scanBox.put(legacy.key(), legacy);
+
+      await provider.syncScans();
+
+      expect(keys, hasLength(1));
+      expect(keys.single, isNotNull);
+      final stored = provider.scanBox.get(legacy.key()) ??
+          provider.scanPendingBox.get(legacy.key());
+      expect(stored?.eventId, keys.single);
+    },
+  );
 }

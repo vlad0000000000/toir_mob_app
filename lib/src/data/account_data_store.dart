@@ -55,6 +55,7 @@ class AccountBoxes {
     required this.sessions,
     required this.state,
     this.recovered = const {},
+    this.inMemory = const {},
   });
 
   final String scope;
@@ -77,6 +78,12 @@ class AccountBoxes {
   /// Базовые имена боксов, в которых при открытии не хватило записей —
   /// им нужна полная синхронизация ([DataProvider.resyncRecoveredCacheBoxes]).
   final Set<String> recovered;
+
+  /// Базовые имена боксов, открытых в памяти: файл на диске не переписан
+  /// (нет места, отметка не записалась) и может быть неполным (ревью
+  /// 01.12.2026). Отметку полной синхронизации и ETag таких справочников
+  /// на диске не обновляют — [DataProvider.resyncRecoveredCacheBoxes].
+  final Set<String> inMemory;
 
   Iterable<BoxBase<dynamic>> get all => [
         inventory,
@@ -159,6 +166,30 @@ class AccountDataStore {
   /// Отметка выполненного переноса общих боксов в папку учётки.
   static const String migrationKey = 'account_storage_v1';
 
+  /// Учётка, в чью папку идёт перенос [migrationKey] и ключей с префиксами
+  /// ([prefixMigrationKey]), — одна на оба этапа и закреплена до первого шага
+  /// (ревью 01.12.2026). Раздельные получатели развели бы боксы и отметки
+  /// `closed_task_*` по разным учёткам, и отметка одного прятала бы задачу
+  /// другого. Оборвись перенос, а первым после сбоя войди другой обходчик,
+  /// повтор по текущей учётке унёс бы остаток общих боксов и отметок
+  /// прежнего в чужую папку.
+  static const String migrationTargetKey = 'account_storage_v1_target';
+
+  /// Учётка — получатель переноса: закреплённая в [key], а если её нет —
+  /// нынешняя ([storedScope]), и она тут же закрепляется. Запись — до
+  /// первого шага переноса: не записалась — ничего не перенесено.
+  static Future<String> _pinnedTarget(
+    Box<String> stringBox,
+    String key,
+    String serverFallback,
+  ) async {
+    final pinned = (stringBox.get(key) ?? '').trim();
+    if (pinned.isNotEmpty) return pinned;
+    final scope = storedScope(stringBox, serverFallback);
+    await stringBox.put(key, scope);
+    return scope;
+  }
+
   String get _accountsPath => '$rootPath${Platform.pathSeparator}accounts';
 
   String folderOf(String scope) =>
@@ -180,6 +211,7 @@ class AccountDataStore {
         final folder = folderOf(scope);
         await Directory(folder).create(recursive: true);
         final recovered = <String>{};
+        final inMemory = <String>{};
         final stateResult = await openCacheBox<String>(
           boxNameOf(stateBox, scope),
           hive: _hive,
@@ -206,6 +238,7 @@ class AccountDataStore {
             beforeRepair: () => mark(base),
           );
           if (result.lostRecords) recovered.add(base);
+          if (result.inMemory) inMemory.add(base);
           return result.box;
         }
 
@@ -224,14 +257,16 @@ class AccountDataStore {
           sessions: await openBox<Session>(sessionsBox),
           state: state,
           recovered: recovered,
+          inMemory: inMemory,
         );
       });
 
   /// Отметка полной синхронизации справочника [base] в боксе отметок
   /// учётки: инкрементальным — «запись не завершена» (проход станет полным),
   /// условным — забыть ETag (иначе 304 подтвердил бы неполный справочник).
-  /// Задачи, ремонты, нормы, компания и сессия синхронизируются целиком на
-  /// каждом проходе — им отметка не нужна.
+  /// Задачам — снять готовность к работе без связи (`tasks_synced_at`).
+  /// Ремонты, нормы, компания и сессия синхронизируются целиком на каждом
+  /// проходе — им отметка не нужна.
   static Future<void> markFullResync(Box<String> state, String base) async {
     switch (base) {
       case inventoryBox:
@@ -246,6 +281,11 @@ class AccountDataStore {
         await state.delete('etag_usage_unit_types');
       case periodicityRulesBox:
         await state.delete('etag_periodicity_rules');
+      // Задачи синхронизируются целиком, но отметка готовности к работе без
+      // связи с потерянными записями лгала бы (ревью 01.12.2026).
+      case tasksBox:
+        await state.delete('tasks_synced_at');
+        await state.delete('tasks_synced_ppr_hold');
     }
   }
 
@@ -313,8 +353,19 @@ class AccountDataStore {
       for (final key in stringBox.keys)
         if (key is String && prefixes.any(key.startsWith)) key,
     ];
-    if (keys.isNotEmpty) {
-      final scope = storedScope(stringBox, serverFallback);
+    // Общие боксы перенесла промежуточная сборка, которая получателя ещё не
+    // закрепляла (ревью 01.12.2026): с тех пор мог войти другой, и чьи эти
+    // отметки — не установить. Отметки «закрыл я» не переносим, а убираем:
+    // без них задачу всё равно прячет неотправленный осмотр в очереди, а
+    // чужая отметка спрятала бы задачу другого обходчика.
+    final ambiguous = keys.isNotEmpty &&
+        stringBox.get(migrationKey) == '1' &&
+        (stringBox.get(migrationTargetKey) ?? '').trim().isEmpty;
+    if (ambiguous) {
+      await stringBox.deleteAll(keys);
+    } else if (keys.isNotEmpty) {
+      final scope =
+          await _pinnedTarget(stringBox, migrationTargetKey, serverFallback);
       final folder = folderOf(scope);
       await Directory(folder).create(recursive: true);
       final state = await _hive.openBox<String>(
@@ -333,7 +384,8 @@ class AccountDataStore {
     required String serverFallback,
     required List<String> accountKeys,
   }) async {
-    final scope = storedScope(stringBox, serverFallback);
+    final scope =
+        await _pinnedTarget(stringBox, migrationTargetKey, serverFallback);
     final folder = folderOf(scope);
     await Directory(folder).create(recursive: true);
     var moved = 0;
@@ -345,8 +397,18 @@ class AccountDataStore {
       final target = File(
         '$folder${Platform.pathSeparator}${boxNameOf(base, scope)}.hive',
       );
+      // Пустой файл в папке учётки — заготовка: прошлый перенос оборвался, и
+      // запуск открыл недостающие боксы пустыми (ревью 01.12.2026). Общий
+      // бокс полнее — ставим его на место заготовки. С записями — данные
+      // учётки уже свежее общего бокса (их записала синхронизация).
+      if (await target.exists() && await target.length() == 0) {
+        await target.delete();
+        final targetLock = File(
+          '$folder${Platform.pathSeparator}${boxNameOf(base, scope)}.lock',
+        );
+        if (await targetLock.exists()) await targetLock.delete();
+      }
       if (await target.exists()) {
-        // Папка учётки уже есть — её данные свежее общего бокса.
         await legacy.delete();
       } else {
         await legacy.rename(target.path);

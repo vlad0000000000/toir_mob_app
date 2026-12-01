@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../global_state.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../model/task.dart';
@@ -23,10 +24,16 @@ class BlockTasksScreen extends StatefulWidget {
   /// Начальный фильтр периодичности, перенесённый с экрана оборудования.
   final Set<String> initialGroups;
 
+  /// Актуальная пересборка блока при фоновой синхронизации задач/оборудования.
+  /// Если передан, экран подписывается на `tasksRevision`, `inventoryRevision`
+  /// и `accessProfile` и обновляет содержимое без выхода на прошлый экран.
+  final ComponentSection? Function()? blockResolver;
+
   const BlockTasksScreen({
     super.key,
     required this.block,
     this.initialGroups = const {},
+    this.blockResolver,
   });
 
   @override
@@ -38,6 +45,8 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
   String _query = '';
   Timer? _searchDebounce;
   static const Duration _searchDelay = Duration(milliseconds: 250);
+
+  late ComponentSection _sourceBlock = widget.block;
 
   late TaskFilterSelection _filter = TaskFilterSelection(
     groups: Set<String>.from(widget.initialGroups),
@@ -54,7 +63,59 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
   };
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.blockResolver != null) {
+      final provider = GlobalState.dataProvider;
+      provider.tasksRevision.addListener(_onDataChanged);
+      provider.inventoryRevision.addListener(_onDataChanged);
+      provider.accessProfile.addListener(_onDataChanged);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant BlockTasksScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.blockResolver == null && widget.blockResolver != null) {
+      final provider = GlobalState.dataProvider;
+      provider.tasksRevision.addListener(_onDataChanged);
+      provider.inventoryRevision.addListener(_onDataChanged);
+      provider.accessProfile.addListener(_onDataChanged);
+    } else if (oldWidget.blockResolver != null &&
+        widget.blockResolver == null) {
+      final provider = GlobalState.dataProvider;
+      provider.tasksRevision.removeListener(_onDataChanged);
+      provider.inventoryRevision.removeListener(_onDataChanged);
+      provider.accessProfile.removeListener(_onDataChanged);
+    }
+    if (oldWidget.block != widget.block) {
+      _sourceBlock = widget.block;
+    }
+  }
+
+  void _onDataChanged() {
+    final resolver = widget.blockResolver;
+    if (!mounted || resolver == null) return;
+    final fresh = resolver();
+    setState(() {
+      _sourceBlock = fresh ??
+          ComponentSection(
+            widget.block.key,
+            widget.block.label,
+            const [],
+            code: widget.block.code,
+          );
+    });
+  }
+
+  @override
   void dispose() {
+    if (widget.blockResolver != null) {
+      final provider = GlobalState.dataProvider;
+      provider.tasksRevision.removeListener(_onDataChanged);
+      provider.inventoryRevision.removeListener(_onDataChanged);
+      provider.accessProfile.removeListener(_onDataChanged);
+    }
     _searchDebounce?.cancel();
     _searchController.dispose();
     super.dispose();
@@ -81,7 +142,7 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
 
   Future<void> _openFilter() async {
     _applySearchNow();
-    final options = taskGroupOptionsOf(widget.block.allChecklists);
+    final options = taskGroupOptionsOf(_sourceBlock.allChecklists);
     final result = await showModalBottomSheet<TaskFilterSelection>(
       context: context,
       showDragHandle: true,
@@ -91,7 +152,7 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
         scopeOptions: _scopeOptions,
         initial: _filter,
         countFor: (filter) => filterBlockSection(
-          widget.block,
+          _sourceBlock,
           filter.groups,
           normalizeSearchText(_query),
           scope: filter.scope,
@@ -126,7 +187,7 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
     if (!filtering) _filteredExpanded.clear();
 
     final block = filterBlockSection(
-      widget.block,
+      _sourceBlock,
       _filter.groups,
       normalizeSearchText(_query),
       scope: _filter.scope,
@@ -148,6 +209,11 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
                 onPressed: _resetFilters,
                 child: const Text(FilterStrings.resetFilters),
               ),
+      );
+    } else if (nothingFound) {
+      content = const EmptyState(
+        icon: Icons.task_alt_rounded,
+        title: TaskFilterStrings.nothingFoundTitle,
       );
     } else {
       content = BlockTasksBody(
@@ -180,14 +246,7 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
               const SizedBox(width: 8),
               const TaskCodeDot(size: 4),
               const SizedBox(width: 8),
-              Text(
-                code,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w500,
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
+              TaskComponentCode(code, fontSize: 13.5),
             ],
             const SizedBox(width: 12),
           ],

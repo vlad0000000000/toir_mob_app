@@ -18,10 +18,17 @@ class AccountDataBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final provider = GlobalState.dataProvider;
-    return ValueListenableBuilder<int>(
-      valueListenable: provider.inventoryRevision,
-      builder: (context, _, __) {
-        if (provider.hasAccountData) return const SizedBox.shrink();
+    // Оборудование и задачи — раздельно (ревью 01.12.2026): оборудование
+    // могло загрузиться, а задачи — нет, и без связи список был бы пуст.
+    return ListenableBuilder(
+      listenable: Listenable.merge(
+        [provider.inventoryRevision, provider.tasksRevision],
+      ),
+      builder: (context, _) {
+        final equipment = provider.hasAccountData;
+        if (equipment && provider.hasTaskData) {
+          return const SizedBox.shrink();
+        }
         final cs = Theme.of(context).colorScheme;
         final tt = Theme.of(context).textTheme;
         // Плашка-подсказка приложения: заливка контейнером статуса, без
@@ -48,7 +55,11 @@ class AccountDataBanner extends StatelessWidget {
                 ),
                 const SizedBox(height: AppConstants.spacingXS),
                 Text(
-                  AccountDataStrings.notLoadedBody,
+                  !equipment
+                      ? AccountDataStrings.notLoadedBody
+                      : provider.taskBox.isNotEmpty
+                          ? AccountDataStrings.tasksPartialBody
+                          : AccountDataStrings.tasksNotLoadedBody,
                   textAlign: TextAlign.center,
                   style: tt.bodySmall?.copyWith(color: cs.onSurface),
                 ),

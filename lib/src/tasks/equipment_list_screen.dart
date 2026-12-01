@@ -80,6 +80,7 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
     // подписки открытый экран держал бы прежний отбор до повторного входа.
     final provider = GlobalState.dataProvider;
     provider.inventoryRevision.addListener(_onScopeChanged);
+    provider.tasksRevision.addListener(_onScopeChanged);
     provider.accessProfile.addListener(_onScopeChanged);
   }
 
@@ -87,6 +88,7 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
   void dispose() {
     final provider = GlobalState.dataProvider;
     provider.inventoryRevision.removeListener(_onScopeChanged);
+    provider.tasksRevision.removeListener(_onScopeChanged);
     provider.accessProfile.removeListener(_onScopeChanged);
     _searchDebounce?.cancel();
     _searchController.dispose();

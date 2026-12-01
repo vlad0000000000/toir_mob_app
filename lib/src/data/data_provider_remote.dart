@@ -156,7 +156,8 @@ extension DataProviderRemote on DataProvider {
   }
 
   Future<User?> login(login, password) async {
-    User? currentUser = null;
+    final normalizedLogin = '$login'.trim();
+    User? currentUser;
     bool apiLoginFailed = false;
 
     try {
@@ -167,7 +168,7 @@ extension DataProviderRemote on DataProvider {
       // мимо всех проверок офлайн-входа — сохранённая блокировка роли не
       // проверялась, а локальная запись затиралась неполной. Теперь сбой
       // `/me` ведёт в обычный офлайн-вход со всеми проверками.
-      final loggedIn = await api.login(login, password);
+      final loggedIn = await api.login(normalizedLogin, password);
       final currentUserMe = await api.me(loggedIn.JWTToken);
       loggedIn.effectiveRole = currentUserMe.effectiveRole;
       loggedIn.customRoleId = currentUserMe.customRoleId;
@@ -202,7 +203,7 @@ extension DataProviderRemote on DataProvider {
       // компанию (роль уже записана в профиль выше) — офлайн-вход до
       // следующего удачного онлайн-входа тоже закрыт.
       if (e is SubscriptionBlockedException) {
-        await subscriptionBlocks.block('$login', e.accessState);
+        await subscriptionBlocks.block(normalizedLogin, e.accessState);
       }
       rethrow;
     } on NoConnectionException {
@@ -239,23 +240,45 @@ extension DataProviderRemote on DataProvider {
 
     // Если API логин не удался из-за отсутствия соединения, пробуем локальных пользователей
     if (apiLoginFailed && currentUser == null) {
+      // Берём только записи логинов (без копии `auth_user`), принадлежащие
+      // этому серверу: запись другого сервера на этом стенде не примут.
+      final serverUsers = <User>[
+        for (final entry in userBox.toMap().entries)
+          if (entry.key != 'auth_user' &&
+              isUserOfThisServer(entry.value.username))
+            entry.value,
+      ];
+      // Сначала точное совпадение логина, затем — регистронезависимое
+      // (клавиатура Android часто подставляет заглавную первую букву), но
+      // только если кандидат на сервере единственный.
+      User? candidate;
+      for (final user in serverUsers) {
+        if (user.username == normalizedLogin) {
+          candidate = user;
+          break;
+        }
+      }
+      if (candidate == null && normalizedLogin.isNotEmpty) {
+        final lower = normalizedLogin.toLowerCase();
+        final matches = [
+          for (final user in serverUsers)
+            if (user.username.trim().toLowerCase() == lower) user,
+        ];
+        if (matches.length == 1) {
+          candidate = matches.single;
+        }
+      }
       // Последний ответ сервера для этого обходчика — «доступ компании
-      // закрыт». Без связи проверить, продлили ли тариф, нельзя, а пустить по
-      // локальной записи значило бы обойти блокировку, просто выключив сеть.
-      final blockedState = subscriptionBlocks.isBlocked('$login');
+      // закрыт». Проверяем по каноническому логину кандидата (если он найден),
+      // иначе по введённому: при двух компаниях на одном телефоне смена
+      // регистра логина разблокированной компании не подхватит чужую блокировку.
+      final blockedState =
+          subscriptionBlocks.isBlocked(candidate?.username ?? normalizedLogin);
       if (blockedState != null) {
         throw SubscriptionBlockedException(blockedState);
       }
-      for (var user in users) {
-        if (user.username == login && user.password == password) {
-          // Запись другого сервера (прошлая сборка, другой стенд): её токен
-          // этот сервер не примет, а справочники в кэше — того сервера.
-          // Решение продукта — не пускать: без связи «нет связи», со связью
-          // — обычный онлайн-вход. Запись прошлой версии без отметки — своя.
-          if (!isUserOfThisServer(user.username)) continue;
-          currentUser = user;
-          break;
-        }
+      if (candidate != null && candidate.password == password) {
+        currentUser = candidate;
       }
 
       // Если не нашли локального пользователя, выбрасываем соответствующее исключение
@@ -302,9 +325,15 @@ extension DataProviderRemote on DataProvider {
       }
       // Сервер подтвердил uuid логина — записи, сделанные этим логином при
       // офлайн-входе без uuid (`login:<логин>`), теперь его (ревью
-      // 01.12.2026): иначе они зависли бы в очереди ничьими.
+      // 01.12.2026): иначе они зависли бы в очереди ничьими. Связь — по
+      // постоянному id пользователя из токена локальной записи входа, до
+      // `addUser`, который её перезапишет.
       if (!apiLoginFailed && currentUser.uuid.trim().isNotEmpty) {
-        await adoptLoginQueueRecords(currentUser.username, currentUser.uuid);
+        await adoptLoginQueueRecords(
+          currentUser.username,
+          currentUser.uuid,
+          accessToken: currentUser.JWTToken,
+        );
       }
 
       // Онлайн-вход прошёл — сервер доступ подтвердил: запоминаем компанию
@@ -312,8 +341,8 @@ extension DataProviderRemote on DataProvider {
       // офлайн-входе сюда приходим только без блокировки, снимать нечего.
       final companyId = currentUser.companyId;
       if (!apiLoginFailed && companyId != null) {
-        await subscriptionBlocks.rememberCompany('$login', companyId);
-        await subscriptionBlocks.clearCompany('$login', companyId);
+        await subscriptionBlocks.rememberCompany(normalizedLogin, companyId);
+        await subscriptionBlocks.clearCompany(normalizedLogin, companyId);
       }
       // Новая сессия — с чистого листа: необработанный сигнал блокировки
       // прошлой сессии к ней не относится, а признак «эту сессию уже
@@ -336,16 +365,12 @@ extension DataProviderRemote on DataProvider {
       // действует (роль вернули).
       if (!apiLoginFailed) await clearAccessBlock(currentUser.uuid);
       final freshProfile = currentUser.accessProfile;
+      var accessChanged = false;
       if (!apiLoginFailed && freshProfile != null) {
         final before = storedAccessProfile(currentUser.uuid);
         await saveAccessProfile(currentUser.uuid, freshProfile);
-        // Доступ поменялся с прошлого входа — отклонённое за «нет прав»
-        // пробуем отправить заново; фоновая синхронизация этого уже не
-        // заметит: она сравнит со свежесохранённым.
-        if (before != null &&
-            before.accessVersion != freshProfile.accessVersion) {
-          await retryNoRightsRejections();
-        }
+        accessChanged = before != null &&
+            before.accessVersion != freshProfile.accessVersion;
       }
 
       // Сохраняем данные логина только при успешном завершении
@@ -354,6 +379,12 @@ extension DataProviderRemote on DataProvider {
       // пустить офлайн по записи прошлого (`data/session_server.dart`).
       if (!apiLoginFailed) await rememberUserServer(currentUser.username);
       GlobalState.authUser = currentUser;
+      // Доступ поменялся с прошлого входа — отклонённое за «нет прав»
+      // пробуем отправить заново; фоновая синхронизация этого уже не
+      // заметит: она сравнит со свежесохранённым. После установки сессии
+      // (ревью 01.12.2026): повтор ищет записи вошедшего, а до неё своими
+      // считались бы записи прежнего.
+      if (accessChanged) await retryNoRightsRejections();
     }
     return currentUser;
   }
