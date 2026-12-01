@@ -402,6 +402,10 @@ void main() {
 
       expect(storedComponent.targetComponentUuid, 'cmp-1');
       expect(storedWhole.targetComponentUuid, '');
+      // Сегменты пути — массивом от сервера, а не разрезанной подписью.
+      expect(storedComponent.targetPathSegments,
+          ['Система смазки', 'Масляный насос']);
+      expect(storedWhole.targetPathSegments, isEmpty);
     });
 
     test('запись прошлой версии без uuid компонента читается', () async {
@@ -428,6 +432,7 @@ void main() {
 
       expect(stored.targetPath, 'Блок › Узел');
       expect(stored.targetComponentUuid, isNull);
+      expect(stored.targetPathSegments, isNull);
     });
   });
 }

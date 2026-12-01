@@ -239,7 +239,11 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Плюс подробности ремонта должны быть на руках ([_detailsMissing]), и в
   /// блоке «Не отправлено» не должна идти операция замены/переноса
   /// ([_isUnsentBusy]), иначе ввод потеряется после её завершения.
-  bool get _editable => _workAllowed && !_detailsMissing && !_isUnsentBusy;
+  /// Форму можно править. Пока идёт «Сохранить» — нельзя (ревью 01.12.2026):
+  /// ответ кладёт в форму отправленную версию, и дописанное за время запроса
+  /// молча пропало бы.
+  bool get _editable =>
+      _workAllowed && !_detailsMissing && !_isUnsentBusy && !_isSaving;
 
   /// Работа над ремонтом разрешена по статусу, исполнителю и роли — без
   /// оглядки на то, загружены ли подробности. Решает, есть ли у карточки
@@ -734,6 +738,37 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       await _refreshEditBase(shown: shownRepair, allowReload: false);
     }
     if (!mounted) return;
+    // На рассмотрение, а снимки правки ещё не ушли (ревью 01.12.2026):
+    // прямой PATCH перевёл бы ремонт на рассмотрение раньше кадров, и сервер
+    // их уже не принял бы. Отдаём очереди — она отправит сначала снимки,
+    // потом поля и статус ([isReadyForPatch]). После ожидания ETag: правка
+    // в очереди должна лечь с основой карточки.
+    final queued = _pendingUpdate;
+    if (submitForReview && queued != null && queued.hasPhotoWork) {
+      try {
+        await _queueUpdate(submitForReview: true, clearRejection: true);
+        await provider.syncPendingRepairUpdates();
+      } catch (e) {
+        if (!mounted) return;
+        setState(() => _isSaving = false);
+        _showSnack(message: _messageOf(e), ok: false);
+        return;
+      }
+      if (!mounted) return;
+      final left = _pendingUpdate;
+      setState(() => _isSaving = false);
+      if (left == null) {
+        _showSnack(message: RepairCardStrings.submitted, ok: true);
+        _load();
+      } else if (!left.isRejected) {
+        _showSnack(
+          message: RepairCardStrings.queuedSubmitAfterPhotos,
+          ok: true,
+        );
+      }
+      // Отказ — причина в блоке «Не отправлено», который уже на экране.
+      return;
+    }
     // Поколение кэша — до запроса, см. [DataProvider.upsertRepair].
     final generation = GlobalState.dataProvider.cacheGeneration;
     final requestSeq = GlobalState.dataProvider.beginRepairRequest();
@@ -1171,12 +1206,30 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       }
       return;
     }
-    Uint8List? bytes;
+    // Кадр — сначала на диск и в очередь правок ремонта, и только потом в
+    // запрос (ревью 01.12.2026). Раньше файл появлялся лишь после ошибки:
+    // уйди обходчик назад, пока шёл запрос, или погибни процесс — кадр,
+    // снятый у станка, пропадал. Теперь его довезёт очередь, а прямая
+    // загрузка лишь делает это сразу. Ключ — от содержимого кадра, общий с
+    // очередью: отправь кадр обе, сервер вернёт уже сохранённый снимок.
+    final Uint8List bytes;
+    final String path;
     try {
       bytes = await picked.readAsBytes();
-      // Ключ от содержимого кадра: если ответ потеряется и снимок уйдёт в
-      // очередь (ветка ниже), повтор оттуда придёт с тем же ключом, и сервер
-      // вернёт уже сохранённый снимок вместо второй копии.
+      path = await RepairPhotoFiles.save(bytes);
+      await _queuePhotoChange(addPath: path);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isPhotoBusy = false);
+      _showSnack(message: _messageOf(e), ok: false);
+      return;
+    }
+
+    // Сама загрузка — отдельно от перечитывания карточки: снимок, который
+    // сервер принял, не должен получить отметку «отклонено» из-за отказа на
+    // следующем GET (ремонт тем временем передали другому — 404).
+    Object? uploadError;
+    try {
       final uploaded = await API().uploadRepairPhotos(
         repair.uuid,
         [base64Encode(bytes)],
@@ -1185,58 +1238,81 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       final confirmed = uploaded.any(
         (photo) => photo.uuid.isNotEmpty || photo.url.isNotEmpty,
       );
-      if (!confirmed) {
-        throw const PhotoUploadRejectedException();
-      }
-      await _reloadAfterPhotoChange();
-      _showSnack(message: RepairCardStrings.photoAdded, ok: true);
+      if (!confirmed) throw const PhotoUploadRejectedException();
     } catch (e) {
-      if (!mounted) return;
-      if (e is PhotoUploadRejectedException && bytes != null) {
-        // Сервер ответил 2xx с пустым списком (файл отклонён валидацией):
-        // сохраняем локальный файл в отклонённой записи и показываем отказ.
-        final path = await RepairPhotoFiles.save(bytes);
-        await _queueUpdate(addPath: path, photoRejectedReason: e.message);
-        if (!mounted) return;
-        setState(() => _isPhotoBusy = false);
-        _showSnack(message: e.message, ok: false);
-        return;
-      }
-      // Связи нет — снимок кладём файлом на устройство и ставим в очередь.
-      // Терять кадр, который обходчик уже сделал у станка, нельзя: второй раз
-      // он туда не пойдёт.
-      // Ремонт перенесли на будущее — кадр тоже в очередь: уйдёт, когда
-      // ремонт начнётся (см. сохранение формы).
-      final scheduled = e is RepairNotOpenException && e.isScheduled;
-      if (bytes != null && (isRetryableRepairError(e) || scheduled)) {
-        final path = await RepairPhotoFiles.save(bytes);
-        await _queuePhotoChange(addPath: path);
-        if (!mounted) return;
-        setState(() => _isPhotoBusy = false);
-        _showSnack(
-          message: scheduled ? _messageOf(e) : RepairCardStrings.photoQueued,
-          ok: true,
-        );
-        if (scheduled) _load();
-        return;
-      }
-      // Сервер отклонил сам снимок (лимит, формат, размер — `400`, `413`,
-      // `422`): как и фоновая очередь, сохраняем кадр с причиной по этому
-      // файлу, а не теряем его. Обходчик увидит отказ на миниатюре и решит,
-      // удалить или заменить.
-      if (bytes != null && isPhotoRejectedByServer(e)) {
-        final reason = _messageOf(e);
-        final path = await RepairPhotoFiles.save(bytes);
-        await _queueUpdate(addPath: path, photoRejectedReason: reason);
-        if (!mounted) return;
-        setState(() => _isPhotoBusy = false);
-        _showSnack(message: reason, ok: false);
-        return;
-      }
-      setState(() => _isPhotoBusy = false);
-      _showSnack(message: _messageOf(e), ok: false);
-      if (e is RepairNotOpenException) _load();
+      uploadError = e;
     }
+
+    // Итог — отдельно, с занятостью в `finally` (ревью 01.12.2026): сбой
+    // локальной записи после принятой сервером загрузки (кончилось место) не
+    // должен оставлять карточку запертой. Запись в очереди при этом остаётся —
+    // очередь завершит её тем же ключом идемпотентности.
+    try {
+      await _finishPhotoUpload(repair, path, uploadError);
+    } catch (error) {
+      if (mounted) _showSnack(message: _messageOf(error), ok: false);
+    } finally {
+      if (mounted && _isPhotoBusy) setState(() => _isPhotoBusy = false);
+    }
+  }
+
+  /// Итог прямой загрузки снимка [path] — для очереди и для экрана.
+  Future<void> _finishPhotoUpload(
+    Repair repair,
+    String path,
+    Object? uploadError,
+  ) async {
+    final provider = GlobalState.dataProvider;
+    // Очередь — до проверки `mounted`: итог загрузки обязан дойти до неё и
+    // тогда, когда карточку уже закрыли.
+    if (uploadError == null) {
+      await provider.dropUploadedRepairPhoto(repair.uuid, path);
+      if (!mounted) return;
+      try {
+        await _reloadAfterPhotoChange();
+      } catch (_) {
+        // Снимок уже на сервере — перечитать карточку не вышло, покажет
+        // следующая загрузка.
+      }
+      if (!mounted) return;
+      setState(() => _isPhotoBusy = false);
+      _showSnack(message: RepairCardStrings.photoAdded, ok: true);
+      return;
+    }
+
+    final e = uploadError;
+    // Сервер отклонил сам снимок (лимит, формат, размер — `400`, `413`,
+    // `422`, или пустой `2xx`): как и фоновая очередь, кадр остаётся с
+    // причиной по этому файлу — обходчик увидит отказ на миниатюре.
+    if (e is PhotoUploadRejectedException || isPhotoRejectedByServer(e)) {
+      final reason =
+          e is PhotoUploadRejectedException ? e.message : _messageOf(e);
+      await provider.markRepairPhotoRejected(repair.uuid, path, reason);
+      if (!mounted) return;
+      setState(() => _isPhotoBusy = false);
+      _showSnack(message: reason, ok: false);
+      return;
+    }
+    // Связи нет или ремонт перенесли на будущее — кадр уже в очереди и уйдёт
+    // сам: со связью или когда ремонт начнётся.
+    final scheduled = e is RepairNotOpenException && e.isScheduled;
+    if (isRetryableRepairError(e) || scheduled) {
+      if (!mounted) return;
+      setState(() => _isPhotoBusy = false);
+      _showSnack(
+        message: scheduled ? _messageOf(e) : RepairCardStrings.photoQueued,
+        ok: true,
+      );
+      if (scheduled) _load();
+      return;
+    }
+    // Ремонт ушёл из работы или доступа нет — снимок сюда уже не попадёт:
+    // убираем кадр из очереди, как и прежде, и показываем причину.
+    await provider.dropUploadedRepairPhoto(repair.uuid, path);
+    if (!mounted) return;
+    setState(() => _isPhotoBusy = false);
+    _showSnack(message: _messageOf(e), ok: false);
+    if (e is RepairNotOpenException) _load();
   }
 
   Future<void> _removePhoto(RepairPhoto photo) async {
@@ -1269,7 +1345,18 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Снятый без связи снимок ждёт отправки прямо в очереди правок этого
   /// ремонта — отдельной очереди для фотографий нет: они всё равно уезжают
   /// вместе с комментарием и расходом, и порядок между ними важен.
+  ///
+  /// Правка уже стоит в очереди — снимок добавляется в неё, не трогая её
+  /// поля (ревью 01.12.2026): несохранённый ввод формы с кнопкой «добавить
+  /// фото» в очередь не уходит. Правки нет — новая, только ради снимков
+  /// (`photosOnly`).
   Future<void> _queuePhotoChange({String? addPath, String? deleteUuid}) async {
+    final added = await GlobalState.dataProvider.addPhotoToQueuedRepairUpdate(
+      widget.repairUuid,
+      addPath: addPath,
+      deleteUuid: deleteUuid,
+    );
+    if (added) return;
     await _queueUpdate(addPath: addPath, deleteUuid: deleteUuid);
   }
 

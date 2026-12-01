@@ -1361,6 +1361,22 @@ extension DataProviderOutbox on DataProvider {
             continue;
           }
         }
+        // Список снят в начале прохода, а проход долгий: пока уходили
+        // предыдущие ремонты, обходчик мог сохранить в этом новую форму.
+        // Отправленный по снимку PATCH (с уже готовыми ключом и телом) вернул
+        // бы на сервер прежние поля. Перечитываем запись: форма другая —
+        // отправляем её (сохранение формы сбрасывает готовое тело), а с новыми
+        // снимками или отказом — следующим проходом.
+        final latest = pendingRepairUpdateBox.get(updateKeyOf(current));
+        if (latest == null) continue;
+        // Новые снимки или отказ — сначала они, следующим проходом: PATCH
+        // может перевести ремонт «На рассмотрение», и кадр, добавленный за
+        // время ожидания, сервер потом не примет (ревью 01.12.2026).
+        if (latest.hasPhotoWork || latest.isRejected) continue;
+        if (!isSameQueuedEdit(latest, current) ||
+            latest.photosOnly != current.photosOnly) {
+          current = latest;
+        }
         if (current.photosOnly) {
           // Запись создавалась только ради снимков (поздний кадр после
           // отправки черновика или оставшиеся фото после онлайн-сохранения):
@@ -1401,6 +1417,16 @@ extension DataProviderOutbox on DataProvider {
           if (!_isQueued(current)) continue;
           await pendingRepairUpdateBox.put(updateKeyOf(current), current);
           if (switched()) continue;
+        }
+        // Последняя сверка — непосредственно перед запросом, без `await`
+        // между ней и отправкой: запись ключа выше тоже ожидание, и за него
+        // могли сохранить форму или добавить снимок. Сверяется запись
+        // целиком ([isReadyForPatch]).
+        if (!isReadyForPatch(
+          pendingRepairUpdateBox.get(updateKeyOf(current)),
+          current,
+        )) {
+          continue;
         }
         final patchSeq = beginRepairRequest();
         final repair = await api.sendRepairUpdate(
@@ -2053,9 +2079,12 @@ extension DataProviderOutbox on DataProvider {
           isStaleCacheGeneration(generation) || session != _accessSession;
       // Обратно в очередь без пометки — уйдёт, когда войдёт владелец.
       // Удалённый, пока шёл запрос («Сбросить осмотры»), не воскрешаем.
+      // Объект, который ушёл в запрос: после перечитывания — из бокса, а не
+      // из снимка прохода. Его же возвращаем в очередь и помечаем отказом.
+      var sent = scan;
       Future<void> returnToQueue() async {
         if (scanPendingBox.containsKey(scan.key())) {
-          await _moveScan(scan, from: scanPendingBox, to: scanBox);
+          await _moveScan(sent, from: scanPendingBox, to: scanBox);
         }
         await stringBox.delete(timestampKey);
       }
@@ -2064,15 +2093,32 @@ extension DataProviderOutbox on DataProvider {
         // Сначала фиксируем timestamp, потом перекладываем в pending — чтобы
         // обрыв процесса между операциями не оставил запись без таймстампа.
         await stringBox.put(timestampKey, now.toString());
-        await _moveScan(scan, from: scanBox, to: scanPendingBox);
+        // Запись таймстампа — `await`: за это время осмотр могли удалить
+        // («Сбросить осмотры», удаление отклонённого). Перечитываем его из
+        // бокса, а не берём из снимка прохода — иначе удалённый осмотр
+        // переложился бы в pending и ушёл, закрыв задачу и списав ЗИП уже
+        // после подтверждённого сброса.
+        final queued = scanBox.get(scan.key());
+        if (queued == null) {
+          await stringBox.delete(timestampKey);
+          continue;
+        }
+        sent = queued;
+        await _moveScan(queued, from: scanBox, to: scanPendingBox);
 
         if (switched()) {
           await returnToQueue();
           continue;
         }
+        // И ещё раз — непосредственно перед запросом, без `await` между
+        // проверкой и отправкой: сброс мог успеть и за перекладку.
+        if (!scanPendingBox.containsKey(scan.key())) {
+          await stringBox.delete(timestampKey);
+          continue;
+        }
 
         // Пытаемся отправить
-        if (await api.sendScan(scan)) {
+        if (await api.sendScan(queued)) {
           // Успешно - удаляем из всех хранилищ
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
@@ -2102,10 +2148,16 @@ extension DataProviderOutbox on DataProvider {
           await returnToQueue();
           continue;
         }
+        // Осмотр сбросили, пока шёл запрос: любая ветка ниже положила бы его
+        // обратно в очередь — воскресила бы удалённое обходчиком.
+        if (!scanPendingBox.containsKey(scan.key())) {
+          await stringBox.delete(timestampKey);
+          continue;
+        }
         if (e is AuthExpiredException) {
           // Токен протух. Осмотр не виноват: возвращаем его в основной бокс
           // без пометки об отказе — после повторного входа уйдёт сам.
-          await _moveScan(scan, from: scanPendingBox, to: scanBox);
+          await _moveScan(sent, from: scanPendingBox, to: scanBox);
           await stringBox.delete(timestampKey);
           // Ответ на запрос прошлой сессии (выход и новый вход, пока осмотр
           // был в пути) пометку не поднимает: новый вход живой.
@@ -2138,7 +2190,7 @@ extension DataProviderOutbox on DataProvider {
           // 404 на закрытие задачи — задачу сняли на сервере: своя причина,
           // запись с фото остаётся и ждёт решения обходчика.
           final closesTask = (scan.taskUuid ?? '').isNotEmpty;
-          scan.lastError = scanRejectionMessage(e, closesTask: closesTask);
+          sent.lastError = scanRejectionMessage(e, closesTask: closesTask);
           // Сняли — уточняем, как: экземпляр могли пропустить, выдав по
           // расписанию следующий (`missed`, бэкенд `5a789dc`), и тогда «удалили
           // или передали» было бы неправдой. Новый сервер говорит это сам —
@@ -2146,7 +2198,7 @@ extension DataProviderOutbox on DataProvider {
           // версии или экземпляр вне доступа) — по-прежнему перечитываем:
           // сервер отдаёт пропущенный по uuid.
           if (isInspectionMissedError(e)) {
-            scan.lastError = withdrawnTaskReason('missed');
+            sent.lastError = withdrawnTaskReason('missed');
           } else if (isTaskWithdrawnError(e, closesTask: closesTask)) {
             final status = await _refetchedTaskStatus(scan.taskUuid!);
             // Перечитывание — ещё один запрос: вышли или сменили аккаунт за
@@ -2155,23 +2207,29 @@ extension DataProviderOutbox on DataProvider {
               await returnToQueue();
               continue;
             }
-            scan.lastError = withdrawnTaskReason(status);
+            // И за этот запрос осмотр могли сбросить — тогда не возвращаем
+            // его в очередь с пометкой об отказе (ревью 01.12.2026).
+            if (!scanPendingBox.containsKey(scan.key())) {
+              await stringBox.delete(timestampKey);
+              continue;
+            }
+            sent.lastError = withdrawnTaskReason(status);
           }
           // Нехватку ЗИП сервер описывает точными числами — сохраняем их
           // вместе с осмотром: экран разрешения конфликта откроют позже и,
           // возможно, без связи.
-          scan.lastShortages = e is InsufficientStockException
+          sent.lastShortages = e is InsufficientStockException
               ? jsonEncode([for (final item in e.shortages) item.toJson()])
               : null;
-          await _moveScan(scan, from: scanPendingBox, to: scanBox);
+          await _moveScan(sent, from: scanPendingBox, to: scanBox);
           await stringBox.delete(timestampKey);
           refreshRejectedScansCount();
           _outboxLog.severe(
-              'осмотр ${scan.key()} отклонён сервером: ${scan.lastError}');
+              'осмотр ${scan.key()} отклонён сервером: ${sent.lastError}');
           continue;
         }
         // Временный сбой: оставляем в pending с timestamp, вернётся сам.
-        await scanPendingBox.put(scan.key(), scan);
+        await scanPendingBox.put(sent.key(), sent);
         await stringBox.put(timestampKey, now.toString());
         _outboxLog.warning(
             'осмотр ${scan.key()} не отправлен, вернётся через 120 с: $e');
@@ -2204,10 +2262,16 @@ extension DataProviderOutbox on DataProvider {
     Scan scan, {
     required Box<Scan> from,
     required Box<Scan> to,
-  }) async {
-    await to.put(scan.key(), scan);
-    await from.delete(scan.key());
-  }
+  }) =>
+      // Под замком очереди осмотров и только если осмотр ещё на месте
+      // (ревью 01.12.2026): «Сбросить осмотры», прошедший, пока перекладка
+      // ждала замка, удалил его — возвращать его в очередь нельзя.
+      _scanQueueLock.run(() async {
+        final key = scan.key();
+        if (!from.containsKey(key)) return;
+        await to.put(key, scan);
+        await from.delete(key);
+      });
 
   /// По оборудованию [entry] ещё не уехало более раннее показание — в любой
   /// из двух очередей. Правило — [hasEarlierUsage]; здесь только сбор того,

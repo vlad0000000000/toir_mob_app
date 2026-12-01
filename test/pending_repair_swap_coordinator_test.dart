@@ -714,6 +714,120 @@ void main() {
         expect(provider.pendingRepairBox.containsKey(source.localId), isFalse);
       },
     );
+
+    PendingRepairUpdate photoUpdate({
+      required List<String> photoPaths,
+      bool photosOnly = true,
+      String comment = 'Шум подшипника',
+    }) =>
+        PendingRepairUpdate(
+          repairUuid: 'srv-photo',
+          repairId: 7,
+          equipmentName: 'Компрессор',
+          baseStatus: RepairStatuses.open,
+          createdAt: DateTime(2026, 12, 1, 10),
+          comment: comment,
+          photoPaths: photoPaths,
+          photosOnly: photosOnly,
+          ownerUuid: 'uuid-a',
+          ownerServer: testServer,
+        );
+
+    test(
+      'снимок, принятый сервером напрямую, убирается из очереди; правка '
+      'только ради него снимается целиком',
+      () async {
+        final user = makeUser('userA', 'uuid-a');
+        GlobalState.authUser = user;
+        await provider.userBox.put('auth_user', user);
+        final only = photoUpdate(photoPaths: const ['/tmp/only.jpg']);
+        final key = provider.updateKeyOf(only);
+        await provider.pendingRepairUpdateBox.put(key, only);
+
+        await provider.dropUploadedRepairPhoto('srv-photo', '/tmp/only.jpg');
+        expect(provider.pendingRepairUpdateBox.containsKey(key), isFalse);
+
+        // В правке есть и поля формы — остаётся, без этого снимка.
+        final withForm = photoUpdate(
+          photoPaths: const ['/tmp/a.jpg', '/tmp/b.jpg'],
+          photosOnly: false,
+        );
+        await provider.pendingRepairUpdateBox.put(key, withForm);
+        await provider.dropUploadedRepairPhoto('srv-photo', '/tmp/a.jpg');
+        expect(
+          provider.pendingRepairUpdateBox.get(key)!.photoPaths,
+          ['/tmp/b.jpg'],
+        );
+      },
+    );
+
+    test(
+      'фото в стоящую правку не трогает её поля, ключ и тело запроса',
+      () async {
+        final user = makeUser('userA', 'uuid-a');
+        GlobalState.authUser = user;
+        await provider.userBox.put('auth_user', user);
+        // Сохранён комментарий А, ключ и тело PATCH уже собраны.
+        final saved = photoUpdate(
+          photoPaths: const [],
+          photosOnly: false,
+          comment: 'А',
+        ).frozen(key: 'key-a', body: '{"comment":"А"}');
+        final key = provider.updateKeyOf(saved);
+        await provider.pendingRepairUpdateBox.put(key, saved);
+
+        // Обходчик набрал «Б» без сохранения и добавил фото: в очередь уходит
+        // только снимок.
+        expect(
+          await provider.addPhotoToQueuedRepairUpdate(
+            'srv-photo',
+            addPath: '/tmp/new.jpg',
+          ),
+          isTrue,
+        );
+
+        final stored = provider.pendingRepairUpdateBox.get(key)!;
+        expect(stored.photoPaths, ['/tmp/new.jpg']);
+        expect(stored.comment, 'А');
+        expect(stored.mutationKey, 'key-a');
+        expect(stored.requestBody, '{"comment":"А"}');
+        expect(stored.photosOnly, isFalse);
+      },
+    );
+
+    test('правки в очереди нет — добавление фото решает карточка', () async {
+      final user = makeUser('userA', 'uuid-a');
+      GlobalState.authUser = user;
+      await provider.userBox.put('auth_user', user);
+      expect(
+        await provider.addPhotoToQueuedRepairUpdate(
+          'srv-none',
+          addPath: '/tmp/x.jpg',
+        ),
+        isFalse,
+      );
+    });
+
+    test('отклонённый сервером снимок остаётся в очереди с причиной', () async {
+      final user = makeUser('userA', 'uuid-a');
+      GlobalState.authUser = user;
+      await provider.userBox.put('auth_user', user);
+      final update = photoUpdate(photoPaths: const ['/tmp/big.jpg']);
+      final key = provider.updateKeyOf(update);
+      await provider.pendingRepairUpdateBox.put(key, update);
+
+      await provider.markRepairPhotoRejected(
+        'srv-photo',
+        '/tmp/big.jpg',
+        'Снимок больше допустимого размера',
+      );
+
+      final stored = provider.pendingRepairUpdateBox.get(key)!;
+      expect(stored.photoPaths, ['/tmp/big.jpg']);
+      expect(stored.photoErrors['/tmp/big.jpg'],
+          'Снимок больше допустимого размера');
+      expect(stored.kind, RepairConflictKind.photosRejected);
+    });
   });
 
   group('End-to-end repair outbox synchronization', () {
@@ -783,6 +897,62 @@ void main() {
       await Hive.close();
       await dir.delete(recursive: true);
     });
+
+    test(
+      'правка, сохранённая во время прохода, уходит новой формой, а не '
+      'подготовленным заранее телом',
+      () async {
+        PendingRepairUpdate edit(String repairUuid, String comment) =>
+            PendingRepairUpdate(
+              repairUuid: repairUuid,
+              repairId: 101,
+              equipmentName: 'Компрессор',
+              baseStatus: RepairStatuses.open,
+              createdAt: DateTime(2026, 12, 1, 10),
+              comment: comment,
+              ownerUuid: 'uuid-1',
+              ownerServer: API.baseUrl,
+            );
+        final first = edit('srv-1', 'Первый');
+        // У второй правки ключ и тело уже собраны прошлым проходом.
+        final second = edit('srv-2', 'Старый').frozen(
+          key: 'old-key',
+          body: jsonEncode({'comment': 'Старый'}),
+        );
+        final secondKey = provider.updateKeyOf(second);
+        await provider.pendingRepairUpdateBox
+            .put(provider.updateKeyOf(first), first);
+        await provider.pendingRepairUpdateBox.put(secondKey, second);
+
+        final bodies = <String, String>{};
+        server.listen((req) async {
+          final body = await utf8.decoder.bind(req).join();
+          final uuid = req.uri.pathSegments.last;
+          if (req.method == 'PATCH') {
+            bodies[uuid] = body;
+            if (uuid == 'srv-1') {
+              // Пока уходит первый ремонт, обходчик сохраняет во втором новую
+              // форму — сохранение сбрасывает готовое тело.
+              final stored = provider.pendingRepairUpdateBox.get(secondKey)!;
+              await provider.pendingRepairUpdateBox.put(
+                secondKey,
+                stored.copyWith(comment: 'Новый'),
+              );
+            }
+          }
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode(repairJson(uuid: uuid)));
+          await req.response.close();
+        });
+
+        await provider.syncPendingRepairUpdates();
+
+        expect(bodies['srv-2'], contains('Новый'));
+        expect(bodies['srv-2'], isNot(contains('Старый')));
+      },
+    );
 
     test(
       'поздний снимок после отправки черновика загружается без PATCH полей',

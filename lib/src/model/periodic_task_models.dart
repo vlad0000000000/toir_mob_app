@@ -214,6 +214,13 @@ class PeriodicTask {
   /// [withMaintenance] при чтении из Hive.
   final bool isMaintenance;
 
+  /// Признак [isMaintenance] прислал сервер — `true` или `false`. Тогда он
+  /// окончательный: обычная задача со словами «Техническое обслуживание» в
+  /// заголовке не встанет в очередь как ТО (ревью 01.12.2026). `false` —
+  /// поля не было (сервер прошлой версии, кэш до поля): только тогда
+  /// работает прежний разбор по заголовку (`DataProvider.isMaintenanceTask`).
+  final bool maintenanceKnown;
+
   PeriodicTask({
     required this.id,
     required this.uuid,
@@ -231,11 +238,13 @@ class PeriodicTask {
     this.updatedAt,
     this.photos = const [],
     this.isMaintenance = false,
+    this.maintenanceKnown = false,
   });
 
   /// Возвращает копию с восстановленным флагом [isMaintenance] из
-  /// верхнеуровневого поля `TaskAdapter`.
-  PeriodicTask withMaintenance(bool value) => isMaintenance == value
+  /// верхнеуровневого поля `TaskAdapter` — флаг оттуда всегда от сервера.
+  PeriodicTask withMaintenance(bool value) =>
+      isMaintenance == value && maintenanceKnown
       ? this
       : PeriodicTask(
           id: id,
@@ -254,6 +263,7 @@ class PeriodicTask {
           updatedAt: updatedAt,
           photos: photos,
           isMaintenance: value,
+          maintenanceKnown: true,
         );
 
   factory PeriodicTask.fromJson(Map<String, dynamic> json) {
@@ -299,6 +309,7 @@ class PeriodicTask {
       // Поле появилось в `1d99a25`; со старого сервера не придёт, и тогда
       // остаётся прежний разбор по заголовку.
       isMaintenance: json['is_maintenance'] as bool? ?? false,
+      maintenanceKnown: json['is_maintenance'] is bool,
     );
   }
 }

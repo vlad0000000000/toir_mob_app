@@ -170,6 +170,7 @@ Future<void> main() async {
       stringBox: stringBox,
       serverFallback: API.baseUrl,
       accountKeys: DataProvider.accountStateKeys,
+      accountKeyPrefixes: DataProvider.accountStateKeyPrefixes,
     );
   } catch (error) {
     // Перенос не удался — стартуем на пустой папке учётки: справочники
@@ -218,9 +219,13 @@ Future<void> main() async {
   // не ждёт, а текущую учётку очистка не трогает никогда.
   unawaited(dataProvider.purgeStaleAccounts());
 
-  for (var scan in dataProvider.scanPendingBox.values) {
-    await dataProvider.scanPendingBox.delete(scan.key());
+  // Осмотры, застрявшие «в полёте» после гибели процесса, — обратно в
+  // очередь. Сначала положить в основной бокс, потом убрать из pending, и по
+  // снимку: оборвись процесс между шагами, осмотр останется в обоих боксах
+  // (безвредно, проверки исключают по ключу), а не пропадёт из обоих.
+  for (final scan in dataProvider.scanPendingBox.values.toList()) {
     await dataProvider.scanBox.put(scan.key(), scan);
+    await dataProvider.scanPendingBox.delete(scan.key());
   }
 
   // То же самое для наработки — и по гораздо более серьёзному поводу.

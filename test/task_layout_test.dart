@@ -25,6 +25,7 @@ Task _task(
   required String group,
   String? componentUuid,
   String? path,
+  List<String>? segments,
 }) =>
     Task(
       uuid: uuid,
@@ -36,6 +37,7 @@ Task _task(
       comment: null,
       targetPath: path,
       targetComponentUuid: componentUuid,
+      targetPathSegments: segments,
     );
 
 Task _realTask({
@@ -107,7 +109,8 @@ void main() {
         _task('t',
             group: _daily, componentUuid: 'cmp-1', path: 'Привод › Узел 1'),
       );
-      expect(key?.key, 'path:Привод › Узел 1');
+      // Ключ — внутренний (разделитель не « › »), проверяем путь и сегменты.
+      expect(key?.key, startsWith('path:'));
       expect(key?.label, 'Привод › Узел 1');
       expect(key?.segments, ['Привод', 'Узел 1']);
     });
@@ -138,6 +141,94 @@ void main() {
       expect(legacy?.segments, ['Старый узел']);
 
       expect(taskComponentOf(_task('t', group: _daily)), isNull);
+    });
+  });
+
+  group('buildTaskLayout — путь и uuid (ревью 01.12.2026)', () {
+    test('разные компоненты с одинаковым путём — разные секции', () {
+      final layout = _layout([
+        _task('drive-1',
+            group: _daily,
+            componentUuid: 'cmp-1',
+            path: 'Привод',
+            segments: ['Привод']),
+        _task('drive-2',
+            group: _daily,
+            componentUuid: 'cmp-2',
+            path: 'Привод',
+            segments: ['Привод']),
+      ]);
+
+      expect(layout.components.length, 2);
+      expect(layout.components.map((s) => s.label), ['Привод', 'Привод']);
+      expect(
+        layout.components.map((s) => s.allChecklists.single.tasks.single.uuid),
+        unorderedEquals(['drive-1', 'drive-2']),
+      );
+    });
+
+    test('блок и его узел сходятся в одну ветку по пути', () {
+      final layout = _layout([
+        _task('block',
+            group: _daily,
+            componentUuid: 'cmp-block',
+            path: 'Привод',
+            segments: ['Привод']),
+        _task('node',
+            group: _daily,
+            componentUuid: 'cmp-node',
+            path: 'Привод › Подшипник',
+            segments: ['Привод', 'Подшипник']),
+      ]);
+
+      expect(layout.components.single.label, 'Привод');
+      expect(layout.components.single.children.single.label, 'Подшипник');
+    });
+
+    test(
+      'узел под одним из двух одноимённых блоков — отдельной секцией с '
+      'полным путём, а не в третьем «Приводе»',
+      () {
+        final layout = _layout([
+          _task('drive-1',
+              group: _daily,
+              componentUuid: 'cmp-1',
+              path: 'Привод',
+              segments: ['Привод']),
+          _task('drive-2',
+              group: _daily,
+              componentUuid: 'cmp-2',
+              path: 'Привод',
+              segments: ['Привод']),
+          _task('bearing',
+              group: _daily,
+              componentUuid: 'cmp-node',
+              path: 'Привод › Подшипник',
+              segments: ['Привод', 'Подшипник']),
+        ]);
+
+        expect(
+          layout.components.map((s) => s.label),
+          unorderedEquals(['Привод', 'Привод', 'Привод › Подшипник']),
+        );
+        // Ни у одного из блоков нет ложного дочернего узла.
+        for (final section in layout.components) {
+          expect(section.children, isEmpty);
+        }
+      },
+    );
+
+    test('имя с « › » — один уровень, а не ложное дерево', () {
+      final layout = _layout([
+        _task('odd',
+            group: _daily,
+            componentUuid: 'cmp-odd',
+            path: 'Насос › А',
+            segments: ['Насос › А']),
+      ]);
+
+      expect(layout.components.single.label, 'Насос › А');
+      expect(layout.components.single.children, isEmpty);
     });
   });
 

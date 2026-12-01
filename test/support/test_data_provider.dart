@@ -61,3 +61,20 @@ Future<DataProvider> testDataProvider() async {
         await open<PeriodicTaskRequest>('pending_periodic_tasks'),
   );
 }
+
+/// Владелец записей очередей в тестах — его [signInBeforeProvider] сажает в
+/// сессию.
+const String testOwner = 'user-1';
+
+/// Вход обходчика [uuid] до создания провайдера — как сохранённая сессия
+/// после перезапуска. Запись очереди без владельца ничья (ревью
+/// 01.12.2026), поэтому тесты очередей кладут записи с владельцем и входят
+/// им.
+Future<void> signInBeforeProvider({String uuid = testOwner}) async {
+  Hive.registerAdapter(UserAdapter(), override: true);
+  final users = await Hive.openBox<User>('users');
+  await users.put(
+    'auth_user',
+    User(username: 'walker-$uuid', role: 'walker')..uuid = uuid,
+  );
+}

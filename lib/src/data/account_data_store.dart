@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -107,6 +108,21 @@ class AccountDataStore {
   final String rootPath;
   final HiveInterface _hive;
 
+  /// Хвост очереди открытий и очисток: они идут строго по одной. Иначе
+  /// очистка, начатая при учётке А, могла бы удалить папку давней учётки Б,
+  /// пока её уже открывают для входа (ревью 01.12.2026).
+  Future<void> _tail = Future<void>.value();
+
+  /// Учётки, открытые за эту сессию, — очистка их не трогает.
+  final Set<String> _opened = {};
+
+  Future<T> _exclusive<T>(Future<T> Function() action) {
+    final previous = _tail;
+    final done = Completer<void>();
+    _tail = done.future;
+    return previous.then((_) => action()).whenComplete(done.complete);
+  }
+
   /// Корень по уже открытому боксу из корня (обычно `strings`).
   factory AccountDataStore.besides(BoxBase<dynamic> rootBox) =>
       AccountDataStore(File(rootBox.path!).parent.path);
@@ -153,42 +169,98 @@ class AccountDataStore {
   /// Открывает боксы учётки [scope], создавая папку при первом входе.
   /// Нечитаемые записи справочников выбрасываются, а не роняют запуск
   /// ([openCacheBox]).
-  Future<AccountBoxes> open(String scope) async {
-    final folder = folderOf(scope);
-    await Directory(folder).create(recursive: true);
-    final recovered = <String>{};
-    Future<Box<T>> openBox<T>(String base) async {
-      final result = await openCacheBox<T>(
-        boxNameOf(base, scope),
-        hive: _hive,
-        path: folder,
-      );
-      if (result.lostRecords) recovered.add(base);
-      return result.box;
-    }
+  ///
+  /// Под тем же замком, что и [purgeStale]: открываемую учётку очистка уже
+  /// не удалит. Бокс отметок открывается первым — справочник, который
+  /// пришлось чинить, получает отметку полной синхронизации **до** правки
+  /// файла ([markFullResync]): оборвись процесс посреди починки, следующий
+  /// запуск всё равно не поверит неполному справочнику.
+  Future<AccountBoxes> open(String scope) => _exclusive(() async {
+        _opened.add(scope);
+        final folder = folderOf(scope);
+        await Directory(folder).create(recursive: true);
+        final recovered = <String>{};
+        final stateResult = await openCacheBox<String>(
+          boxNameOf(stateBox, scope),
+          hive: _hive,
+          path: folder,
+        );
+        final state = stateResult.box;
+        // Бокс отметок сам открыт в памяти — отметка в нём не переживёт
+        // процесс (ревью 01.12.2026). Чинить файлы справочников под такую
+        // отметку нельзя: оборвись запуск, следующий поверил бы
+        // переписанному неполному справочнику. Отказ отметки — и
+        // `openCacheBox` откроет справочник в памяти, файл не трогая.
+        Future<void> mark(String base) async {
+          if (stateResult.inMemory) {
+            throw StateError('бокс отметок учётки открыт в памяти');
+          }
+          await markFullResync(state, base);
+        }
 
-    return AccountBoxes(
-      scope: scope,
-      inventory: await openBox<InventoryRecord>(inventoryBox),
-      tasks: await openBox<Task>(tasksBox),
-      spareParts: await openBox<SparePart>(sparePartsBox),
-      repairs: await openBox<Repair>(repairsBox),
-      consumptionNorms: await openBox<ConsumptionNorm>(consumptionNormsBox),
-      typicalProblems: await openBox<TypicalProblem>(typicalProblemsBox),
-      periodicityRules: await openBox<PeriodicityRule>(periodicityRulesBox),
-      usageUnits: await openBox<UsageUnit>(usageUnitsBox),
-      equipmentStates: await openBox<EquipmentState>(equipmentStatesBox),
-      company: await openBox<Company>(companyBox),
-      sessions: await openBox<Session>(sessionsBox),
-      state: await openBox<String>(stateBox),
-      recovered: recovered,
-    );
+        Future<Box<T>> openBox<T>(String base) async {
+          final result = await openCacheBox<T>(
+            boxNameOf(base, scope),
+            hive: _hive,
+            path: folder,
+            beforeRepair: () => mark(base),
+          );
+          if (result.lostRecords) recovered.add(base);
+          return result.box;
+        }
+
+        return AccountBoxes(
+          scope: scope,
+          inventory: await openBox<InventoryRecord>(inventoryBox),
+          tasks: await openBox<Task>(tasksBox),
+          spareParts: await openBox<SparePart>(sparePartsBox),
+          repairs: await openBox<Repair>(repairsBox),
+          consumptionNorms: await openBox<ConsumptionNorm>(consumptionNormsBox),
+          typicalProblems: await openBox<TypicalProblem>(typicalProblemsBox),
+          periodicityRules: await openBox<PeriodicityRule>(periodicityRulesBox),
+          usageUnits: await openBox<UsageUnit>(usageUnitsBox),
+          equipmentStates: await openBox<EquipmentState>(equipmentStatesBox),
+          company: await openBox<Company>(companyBox),
+          sessions: await openBox<Session>(sessionsBox),
+          state: state,
+          recovered: recovered,
+        );
+      });
+
+  /// Отметка полной синхронизации справочника [base] в боксе отметок
+  /// учётки: инкрементальным — «запись не завершена» (проход станет полным),
+  /// условным — забыть ETag (иначе 304 подтвердил бы неполный справочник).
+  /// Задачи, ремонты, нормы, компания и сессия синхронизируются целиком на
+  /// каждом проходе — им отметка не нужна.
+  static Future<void> markFullResync(Box<String> state, String base) async {
+    switch (base) {
+      case inventoryBox:
+        await state.put('equipment_write_in_progress', '1');
+      case typicalProblemsBox:
+        await state.put('typical_problems_write_in_progress', '1');
+      case sparePartsBox:
+        await state.put('spare_parts_write_in_progress', '1');
+      case equipmentStatesBox:
+        await state.delete('etag_equipment_states');
+      case usageUnitsBox:
+        await state.delete('etag_usage_unit_types');
+      case periodicityRulesBox:
+        await state.delete('etag_periodicity_rules');
+    }
   }
 
-  /// Учётка, чьи данные лежат на телефоне сейчас, по отметкам `stringBox`
-  /// (`account_scope` и `account_scope_server`). Сервера в отметке нет
-  /// (прошлая версия) — [serverFallback], нынешний.
+  /// Ключ учётки, чьи данные открыты сейчас, — пишет вход
+  /// ([DataProvider.ensureAccountScope]), в том числе вход без uuid, у
+  /// которого своя папка по логину и нет отметки `account_scope`.
+  static const String activeScopeKey = 'account_active_scope';
+
+  /// Учётка, чьи данные лежат на телефоне сейчас: [activeScopeKey], а до
+  /// первого входа новой версией — по отметкам `account_scope` и
+  /// `account_scope_server`. Сервера в отметке нет (прошлая версия) —
+  /// [serverFallback], нынешний.
   static String storedScope(Box<String> stringBox, String serverFallback) {
+    final active = (stringBox.get(activeScopeKey) ?? '').trim();
+    if (active.isNotEmpty) return active;
     final user = (stringBox.get('account_scope') ?? '').trim();
     if (user.isEmpty) return noAccountScope;
     final server = stringBox.get('account_scope_server') ?? serverFallback;
@@ -206,8 +278,61 @@ class AccountDataStore {
     required Box<String> stringBox,
     required String serverFallback,
     required List<String> accountKeys,
+    List<String> accountKeyPrefixes = const [],
   }) async {
-    if (stringBox.get(migrationKey) == '1') return;
+    if (stringBox.get(migrationKey) != '1') {
+      await _migrateBoxesAndKeys(
+        stringBox: stringBox,
+        serverFallback: serverFallback,
+        accountKeys: accountKeys,
+      );
+    }
+    if (accountKeyPrefixes.isNotEmpty &&
+        stringBox.get(prefixMigrationKey) != '1') {
+      await _migratePrefixedKeys(
+        stringBox: stringBox,
+        serverFallback: serverFallback,
+        prefixes: accountKeyPrefixes,
+      );
+    }
+  }
+
+  /// Отметка переноса ключей учётки с переменной частью (`closed_task_<uuid>`,
+  /// ревью 01.12.2026) — отдельная: на телефонах, где первый перенос уже
+  /// прошёл, эти ключи ещё лежат в общем `stringBox`.
+  static const String prefixMigrationKey = 'account_storage_marks_v1';
+
+  /// Переносит ключи `stringBox` с префиксами [prefixes] в бокс отметок
+  /// учётки, чьи данные открыты ([storedScope]).
+  Future<void> _migratePrefixedKeys({
+    required Box<String> stringBox,
+    required String serverFallback,
+    required List<String> prefixes,
+  }) async {
+    final keys = [
+      for (final key in stringBox.keys)
+        if (key is String && prefixes.any(key.startsWith)) key,
+    ];
+    if (keys.isNotEmpty) {
+      final scope = storedScope(stringBox, serverFallback);
+      final folder = folderOf(scope);
+      await Directory(folder).create(recursive: true);
+      final state = await _hive.openBox<String>(
+        boxNameOf(stateBox, scope),
+        path: folder,
+      );
+      await state.putAll({for (final key in keys) key: stringBox.get(key)!});
+      await state.close();
+      await stringBox.deleteAll(keys);
+    }
+    await stringBox.put(prefixMigrationKey, '1');
+  }
+
+  Future<void> _migrateBoxesAndKeys({
+    required Box<String> stringBox,
+    required String serverFallback,
+    required List<String> accountKeys,
+  }) async {
     final scope = storedScope(stringBox, serverFallback);
     final folder = folderOf(scope);
     await Directory(folder).create(recursive: true);
@@ -266,6 +391,19 @@ class AccountDataStore {
     required String activeScope,
     required DateTime now,
     Duration maxAge = const Duration(days: 30),
+  }) =>
+      _exclusive(() => _purgeStaleNow(
+            stringBox: stringBox,
+            activeScope: activeScope,
+            now: now,
+            maxAge: maxAge,
+          ));
+
+  Future<List<String>> _purgeStaleNow({
+    required Box<String> stringBox,
+    required String activeScope,
+    required DateTime now,
+    required Duration maxAge,
   }) async {
     final root = Directory(_accountsPath);
     if (!await root.exists()) return const [];
@@ -274,7 +412,9 @@ class AccountDataStore {
       if (entity is! Directory) continue;
       final scope =
           entity.uri.pathSegments.where((segment) => segment.isNotEmpty).last;
-      if (scope == activeScope) continue;
+      // Текущую и любую открытую за сессию учётку не трогаем: её файлы
+      // открыты, и удаление на Android прошло бы и при открытых файлах.
+      if (scope == activeScope || _opened.contains(scope)) continue;
       final seenKey = accountSeenKey(scope);
       final seen = DateTime.tryParse(stringBox.get(seenKey) ?? '');
       if (seen == null) {

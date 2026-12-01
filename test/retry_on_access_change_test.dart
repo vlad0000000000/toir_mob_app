@@ -22,6 +22,8 @@ Scan _rejected(String equipmentUuid, String reason) => Scan(
       createdAt: '2026-10-24T10:00:00Z',
       eventId: 'evt-$equipmentUuid',
       lastError: reason,
+      ownerUuid: testOwner,
+      ownerServer: testServer,
     );
 
 /// Смена доступа (`retryNoRightsRejections`) возвращает в отправку осмотры,
@@ -38,6 +40,7 @@ void main() {
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('retry_access');
     Hive.init(dir.path);
+    await signInBeforeProvider();
   });
 
   tearDown(() async {

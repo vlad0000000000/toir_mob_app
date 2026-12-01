@@ -254,7 +254,10 @@ extension DataProviderSync on DataProvider {
       final generation = cacheGeneration;
       final result = await api.getPeriodicityRules(
         ifNoneMatch: ifNoneMatchFor(
-          storedEtag: accountStateBox.get(periodicityRulesEtagKey),
+          storedEtag: storedEtagFor(
+            periodicityRulesEtagKey,
+            AccountDataStore.periodicityRulesBox,
+          ),
           hasCachedData: periodicityRuleBox.isNotEmpty,
         ),
       );
@@ -272,6 +275,7 @@ extension DataProviderSync on DataProvider {
         if (result.etag != null) {
           await accountStateBox.put(periodicityRulesEtagKey, result.etag!);
         }
+        _fullResyncBases.remove(AccountDataStore.periodicityRulesBox);
       });
     } catch (e) {
       _syncLog.warning('Failed sync periodicity rules: $e');
@@ -287,7 +291,10 @@ extension DataProviderSync on DataProvider {
       final generation = cacheGeneration;
       final result = await api.getUsageUnitTypes(
         ifNoneMatch: ifNoneMatchFor(
-          storedEtag: accountStateBox.get(usageUnitTypesEtagKey),
+          storedEtag: storedEtagFor(
+            usageUnitTypesEtagKey,
+            AccountDataStore.usageUnitsBox,
+          ),
           hasCachedData: usageUnitBox.isNotEmpty,
         ),
       );
@@ -301,6 +308,7 @@ extension DataProviderSync on DataProvider {
         if (result.etag != null) {
           await accountStateBox.put(usageUnitTypesEtagKey, result.etag!);
         }
+        _fullResyncBases.remove(AccountDataStore.usageUnitsBox);
       });
     } catch (e) {
       _syncLog.warning('Failed sync usage unit types: $e');
@@ -860,7 +868,10 @@ extension DataProviderSync on DataProvider {
       final generation = cacheGeneration;
       final result = await api.getEquipmentStates(
         ifNoneMatch: ifNoneMatchFor(
-          storedEtag: accountStateBox.get(equipmentStatesEtagKey),
+          storedEtag: storedEtagFor(
+            equipmentStatesEtagKey,
+            AccountDataStore.equipmentStatesBox,
+          ),
           hasCachedData: equipmentStateBox.containsKey('equipment_state'),
         ),
       );
@@ -873,6 +884,7 @@ extension DataProviderSync on DataProvider {
         if (result.etag != null) {
           await accountStateBox.put(equipmentStatesEtagKey, result.etag!);
         }
+        _fullResyncBases.remove(AccountDataStore.equipmentStatesBox);
       });
     } catch (e) {
       _syncLog.warning('Failed sync equipment states: $e');

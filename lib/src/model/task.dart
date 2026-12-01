@@ -63,6 +63,13 @@ class Task {
   ///   версии): раскладка опирается на подпись [nodeLabel].
   final String? targetComponentUuid;
 
+  /// Сегменты пути целевого компонента — как их прислал сервер, массивом
+  /// (`target.path`), из того же источника, что и [targetComponentUuid].
+  /// Раскладка строит по ним дерево: разрезать подпись по « › » нельзя — имя
+  /// компонента само может содержать этот символ (ревью 01.12.2026).
+  /// `null` — сегментов нет (кэш прошлой версии): тогда — по подписи.
+  final List<String>? targetPathSegments;
+
   Task({
     required this.uuid,
     required this.resultStatus,
@@ -80,20 +87,31 @@ class Task {
     this.equipmentName,
     this.targetPath,
     this.targetComponentUuid,
+    this.targetPathSegments,
   });
 
-  /// [targetComponentUuid] из ответа сервера: снимок экземпляра важнее
-  /// шаблона, как и у подписи [nodeLabel].
-  static String? _targetComponentUuidOf(
+  /// Цель задачи из ответа сервера: снимок экземпляра важнее шаблона, как и
+  /// у подписи [nodeLabel].
+  static ComponentTarget? _effectiveTargetOf(
     ComponentTarget? instanceTarget,
     Object? periodicTaskJson,
-  ) {
-    final target = instanceTarget ??
-        (periodicTaskJson is Map
-            ? ComponentTarget.fromJson(periodicTaskJson['target'])
-            : null);
+  ) =>
+      instanceTarget ??
+      (periodicTaskJson is Map
+          ? ComponentTarget.fromJson(periodicTaskJson['target'])
+          : null);
+
+  /// [targetComponentUuid] из ответа сервера.
+  static String? _targetComponentUuidOf(ComponentTarget? target) {
     if (target == null) return null;
     return target.isComponent ? target.componentUuid! : '';
+  }
+
+  /// [targetPathSegments] из ответа сервера: у задачи на всё оборудование —
+  /// пусто.
+  static List<String>? _targetPathSegmentsOf(ComponentTarget? target) {
+    if (target == null) return null;
+    return target.isComponent ? List.unmodifiable(target.path) : const [];
   }
 
   /// Подпись целевого узла/компонента для показа и поиска: приоритет у
@@ -177,8 +195,12 @@ class Task {
       // Пустая строка отличает «в снимке явно всё оборудование» от «снимка не
       // было» (`null`, откат к шаблону).
       targetPath: target == null ? null : (target.pathLabel ?? ''),
-      targetComponentUuid:
-          _targetComponentUuidOf(target, json['periodic_task']),
+      targetComponentUuid: _targetComponentUuidOf(
+        _effectiveTargetOf(target, json['periodic_task']),
+      ),
+      targetPathSegments: _targetPathSegmentsOf(
+        _effectiveTargetOf(target, json['periodic_task']),
+      ),
     );
   }
 
@@ -274,6 +296,13 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       targetComponentUuid = null;
     }
+    // Сегменты пути компонента — ещё дальше в конец, по тому же правилу.
+    List<String>? targetPathSegments;
+    try {
+      targetPathSegments = (reader.read() as List?)?.cast<String>();
+    } catch (_) {
+      targetPathSegments = null;
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -291,6 +320,7 @@ class TaskAdapter extends TypeAdapter<Task> {
       equipmentName: equipmentName,
       targetPath: targetPath,
       targetComponentUuid: targetComponentUuid,
+      targetPathSegments: targetPathSegments,
     );
   }
 
@@ -318,7 +348,15 @@ class TaskAdapter extends TypeAdapter<Task> {
     writer.write(obj.deadlineAt);
     writer.write(obj.equipmentName);
     writer.write(obj.targetPath);
-    writer.write(obj.periodicTask?.isMaintenance);
+    // Признак ТО — только если его прислал сервер: `null` оставляет разбор по
+    // заголовку для данных старого сервера ([PeriodicTask.maintenanceKnown]).
+    final periodic = obj.periodicTask;
+    writer.write(
+      periodic != null && periodic.maintenanceKnown
+          ? periodic.isMaintenance
+          : null,
+    );
     writer.write(obj.targetComponentUuid);
+    writer.write(obj.targetPathSegments);
   }
 }

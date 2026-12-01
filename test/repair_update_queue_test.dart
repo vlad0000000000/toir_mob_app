@@ -52,6 +52,38 @@ void main() {
     });
   });
 
+  group('готова к PATCH (ревью 01.12.2026)', () {
+    test('та же запись целиком — готова', () {
+      expect(isReadyForPatch(edit(), edit()), isTrue);
+    });
+
+    test(
+      'за время ожидания добавили снимок — не готова: PATCH мог бы перевести '
+      'ремонт на рассмотрение раньше кадра',
+      () {
+        expect(
+            isReadyForPatch(edit(photos: const ['new.jpg']), edit()), isFalse);
+        expect(isReadyForPatch(edit(deleted: const ['p-1']), edit()), isFalse);
+      },
+    );
+
+    test('отказ, другой режим или другой ключ — не готова', () {
+      expect(
+        isReadyForPatch(edit().markRejected(reason: 'нет прав'), edit()),
+        isFalse,
+      );
+      expect(
+        isReadyForPatch(edit().copyWith(photosOnly: true), edit()),
+        isFalse,
+      );
+      expect(
+        isReadyForPatch(edit().frozen(key: 'k-2', body: '{}'), edit()),
+        isFalse,
+      );
+      expect(isReadyForPatch(null, edit()), isFalse);
+    });
+  });
+
   group('поля уже на сервере', () {
     test('запись не меняли — снять', () {
       final outcome = afterSentUpdate(edit(), edit())!;

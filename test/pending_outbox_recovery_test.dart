@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/data/serial_lock.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/model/periodic_task_request.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
@@ -36,6 +37,47 @@ Scan _scan({
       ownerUuid: ownerUuid,
       ownerServer: ownerServer ?? API.baseUrl,
     );
+
+/// `stringBox`, который перед записью ключа выполняет [beforePut] — чтобы
+/// вклиниться ровно в ожидание записи таймстампа в очереди осмотров.
+class _HookedStrings implements Box<String> {
+  _HookedStrings(this._inner);
+
+  final Box<String> _inner;
+  Future<void> Function(dynamic key)? beforePut;
+
+  @override
+  Future<void> put(dynamic key, String value) async {
+    final hook = beforePut;
+    if (hook != null) await hook(key);
+    return _inner.put(key, value);
+  }
+
+  @override
+  Future<void> delete(dynamic key) => _inner.delete(key);
+
+  @override
+  Future<void> deleteAll(Iterable<dynamic> keys) => _inner.deleteAll(keys);
+
+  @override
+  bool containsKey(dynamic key) => _inner.containsKey(key);
+
+  @override
+  String? get(dynamic key, {String? defaultValue}) =>
+      _inner.get(key, defaultValue: defaultValue);
+
+  @override
+  Iterable<String> get values => _inner.values;
+
+  @override
+  Iterable<dynamic> get keys => _inner.keys;
+
+  @override
+  String? get path => _inner.path;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 PeriodicTaskRequest _problemReport({
   required String id,
@@ -267,4 +309,162 @@ void main() {
       expect(provider.myPendingUsageOnlyCount, 1);
     },
   );
+
+  test(
+    '«Сбросить осмотры» во время уточняющего запроса после 404 — осмотр не '
+    'возвращается в очередь',
+    () async {
+      final scan = _scan(taskUuid: 'task-withdrawn');
+      await provider.scanBox.put(scan.key(), scan);
+      server.listen((req) async {
+        await req.drain<void>();
+        if (req.method == 'GET') {
+          // Пока очередь уточняет статус снятой задачи, обходчик жмёт
+          // «Сбросить осмотры».
+          await provider.deleteMyScans();
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({
+              'uuid': 'task-withdrawn',
+              'result_status': 'missed',
+              'target_type': 'periodic',
+              'equipment_uuid': 'eq-1',
+              'photos': const [],
+              'comment': null,
+            }));
+          await req.response.close();
+          return;
+        }
+        req.response
+          ..statusCode = 404
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'detail': 'Inspection not found'}));
+        await req.response.close();
+      });
+
+      await provider.syncScans();
+
+      expect(provider.scanBox.isEmpty, isTrue);
+      expect(provider.scanPendingBox.isEmpty, isTrue);
+      expect(
+        provider.stringBox.containsKey('scan_pending_${scan.key()}'),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    '«Сбросить осмотры» во время записи таймстампа — осмотр не уходит',
+    () async {
+      final paths = <String>[];
+      server.listen((req) async {
+        await req.drain<void>();
+        paths.add(req.uri.path);
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+        await req.response.close();
+      });
+      final hooked = _HookedStrings(provider.stringBox);
+      final gated = DataProvider(
+        api: provider.api,
+        userBox: provider.userBox,
+        inventoryBox: provider.inventoryBox,
+        scanBox: provider.scanBox,
+        scanUsageBox: provider.scanUsageBox,
+        scanPendingBox: provider.scanPendingBox,
+        scanUsagePendingBox: provider.scanUsagePendingBox,
+        sessionBox: provider.sessionBox,
+        taskBox: provider.taskBox,
+        typicalProblemBox: provider.typicalProblemBox,
+        periodicityRuleBox: provider.periodicityRuleBox,
+        stringBox: hooked,
+        accountStateBox: provider.accountStateBox,
+        usageUnitBox: provider.usageUnitBox,
+        companyBox: provider.companyBox,
+        equipmentStateBox: provider.equipmentStateBox,
+        sparePartBox: provider.sparePartBox,
+        repairBox: provider.repairBox,
+        pendingRepairBox: provider.pendingRepairBox,
+        pendingRepairUpdateBox: provider.pendingRepairUpdateBox,
+        consumptionNormBox: provider.consumptionNormBox,
+        periodicTaskBox: provider.periodicTaskBox,
+        periodicTaskPendingBox: provider.periodicTaskPendingBox,
+      );
+      GlobalState.dataProvider = gated;
+      gated.startAccessSession();
+
+      final scan = _scan(taskUuid: 'task-reset-race');
+      await gated.scanBox.put(scan.key(), scan);
+      // Обходчик жмёт «Сбросить осмотры» ровно пока очередь пишет таймстамп:
+      // последняя проверка уже позади, перекладка в pending — впереди.
+      hooked.beforePut = (key) async {
+        if (key.toString().startsWith('scan_pending_')) {
+          hooked.beforePut = null;
+          await gated.deleteMyScans();
+        }
+      };
+
+      await gated.syncScans();
+
+      // Сброшенный осмотр не ушёл (не закрыл задачу, не списал ЗИП) и не
+      // воскрес ни в одной очереди.
+      expect(paths, isEmpty);
+      expect(gated.scanBox.isEmpty, isTrue);
+      expect(gated.scanPendingBox.isEmpty, isTrue);
+      expect(hooked.containsKey('scan_pending_${scan.key()}'), isFalse);
+    },
+  );
+
+  test(
+    '«Сбросить осмотры» одновременно с возвратом «в полёте» в очередь — '
+    'осмотр не воскресает (ревью 01.12.2026)',
+    () async {
+      final paths = <String>[];
+      server.listen((req) async {
+        await req.drain<void>();
+        paths.add(req.uri.path);
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+        await req.response.close();
+      });
+      final scan = _scan(taskUuid: 'task-reset-requeue');
+      await provider.scanPendingBox.put(scan.key(), scan);
+
+      // Сброс начат первым; повтор «в полёте» встаёт за ним, а не между
+      // очисткой основного бокса и «в полёте».
+      final reset = provider.deleteMyScans();
+      final requeue = provider.syncScansFresh(requeuePendingNow: true);
+      await Future.wait([reset, requeue]);
+
+      expect(paths, isEmpty);
+      expect(provider.scanBox.isEmpty, isTrue);
+      expect(provider.scanPendingBox.isEmpty, isTrue);
+    },
+  );
+
+  test('замок очереди выполняет действия строго по одному', () async {
+    final lock = SerialLock();
+    final log = <String>[];
+    Future<void> step(String name) => lock.run(() async {
+          log.add('$name+');
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+          log.add('$name-');
+        });
+
+    final failing = lock.run<void>(() async => throw StateError('сбой'));
+    await Future.wait([
+      step('a'),
+      step('b'),
+      failing.catchError((_) {}),
+    ]);
+    await step('c');
+
+    // Ошибка не держит замок, и действия не перемежаются.
+    expect(log, ['a+', 'a-', 'b+', 'b-', 'c+', 'c-']);
+  });
 }

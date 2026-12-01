@@ -25,6 +25,26 @@ bool isSameQueuedEdit(PendingRepairUpdate? stored, PendingRepairUpdate sent) =>
       submitForReview: sent.submitForReview,
     );
 
+/// Запись в боксе [stored] можно отправлять PATCH-ем, собранным для
+/// [current] (ревью 01.12.2026). Мало той же формы — запись должна совпадать
+/// целиком:
+/// - нет новых снимков и удалений: PATCH может перевести ремонт «На
+///   рассмотрение», и кадр, добавленный за время ожидания, сервер потом уже
+///   не примет — снимки уходят первыми, следующим проходом;
+/// - нет отказа и тот же режим `photosOnly`;
+/// - тот же ключ и то же тело запроса: иначе ушла бы другая версия правки.
+bool isReadyForPatch(
+  PendingRepairUpdate? stored,
+  PendingRepairUpdate current,
+) =>
+    stored != null &&
+    isSameQueuedEdit(stored, current) &&
+    !stored.hasPhotoWork &&
+    !stored.isRejected &&
+    stored.photosOnly == current.photosOnly &&
+    stored.mutationKey == current.mutationKey &&
+    stored.requestBody == current.requestBody;
+
 /// Что сделать с записью, когда поля правки [sent] уже на сервере (успех или
 /// «уже дошло»). `null` — записи нет, делать нечего. `delete` — запись снять.
 /// Иначе `keep` — чем её заменить.

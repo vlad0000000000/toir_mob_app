@@ -22,6 +22,8 @@ PeriodicTaskRequest _request(String description) => PeriodicTaskRequest(
       params: const {'target_type': 'ad_hoc', 'priority': 'high'},
       photos: const [],
       eventId: 'ev-$description',
+      ownerUuid: testOwner,
+      ownerServer: testServer,
     );
 
 /// Кладёт заявки в бокс до создания провайдера — как после перезапуска.
@@ -42,6 +44,7 @@ void main() {
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('rejected_reports');
     Hive.init(dir.path);
+    await signInBeforeProvider();
   });
 
   tearDown(() async {

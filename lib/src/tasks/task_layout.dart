@@ -8,10 +8,11 @@ class TaskComponentKey {
     this.key,
     this.label, {
     required this.segments,
+    this.uuid,
   });
 
   /// UUID компонента (с префиксом `uuid:` при отсутствии пути) либо
-  /// нормализованный путь `path:Блок › Узел`.
+  /// путь `path:` + сегменты через [_keySeparator].
   final String key;
 
   /// Полный путь компонента: `Блок › Узел` (или пустая строка, если пути нет).
@@ -19,8 +20,19 @@ class TaskComponentKey {
 
   /// Сегменты пути от корневого блока к конечному узлу: `['Блок', 'Узел']`.
   final List<String> segments;
+
+  /// UUID компонента, если он известен.
+  final String? uuid;
 }
 
+/// Разделитель сегментов в ключах узлов дерева. Не « › »: имя компонента
+/// само может содержать этот символ, и ключи разных путей совпали бы.
+const String _keySeparator = '\u001F';
+
+String _pathKeyOf(List<String> segments) =>
+    'path:${segments.join(_keySeparator)}';
+
+/// Сегменты подписи старого кэша, где сегментов от сервера нет.
 List<String> _splitPathSegments(String label) => [
       for (final part in label.split(kComponentPathSeparator))
         if (part.trim().isNotEmpty) part.trim(),
@@ -29,9 +41,10 @@ List<String> _splitPathSegments(String label) => [
 /// Компонент задачи для раскладки; `null` — задача на всё оборудование.
 ///
 /// Источник — тот же, что у подписи задачи ([Task.nodeLabel]):
-/// - есть непустой `targetComponentUuid` — задача на компонент (если путь
-///   известен, раскладывается по сегментам `' › '`, иначе попадает в корневую
-///   секцию без названия, но не уезжает наверх к задачам на всё оборудование);
+/// - есть непустой `targetComponentUuid` — задача на компонент. Дерево — по
+///   сегментам пути от сервера ([Task.targetPathSegments], ревью 01.12.2026:
+///   подпись по « › » резать нельзя, имя может содержать этот символ). Пути
+///   нет — корневая секция без названия, но не верх экрана;
 /// - цель известна и это всё оборудование (`''`) — верх экрана (`null`);
 /// - цели нет вовсе (старый сервер, кэш прошлой версии) — по подписи
 ///   [Task.nodeLabel]: есть — дерево по её сегментам, нет — всё оборудование.
@@ -39,25 +52,29 @@ TaskComponentKey? taskComponentOf(Task task) {
   final uuid = task.targetComponentUuid;
   final label = task.nodeLabel;
   if (uuid != null && uuid.isNotEmpty) {
-    final segments =
-        label == null ? const <String>[] : _splitPathSegments(label);
+    final fromServer = [
+      for (final segment in task.targetPathSegments ?? const <String>[])
+        if (segment.trim().isNotEmpty) segment.trim(),
+    ];
+    final segments = fromServer.isNotEmpty
+        ? fromServer
+        : (label == null ? const <String>[] : _splitPathSegments(label));
     if (segments.isNotEmpty) {
-      final normalized = segments.join(kComponentPathSeparator);
       return TaskComponentKey(
-        'path:$normalized',
-        normalized,
+        _pathKeyOf(segments),
+        segments.join(kComponentPathSeparator),
         segments: segments,
+        uuid: uuid,
       );
     }
-    return TaskComponentKey('uuid:$uuid', '', segments: const ['']);
+    return TaskComponentKey('uuid:$uuid', '', segments: const [''], uuid: uuid);
   }
   if (uuid == '' || label == null) return null;
   final segments = _splitPathSegments(label);
   if (segments.isEmpty) return null;
-  final normalized = segments.join(kComponentPathSeparator);
   return TaskComponentKey(
-    'path:$normalized',
-    normalized,
+    _pathKeyOf(segments),
+    segments.join(kComponentPathSeparator),
     segments: segments,
   );
 }
@@ -168,6 +185,21 @@ TaskLayout buildTaskLayout(
   final top = <String, List<Task>>{};
   final roots = <String, _MutableComponentNode>{};
 
+  // Разные компоненты с одинаковым путём (два блока «Привод» с разными
+  // кодами) — разные секции, а не одна (ревью 01.12.2026). Остальным ключ —
+  // путь: родительский блок у узла известен только по имени, и так задачи
+  // блока и его узлов сходятся в одну ветку.
+  final uuidsByPath = <String, Set<String>>{};
+  for (final task in tasks) {
+    if (groupNameOf(task).isEmpty) continue;
+    final component = taskComponentOf(task);
+    final uuid = component?.uuid;
+    if (component == null || uuid == null || component.label.isEmpty) {
+      continue;
+    }
+    (uuidsByPath[component.key] ??= {}).add(uuid);
+  }
+
   for (final task in tasks) {
     final group = groupNameOf(task);
     if (group.isEmpty) continue;
@@ -185,12 +217,36 @@ TaskLayout buildTaskLayout(
       continue;
     }
 
+    final ambiguous = (uuidsByPath[component.key]?.length ?? 0) > 1;
+    // Родительский блок известен только по имени. Если блоков с таким путём
+    // несколько (два «Привода»), к какому из них относится узел — не
+    // сказать: показываем его отдельной секцией с полным путём, а не в
+    // третьем, ложном «Приводе» (ревью 01.12.2026).
+    final ancestorAmbiguous = [
+      for (var i = 1; i < component.segments.length; i++)
+        component.segments.sublist(0, i),
+    ].any((prefix) => (uuidsByPath[_pathKeyOf(prefix)]?.length ?? 0) > 1);
+    if (ancestorAmbiguous) {
+      final nodeKey = ambiguous
+          ? '${component.key}#full#${component.uuid}'
+          : '${component.key}#full';
+      final node = roots.putIfAbsent(
+        nodeKey,
+        () => _MutableComponentNode(nodeKey, component.label),
+      );
+      (node.groups[group] ??= []).add(task);
+      continue;
+    }
     var level = roots;
     final prefix = <String>[];
     late _MutableComponentNode current;
-    for (final segment in component.segments) {
+    for (var i = 0; i < component.segments.length; i++) {
+      final segment = component.segments[i];
       prefix.add(segment);
-      final nodeKey = 'path:${prefix.join(kComponentPathSeparator)}';
+      final isLeaf = i == component.segments.length - 1;
+      final nodeKey = isLeaf && ambiguous
+          ? '${_pathKeyOf(prefix)}#${component.uuid}'
+          : _pathKeyOf(prefix);
       current = level.putIfAbsent(
         nodeKey,
         () => _MutableComponentNode(nodeKey, segment),

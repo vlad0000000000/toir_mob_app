@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -25,6 +26,76 @@ InventoryRecord _equipment(String uuid) => InventoryRecord(
       typeModel: null,
       serialNumber: null,
     );
+
+/// Hive, у которого первое обычное открытие боксов [failOnce] падает (как на
+/// нечитаемом файле), а временные копии для [noSpace] не создаются (как без
+/// места). Остальное — настоящий Hive.
+class _FlakyHive implements HiveInterface {
+  _FlakyHive({required this.failOnce, required this.noSpace});
+
+  final Set<String> failOnce;
+  final Set<String> noSpace;
+
+  @override
+  Future<Box<E>> openBox<E>(
+    String name, {
+    HiveCipher? encryptionCipher,
+    KeyComparator? keyComparator,
+    CompactionStrategy? compactionStrategy,
+    bool crashRecovery = true,
+    String? path,
+    Uint8List? bytes,
+    String? collection,
+    @Deprecated('Use encryptionCipher instead') List<int>? encryptionKey,
+  }) {
+    if (bytes == null && failOnce.remove(name)) {
+      throw const FormatException('нечитаемый файл');
+    }
+    if (noSpace.contains(name)) {
+      throw const FileSystemException('No space left on device');
+    }
+    return Hive.openBox<E>(
+      name,
+      path: path,
+      crashRecovery: crashRecovery,
+      bytes: bytes,
+    );
+  }
+
+  @override
+  Future<LazyBox<E>> openLazyBox<E>(
+    String name, {
+    HiveCipher? encryptionCipher,
+    KeyComparator? keyComparator,
+    CompactionStrategy? compactionStrategy,
+    bool crashRecovery = true,
+    String? path,
+    String? collection,
+    @Deprecated('Use encryptionCipher instead') List<int>? encryptionKey,
+  }) =>
+      Hive.openLazyBox<E>(name, path: path, crashRecovery: crashRecovery);
+
+  @override
+  bool isBoxOpen(String name) => Hive.isBoxOpen(name);
+
+  @override
+  LazyBox<E> lazyBox<E>(String name) => Hive.lazyBox<E>(name);
+
+  @override
+  Box<E> box<E>(String name) => Hive.box<E>(name);
+
+  @override
+  Future<bool> boxExists(String name, {String? path}) =>
+      Hive.boxExists(name, path: path);
+
+  @override
+  Future<void> deleteBoxFromDisk(String name, {String? path}) =>
+      Hive.deleteBoxFromDisk(name, path: path);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
+}
 
 void main() {
   late Directory dir;
@@ -63,6 +134,38 @@ void main() {
   });
 
   group('AccountDataStore', () {
+    test(
+      'бокс отметок открыт в памяти — файл справочника не переписывается '
+      '(ревью 01.12.2026)',
+      () async {
+        final seedStore = AccountDataStore(dir.path);
+        final seeded = await seedStore.open('scope-a');
+        await seeded.inventory.put('eq-1', _equipment('eq-1'));
+        await seeded.state.put('equipment_cursor', '2026-11-30T00:00:00Z');
+        await seeded.close();
+        final file =
+            File('${seedStore.folderOf('scope-a')}/inventory_scope-a.hive');
+        final before = await file.readAsBytes();
+
+        // Бокс отметок не открылся и переписать его негде — он в памяти.
+        // Справочник оборудования тоже не открылся с первого раза.
+        final hive = _FlakyHive(
+          failOnce: {'account_state_scope-a', 'inventory_scope-a'},
+          noSpace: {'account_state_scope-a__restore'},
+        );
+        final boxes =
+            await AccountDataStore(dir.path, hive: hive).open('scope-a');
+
+        expect(boxes.inventory.keys, ['eq-1']);
+        expect(boxes.recovered, contains('inventory'));
+        // Справочник открыт в памяти: запись в него файл не меняет, и
+        // следующий запуск снова не поверит ему без полного прохода.
+        await boxes.inventory.put('eq-2', _equipment('eq-2'));
+        expect(await file.readAsBytes(), before);
+        await boxes.close();
+      },
+    );
+
     test('боксы учётки — в своей папке и с ключом учётки в имени', () async {
       final store = AccountDataStore(dir.path);
       final boxes = await store.open('scope-a');
@@ -150,9 +253,11 @@ void main() {
       'давние учётки удаляются, текущая и недавние — нет',
       () async {
         final strings = await Hive.openBox<String>('strings');
-        final store = AccountDataStore(dir.path);
+        // Папки учёток — от прошлых запусков: открытые в этой сессии очистка
+        // не трогает, поэтому создаём их отдельным хранилищем.
+        final previousSession = AccountDataStore(dir.path);
         for (final scope in ['old', 'recent', 'active', 'unknown']) {
-          await (await store.open(scope)).close();
+          await (await previousSession.open(scope)).close();
         }
         final now = DateTime.utc(2026, 11, 30);
         String ago(int days) =>
@@ -161,6 +266,7 @@ void main() {
         await strings.put(accountSeenKey('recent'), ago(29));
         await strings.put(accountSeenKey('active'), ago(90));
 
+        final store = AccountDataStore(dir.path);
         final removed = await store.purgeStale(
           stringBox: strings,
           activeScope: 'active',
@@ -239,7 +345,14 @@ void main() {
       await provider.ensureAccountScope('user-a');
       expect(provider.hasAccountData, isFalse);
 
+      // Дата общего прохода пишется и тогда, когда загрузка оборудования
+      // упала, — по ней плашку не снимаем (ревью 01.12.2026).
       await provider.saveLastSyncDate();
+      expect(provider.hasAccountData, isFalse);
+
+      // Полный проход справочника записан целиком — данные есть, даже если
+      // справочник честно пуст.
+      await provider.markEquipmentFullResyncDone();
       expect(provider.hasAccountData, isTrue);
 
       // Другая учётка, ни разу не синхронизированная здесь, — снова пусто.
@@ -247,7 +360,7 @@ void main() {
       expect(provider.hasAccountData, isFalse);
     });
 
-    test('неизвестный uuid — данные не переключаются', () async {
+    test('ни uuid, ни логина — данные не переключаются', () async {
       final provider = await testDataProvider();
       GlobalState.dataProvider = provider;
       await provider.ensureAccountScope('user-a');
@@ -257,5 +370,43 @@ void main() {
       expect(await provider.ensureAccountScope(null), isFalse);
       expect(provider.activeAccountScope, scope);
     });
+
+    test(
+      'офлайн-вход без uuid после другого обходчика — свои пустые данные, '
+      'чужие осмотры не видны и не сбрасываются',
+      () async {
+        final provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+        await provider.ensureAccountScope('user-a');
+        await provider.inventoryBox.put('eq-a', _equipment('eq-a'));
+        provider.updateInventoryRecords();
+        final scanA = Scan(
+          resultStatus: 'closed',
+          equipmentUuid: 'eq-a',
+          ownerUuid: 'user-a',
+          ownerServer: API.baseUrl,
+        );
+        await provider.scanBox.put(scanA.key(), scanA);
+        final scopeA = provider.activeAccountScope;
+
+        // Б входит без сети по записи прошлой версии — uuid неизвестен.
+        expect(
+          await provider.ensureAccountScope('', username: 'old-walker'),
+          isTrue,
+        );
+        expect(provider.activeAccountScope, isNot(scopeA));
+        expect(provider.inventoryRecords, isEmpty);
+        // Запись А с владельцем — не его: не видна и не сбрасывается.
+        expect(provider.isMine(scanA), isFalse);
+        await provider.deleteMyScans();
+        expect(provider.scanBox.containsKey(scanA.key()), isTrue);
+
+        // Перезапуск откроет его же папку, а не данные А.
+        expect(
+          AccountDataStore.storedScope(provider.stringBox, API.baseUrl),
+          provider.activeAccountScope,
+        );
+      },
+    );
   });
 }

@@ -211,6 +211,50 @@ void main() {
       expect(provider.isMaintenanceTask(restoredAdhoc), isFalse);
     });
 
+    test(
+      'явное is_maintenance: false сильнее заголовка — и после перезапуска',
+      () async {
+        // Обычная задача, в названии которой есть «Техническое
+        // обслуживание»: сервер сказал «не ТО» — ждать наработку ей незачем
+        // (ревью 01.12.2026).
+        final task = Task.fromJson(_renamedMaintenanceTaskJson(
+          uuid: 'task-titled',
+          title: 'Техническое обслуживание: осмотр кожуха',
+          isMaintenance: false,
+        ));
+        expect(provider.isMaintenanceTask(task), isFalse);
+
+        await provider.taskBox.put(task.uuid, task);
+        await Hive.close();
+        provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+
+        expect(provider.isMaintenanceTask(provider.taskBox.get(task.uuid)),
+            isFalse);
+      },
+    );
+
+    test('без поля is_maintenance — прежний разбор по заголовку', () async {
+      final json = _renamedMaintenanceTaskJson(
+        uuid: 'task-old-server',
+        title: 'Техническое обслуживание насоса',
+      );
+      (json['periodic_task'] as Map).remove('is_maintenance');
+      final task = Task.fromJson(json);
+      expect(task.periodicTask?.maintenanceKnown, isFalse);
+      expect(provider.isMaintenanceTask(task), isTrue);
+
+      await provider.taskBox.put(task.uuid, task);
+      await Hive.close();
+      provider = await testDataProvider();
+      GlobalState.dataProvider = provider;
+
+      final restored = provider.taskBox.get(task.uuid)!;
+      // В кэш не записалось ложное «нет»: признак по-прежнему неизвестен.
+      expect(restored.periodicTask?.maintenanceKnown, isFalse);
+      expect(provider.isMaintenanceTask(restored), isTrue);
+    });
+
     test('совместимо с кэшем 1.0.61 и форматом без isMaintenance', () async {
       final legacyByTitle = Task.fromJson(_renamedMaintenanceTaskJson(
         uuid: 'task-legacy-1061',

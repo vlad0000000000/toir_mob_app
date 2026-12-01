@@ -566,6 +566,8 @@ class RepairCardStrings {
   static const String saved = 'Изменения сохранены';
   static const String queuedSubmit =
       'Нет связи. Отправим на рассмотрение, когда она появится';
+  static const String queuedSubmitAfterPhotos =
+      'Снимки ещё отправляются. На рассмотрение отправим сразу после них';
   static const String queuedSave =
       'Нет связи. Изменения сохранены на устройстве';
   static const String claimNeedsConnection =
