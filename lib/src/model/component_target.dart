@@ -15,11 +15,17 @@ class ComponentTarget {
   final String? componentUuid;
   final List<String> path;
 
+  /// Коды компонентов для каждого сегмента [path] (`target.path_codes`,
+  /// например `['ПРВ-01', null]`). Пустой список — сервер ещё не присылает
+  /// коды; UI тогда показывает блоки и узлы без суффикса `· КОД`.
+  final List<String?> pathCodes;
+
   const ComponentTarget({
     required this.kind,
     this.equipmentUuid,
     this.componentUuid,
     this.path = const [],
+    this.pathCodes = const [],
   });
 
   /// Привязана ли цель к конкретному компоненту (а не ко всему оборудованию).
@@ -43,11 +49,24 @@ class ComponentTarget {
     final equipmentUuid = raw['equipment_uuid'] as String?;
     final componentUuid = raw['component_uuid'] as String?;
     final rawPath = raw['path'];
-    final path = <String>[
-      if (rawPath is List)
-        for (final segment in rawPath)
-          if (segment is String && segment.trim().isNotEmpty) segment.trim(),
-    ];
+    final rawPathCodes = raw['path_codes'];
+    final path = <String>[];
+    final pathCodes = <String?>[];
+    if (rawPath is List) {
+      for (var i = 0; i < rawPath.length; i++) {
+        final segment = rawPath[i];
+        if (segment is! String || segment.trim().isEmpty) continue;
+        path.add(segment.trim());
+        if (rawPathCodes is List && i < rawPathCodes.length) {
+          final rawCode = rawPathCodes[i];
+          pathCodes.add(
+            rawCode is String && rawCode.trim().isNotEmpty
+                ? rawCode.trim()
+                : null,
+          );
+        }
+      }
+    }
     return ComponentTarget(
       kind: kind,
       equipmentUuid: equipmentUuid,
@@ -55,6 +74,7 @@ class ComponentTarget {
           ? componentUuid
           : null,
       path: path,
+      pathCodes: pathCodes.any((code) => code != null) ? pathCodes : const [],
     );
   }
 }

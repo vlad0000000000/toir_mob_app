@@ -243,13 +243,12 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
       body = ListView.separated(
         padding: const EdgeInsets.fromLTRB(
           AppConstants.spacingMD,
-          AppConstants.spacingSM,
+          12,
           AppConstants.spacingMD,
           AppConstants.spacingMD,
         ),
         itemCount: items.length,
-        separatorBuilder: (_, __) =>
-            const SizedBox(height: AppConstants.spacingSM),
+        separatorBuilder: (_, __) => const SizedBox(height: 10),
         itemBuilder: (context, index) {
           final equipment = items[index];
           return _EquipmentTile(
@@ -297,12 +296,11 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
       body: Column(
         children: [
           Padding(
-            // Отступы — как у строки поиска с фильтром в справочнике ЗИП.
             padding: const EdgeInsets.fromLTRB(
               AppConstants.spacingMD,
+              12,
               AppConstants.spacingMD,
-              AppConstants.spacingMD,
-              AppConstants.spacingSM,
+              AppConstants.spacingXS,
             ),
             child: SearchFilterBar(
               controller: _searchController,
@@ -633,7 +631,7 @@ class _EquipmentTile extends StatelessWidget {
                   size: 24,
                 ),
               ),
-              const SizedBox(width: AppConstants.spacingMD),
+              const SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -641,15 +639,21 @@ class _EquipmentTile extends StatelessWidget {
                   children: [
                     Text(
                       equipment.name,
-                      style: tt.titleMedium,
+                      style: tt.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        height: 1.25,
+                      ),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                     if (subtitle != null) ...[
-                      const SizedBox(height: 2),
+                      const SizedBox(height: 3),
                       Text(
                         subtitle,
                         style: tt.bodySmall?.copyWith(
+                          fontSize: 12.5,
+                          fontWeight:
+                              hasTasks ? FontWeight.w500 : FontWeight.w400,
                           color: hasTasks ? cs.primary : cs.onSurfaceVariant,
                         ),
                         // «Оборудование удалено · N задач» в одну строку
@@ -661,12 +665,12 @@ class _EquipmentTile extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(width: AppConstants.spacingSM),
+              const SizedBox(width: 12),
               if (hasTasks)
                 Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
+                    horizontal: 9,
+                    vertical: 3,
                   ),
                   constraints:
                       const BoxConstraints(minWidth: 28, minHeight: 24),

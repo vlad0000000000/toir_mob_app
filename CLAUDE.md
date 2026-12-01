@@ -58,7 +58,7 @@ flutter test        # baseline: green, 892 tests in 75 files
 flutter run -d <device>
 ```
 
-`flutter test` is green and must stay green — 75 suites under `test/`, covering
+`flutter test` is green and must stay green — 76 suites under `test/`, covering
 the symmetry of the `Repair`, `PendingRepair` and `Scan` Hive adapters, how the
 inspection and repair outboxes classify a failure (retry, reject, or treat as
 already delivered), spare-part consumption and write-off, the insufficient-stock

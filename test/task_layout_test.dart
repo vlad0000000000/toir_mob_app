@@ -482,31 +482,38 @@ void main() {
 
         // Сверху — только «Ежедневно» (задача на всё оборудование).
         // Назначенная задача на Узел 1 НЕ попала наверх.
+        expect(find.text('НА ВСЁ ОБОРУДОВАНИЕ'), findsOneWidget);
         expect(find.text('Ежедневно'), findsOneWidget);
         expect(find.text('Назначенные задачи'), findsNothing);
-        expect(find.text('По компонентам'), findsOneWidget);
+        expect(find.text('ПО БЛОКАМ'), findsOneWidget);
         expect(find.text('Привод'), findsOneWidget);
         expect(find.text('Узел 1'), findsNothing);
         expect(find.text('Узел 2'), findsNothing);
 
-        // Открываем блок «Привод» — появляются «Узел 1» и «Узел 2».
+        // Открываем блок «Привод» — переходим в вид блока с секцией «ПО УЗЛАМ».
         await tester.tap(find.text('Привод'));
         await tester.pumpAndSettle();
+        expect(find.text('ПО УЗЛАМ'), findsOneWidget);
         expect(find.text('Узел 1'), findsOneWidget);
         expect(find.text('Узел 2'), findsOneWidget);
         expect(find.text('Проверить натяжение ремня'), findsNothing);
         expect(find.text('Смазка подшипника'), findsNothing);
 
-        // Открываем «Узел 1» — видны его группа периодичности и сама задача.
+        // Открываем «Узел 1» -> вложенный аккордеон «Назначенные задачи» -> задача.
         await tester.tap(find.text('Узел 1'));
         await tester.pumpAndSettle();
         expect(find.text('Назначенные задачи'), findsOneWidget);
+        expect(find.text('Проверить натяжение ремня'), findsNothing);
+        await tester.tap(find.text('Назначенные задачи'));
+        await tester.pumpAndSettle();
         expect(find.text('Проверить натяжение ремня'), findsOneWidget);
 
-        // Открываем «Узел 2» — видны «Еженедельно» и «Смазка подшипника».
+        // Открываем «Узел 2» -> вложенный аккордеон «Еженедельно» -> задача.
         await tester.tap(find.text('Узел 2'));
         await tester.pumpAndSettle();
         expect(find.text('Еженедельно'), findsOneWidget);
+        await tester.tap(find.text('Еженедельно'));
+        await tester.pumpAndSettle();
         expect(find.text('Смазка подшипника'), findsOneWidget);
 
         // Проверяем, что вёрстка не даёт overflow на 360px.

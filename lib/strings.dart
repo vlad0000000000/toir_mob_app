@@ -1485,6 +1485,13 @@ class TaskFilterStrings {
   TaskFilterStrings._();
 
   static const String searchHint = 'Название задачи или компонент';
+  static const String blockSearchHint = 'Поиск задачи или узла';
+  static const String labelScope = 'Показывать';
+  static const String scopeAll = 'Все';
+  static const String scopeWholeEquipment = 'На всё оборудование';
+  static const String scopeByBlocks = 'По блокам';
+  static const String scopeWholeBlock = 'На весь блок';
+  static const String scopeByNodes = 'По узлам';
   static const String labelPeriodicity = 'Периодичность';
 
   /// Чип всех групп ППР: «ППР · Октябрьский ППР» и прочих.
@@ -1497,15 +1504,40 @@ class TaskFilterStrings {
   static const String nothingFoundHint =
       'По этому оборудованию нет задач по вашему запросу. Измените запрос '
       'или сбросьте фильтры.';
+  static const String blockNothingFoundHint =
+      'По этому блоку нет задач по вашему запросу. Измените запрос '
+      'или сбросьте фильтры.';
 
-  /// Заголовок над секциями компонентов на экране задач оборудования.
-  static const String componentsHeader = 'По компонентам';
+  /// Заголовки секций на экране задач оборудования (макет 2) и экране блока
+  /// (макет 3).
+  static const String wholeEquipmentHeader = 'НА ВСЁ ОБОРУДОВАНИЕ';
+  static const String blocksHeader = 'ПО БЛОКАМ';
+  static const String wholeBlockHeader = 'НА ВЕСЬ БЛОК';
+  static const String nodesHeader = 'ПО УЗЛАМ';
 
   /// Секция компонента, у задач которого нет подписи пути.
   static const String componentUnnamed = 'Компонент';
 
   /// Группа назначенных задач (`result_status == 'open'`).
   static const String assignedGroup = 'Назначенные задачи';
+}
+
+/// Строки страничной карточки задачи и просмотра фото (макеты 4 и 5).
+class TaskCardStrings {
+  TaskCardStrings._();
+
+  static const String titleLabel = 'НАЗВАНИЕ';
+  static const String descriptionLabel = 'ОПИСАНИЕ';
+  static const String deadlineLabel = 'Срок до';
+  static const String lastRunLabel = 'Прошлый осмотр';
+  static const String periodicityLabel = 'Периодичность';
+  static const String locationLabel = 'Расположение';
+  static const String normLabel = 'НОРМА РАСХОДА ЗИП';
+  static const String photosLabel = 'ФОТО';
+  static const String photoViewerTitle = 'Фото';
+  static const String close = 'Закрыть';
+  static const String back = 'Вернуться назад';
+  static const String photoLoadFailed = 'Не удалось загрузить фото';
 }
 
 /// Взятые задачи по оборудованию, удалённому в вебе (`isTaskEquipmentShown`).
@@ -1579,6 +1611,7 @@ class ReworkStrings {
   static const String reasonLabel = 'Причина возврата';
   static const String reasonEmpty = 'Проверяющий не указал причину';
 
+  static const String returnedByLabel = 'Кто вернул';
   static String returnedBy(String name) => 'Вернул: $name';
 
   /// Заголовок блока на экране скана.

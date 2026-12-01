@@ -70,6 +70,11 @@ class Task {
   /// `null` — сегментов нет (кэш прошлой версии): тогда — по подписи.
   final List<String>? targetPathSegments;
 
+  /// Коды компонентов для сегментов [targetPathSegments] (`target.path_codes`,
+  /// например `['ПРВ-01', null]`). `null` — сервер ещё не присылает коды или
+  /// запись из кэша прошлой версии.
+  final List<String?>? targetPathCodes;
+
   Task({
     required this.uuid,
     required this.resultStatus,
@@ -88,6 +93,7 @@ class Task {
     this.targetPath,
     this.targetComponentUuid,
     this.targetPathSegments,
+    this.targetPathCodes,
   });
 
   /// Цель задачи из ответа сервера: снимок экземпляра важнее шаблона, как и
@@ -112,6 +118,14 @@ class Task {
   static List<String>? _targetPathSegmentsOf(ComponentTarget? target) {
     if (target == null) return null;
     return target.isComponent ? List.unmodifiable(target.path) : const [];
+  }
+
+  /// [targetPathCodes] из ответа сервера: `null`, если кодов не было.
+  static List<String?>? _targetPathCodesOf(ComponentTarget? target) {
+    if (target == null || !target.isComponent || target.pathCodes.isEmpty) {
+      return null;
+    }
+    return List.unmodifiable(target.pathCodes);
   }
 
   /// Подпись целевого узла/компонента для показа и поиска: приоритет у
@@ -199,6 +213,9 @@ class Task {
         _effectiveTargetOf(target, json['periodic_task']),
       ),
       targetPathSegments: _targetPathSegmentsOf(
+        _effectiveTargetOf(target, json['periodic_task']),
+      ),
+      targetPathCodes: _targetPathCodesOf(
         _effectiveTargetOf(target, json['periodic_task']),
       ),
     );
@@ -303,6 +320,13 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       targetPathSegments = null;
     }
+    // Коды сегментов пути компонента — в самом конце, через try/catch.
+    List<String?>? targetPathCodes;
+    try {
+      targetPathCodes = (reader.read() as List?)?.cast<String?>();
+    } catch (_) {
+      targetPathCodes = null;
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -321,6 +345,7 @@ class TaskAdapter extends TypeAdapter<Task> {
       targetPath: targetPath,
       targetComponentUuid: targetComponentUuid,
       targetPathSegments: targetPathSegments,
+      targetPathCodes: targetPathCodes,
     );
   }
 
@@ -358,5 +383,6 @@ class TaskAdapter extends TypeAdapter<Task> {
     );
     writer.write(obj.targetComponentUuid);
     writer.write(obj.targetPathSegments);
+    writer.write(obj.targetPathCodes);
   }
 }

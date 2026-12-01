@@ -8,6 +8,7 @@ class TaskComponentKey {
     this.key,
     this.label, {
     required this.segments,
+    this.codes = const [],
     this.uuid,
   });
 
@@ -20,6 +21,10 @@ class TaskComponentKey {
 
   /// Сегменты пути от корневого блока к конечному узлу: `['Блок', 'Узел']`.
   final List<String> segments;
+
+  /// Коды компонентов для каждого сегмента [segments] (`['ПРВ-01', null]`).
+  /// Пустой список, если сервер ещё не прислал `target.path_codes`.
+  final List<String?> codes;
 
   /// UUID компонента, если он известен.
   final String? uuid;
@@ -51,6 +56,7 @@ List<String> _splitPathSegments(String label) => [
 TaskComponentKey? taskComponentOf(Task task) {
   final uuid = task.targetComponentUuid;
   final label = task.nodeLabel;
+  final codes = task.targetPathCodes ?? const <String?>[];
   if (uuid != null && uuid.isNotEmpty) {
     final fromServer = [
       for (final segment in task.targetPathSegments ?? const <String>[])
@@ -64,10 +70,17 @@ TaskComponentKey? taskComponentOf(Task task) {
         _pathKeyOf(segments),
         segments.join(kComponentPathSeparator),
         segments: segments,
+        codes: codes,
         uuid: uuid,
       );
     }
-    return TaskComponentKey('uuid:$uuid', '', segments: const [''], uuid: uuid);
+    return TaskComponentKey(
+      'uuid:$uuid',
+      '',
+      segments: const [''],
+      codes: codes,
+      uuid: uuid,
+    );
   }
   if (uuid == '' || label == null) return null;
   final segments = _splitPathSegments(label);
@@ -76,6 +89,7 @@ TaskComponentKey? taskComponentOf(Task task) {
     _pathKeyOf(segments),
     segments.join(kComponentPathSeparator),
     segments: segments,
+    codes: codes,
   );
 }
 
@@ -89,6 +103,7 @@ class ComponentSection {
     this.key,
     this.label,
     this.checklists, {
+    this.code,
     this.children = const [],
     this.isExpanded = false,
   });
@@ -98,6 +113,10 @@ class ComponentSection {
 
   /// Название этого уровня дерева (`'Привод'` или `'Узел 1'`).
   final String label;
+
+  /// Инвентарный/структурный код компонента (например, `'ПРВ-01'`), если его
+  /// прислал сервер в `target.path_codes`.
+  final String? code;
 
   /// Группы задач по периодичности, привязанные непосредственно к этому
   /// компоненту.
@@ -151,10 +170,11 @@ class TaskLayout {
 }
 
 class _MutableComponentNode {
-  _MutableComponentNode(this.key, this.label);
+  _MutableComponentNode(this.key, this.label, {this.code});
 
   final String key;
   final String label;
+  String? code;
   final Map<String, List<Task>> groups = {};
   final Map<String, _MutableComponentNode> children = {};
 }
@@ -242,6 +262,9 @@ TaskLayout buildTaskLayout(
     late _MutableComponentNode current;
     for (var i = 0; i < component.segments.length; i++) {
       final segment = component.segments[i];
+      final rawCode = i < component.codes.length ? component.codes[i] : null;
+      final segCode =
+          rawCode != null && rawCode.trim().isNotEmpty ? rawCode.trim() : null;
       prefix.add(segment);
       final isLeaf = i == component.segments.length - 1;
       final nodeKey = isLeaf && ambiguous
@@ -249,8 +272,9 @@ TaskLayout buildTaskLayout(
           : _pathKeyOf(prefix);
       current = level.putIfAbsent(
         nodeKey,
-        () => _MutableComponentNode(nodeKey, segment),
+        () => _MutableComponentNode(nodeKey, segment, code: segCode),
       );
+      current.code ??= segCode;
       level = current.children;
     }
     (current.groups[group] ??= []).add(task);
@@ -274,6 +298,7 @@ TaskLayout buildTaskLayout(
           node.key,
           node.label,
           checklistsOf(node.groups),
+          code: node.code,
           children: buildSections(node.children),
         ),
     ];

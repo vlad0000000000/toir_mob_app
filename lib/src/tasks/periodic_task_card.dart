@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+
+import '../../src/model/component_target.dart';
 import '../../src/model/periodic_task_models.dart';
 import '../../src/model/spare_part_usage.dart';
 import '../../src/model/task.dart';
@@ -6,195 +9,1059 @@ import '../../src/model/task_access.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
-import '../widgets/app_bottom_sheet.dart';
+import '../notifications/notification_formatters.dart';
 import '../widgets/spare_part_consumption.dart';
+import 'task_components.dart';
 import 'task_deadline.dart';
+import 'task_layout.dart';
 
-/// Карточка периодической задачи (узел, описание, норма расхода, фото) — общая
-/// для списка задач оборудования и для списка задач ППР.
+/// Страничная карточка периодической задачи (макеты 4 и 5) — общая для
+/// экранов задач оборудования, экрана блока и списка задач ППР.
 ///
-/// [usage] — блок расхода ЗИП из осмотра, а не из самой периодической задачи:
-/// план приходит в `spare_part_usage` вместе с осмотром и уже разобран в
-/// `Task`. Берём его оттуда, а не тащим норму в [PeriodicTask], — иначе
-/// пришлось бы менять её Hive-адаптер и хранить одно и то же дважды.
-/// `null` или пустой план — раздела нормы в карточке нет.
-///
-/// [rework] — доступ задачи, возвращённой на доработку (`TaskAccess.returned`):
-/// причина возврата и кто вернул показываются блоком сразу под заголовком.
-/// В списке задач их больше нет — там задача и так в группе «На доработку»,
-/// а длинная причина раздувала строку.
-///
-/// [task] — выданный экземпляр: срок есть у него, а не у шаблона [pt]. Строка
-/// «Срок» стоит сразу под названием (замечание 14, 09.11.2026); в списке её
-/// больше нет, см. `TaskDeadlineLine`.
+/// Открывается как один `ModalBottomSheet` с двумя внутренними страницами:
+/// - Страница 0 (макет 4): название, описание, блок возврата на доработку
+///   (если задача возвращена), карточка ключевых фактов (срок до, прошлый
+///   осмотр, периодичность, расположение с иерархией компонента), норма
+///   расхода ЗИП и превью фото.
+/// - Страница 1 (макет 5): просмотр фото в том же bottom sheet — без
+///   открытия второго окна, со свайпом, зумом, лентой миниатюр и кнопкой
+///   «Вернуться назад», перерисовывающей лист обратно на карточку задачи.
 void showPeriodicTaskCard(
   BuildContext context,
   PeriodicTask pt, {
   SparePartUsage? usage,
   TaskAccess? rework,
   Task? task,
+  Widget Function(BuildContext context, String url, BoxFit fit)? imageBuilder,
 }) {
-  final tt = Theme.of(context).textTheme;
-  final now = DateTime.now();
-  final deadline = task == null ? null : taskDeadlineValue(task, now);
-  final overdue = task?.isOverdueAt(now) ?? false;
-  // Приоритет — у замороженного снимка выданного осмотра (`task.targetPath`):
-  // если на момент выдачи было «Всё оборудование», узел не показываем даже
-  // при наличии старого `pt.node`. Без `task` откатываемся на `pt.node`.
-  final nodeLabel = task != null
-      ? task.nodeLabel
-      : (pt.node?.trim().isNotEmpty == true ? pt.node!.trim() : null);
-  showModalBottomSheet(
+  final cs = Theme.of(context).colorScheme;
+  showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    showDragHandle: true,
-    // Высота — по содержимому: раньше лист всегда открывался на 60% экрана, и
-    // у короткой задачи снизу оставалась пустота. Длинное — описание, норма,
-    // фото — упирается в 90% экрана и прокручивается.
-    builder: (context) => ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.9,
-      ),
-      child: SingleChildScrollView(
-        // Снизу — ещё и системная полоса жестов, чтобы «Закрыть» не уходила
-        // под неё, когда лист стоит вплотную к краю экрана.
-        padding: EdgeInsets.fromLTRB(
-          AppConstants.spacingMD,
-          0,
-          AppConstants.spacingMD,
-          AppConstants.spacingMD + MediaQuery.viewPaddingOf(context).bottom,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              pt.title,
-              style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            if (deadline != null) ...[
-              const SizedBox(height: 8),
-              _buildDetailRow(
-                context,
-                TaskDeadlineStrings.cardLabel,
-                deadline,
-                // Просроченный — красным и жирным, как было в списке.
-                valueStyle: overdue
-                    ? tt.bodyMedium?.copyWith(
-                        color: Theme.of(context).colorScheme.error,
-                        fontWeight: FontWeight.w600,
-                      )
-                    : null,
-              ),
-            ],
-            if (rework != null && rework.returned) ...[
-              const SizedBox(height: AppConstants.spacingMD),
-              _ReworkBlock(access: rework),
-            ],
-            if (nodeLabel != null) ...[
-              const SizedBox(height: 8),
-              _buildDetailRow(context, 'Компонент:', nodeLabel),
-            ],
-            if (pt.description != null && pt.description!.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              _buildDetailRow(context, 'Описание:', pt.description!),
-            ],
-            const SizedBox(height: 8),
-            // Норма расхода — до фото: это такая же текстовая справка о задаче,
-            // как узел и описание, и читают её чаще, чем смотрят снимки.
-            if (usage != null && usage.hasPlan) ...[
-              const SizedBox(height: 12),
-              _buildSectionLabel(context, 'НОРМА РАСХОДА ЗИП'),
-              const SizedBox(height: 8),
-              for (final item in usage.planned) _buildNormRow(context, item),
-            ],
-            if (pt.photos.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              _buildSectionLabel(context, 'ФОТО'),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: pt.photos
-                    .map(
-                      (photo) => InkWell(
-                        onTap: () {
-                          showAppModalSheet(
-                            context,
-                            isDismissible: true,
-                            enableDrag: true,
-                            child: SafeArea(
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: AppConstants.spacingMD,
-                                  vertical: AppConstants.spacingSM,
-                                ),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Expanded(
-                                      child: ClipRRect(
-                                        borderRadius: BorderRadius.circular(
-                                            AppConstants.radiusMD),
-                                        child: Image.network(
-                                          photo.url,
-                                          fit: BoxFit.contain,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(
-                                        height: AppConstants.spacingSM),
-                                    SizedBox(
-                                      width: double.infinity,
-                                      height: 48,
-                                      child: FilledButton.tonal(
-                                        onPressed: () =>
-                                            Navigator.of(context).pop(),
-                                        child: const Text('Закрыть'),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                        child: ClipRRect(
-                          borderRadius:
-                              BorderRadius.circular(AppConstants.radiusSM),
-                          child: SizedBox(
-                            width: 64,
-                            height: 64,
-                            child: Image.network(
-                              photo.url,
-                              fit: BoxFit.cover,
-                            ),
-                          ),
-                        ),
-                      ),
-                    )
-                    .toList(),
-              ),
-            ],
-            const SizedBox(height: AppConstants.spacingLG),
-            SizedBox(
-              width: double.infinity,
-              height: 48,
-              child: FilledButton.tonal(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('Закрыть'),
-              ),
-            ),
-          ],
-        ),
-      ),
+    useSafeArea: true,
+    showDragHandle: false,
+    backgroundColor: cs.surface,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+    ),
+    builder: (_) => _PeriodicTaskSheet(
+      pt: pt,
+      usage: usage,
+      rework: rework,
+      task: task,
+      imageBuilder: imageBuilder,
     ),
   );
 }
 
-/// Блок «Возвращено на доработку»: причина и кто вернул. Оранжевый, как
-/// группа «На доработку» в списке, — чтобы с первого взгляда было видно, что
-/// это не описание задачи, а замечание проверяющего.
+class _PeriodicTaskSheet extends StatefulWidget {
+  final PeriodicTask pt;
+  final SparePartUsage? usage;
+  final TaskAccess? rework;
+  final Task? task;
+  final Widget Function(BuildContext context, String url, BoxFit fit)?
+      imageBuilder;
+
+  const _PeriodicTaskSheet({
+    required this.pt,
+    this.usage,
+    this.rework,
+    this.task,
+    this.imageBuilder,
+  });
+
+  @override
+  State<_PeriodicTaskSheet> createState() => _PeriodicTaskSheetState();
+}
+
+class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
+  /// `null` — страница карточки задачи (макет 4).
+  /// `0..N-1` — страница просмотра фото (макет 5).
+  int? _viewingPhotoIndex;
+  PageController? _pageController;
+
+  late final List<PeriodicTaskPhoto> _photos = _sortedPhotos(widget.pt.photos);
+
+  static List<PeriodicTaskPhoto> _sortedPhotos(List<PeriodicTaskPhoto> source) {
+    if (source.length <= 1) return source;
+    final copy = List<PeriodicTaskPhoto>.from(source);
+    copy.sort((a, b) => a.order.compareTo(b.order));
+    return copy;
+  }
+
+  @override
+  void dispose() {
+    _pageController?.dispose();
+    super.dispose();
+  }
+
+  void _openPhoto(int index) {
+    _pageController?.dispose();
+    _pageController = PageController(initialPage: index);
+    setState(() => _viewingPhotoIndex = index);
+  }
+
+  void _closePhoto() {
+    final oldController = _pageController;
+    _pageController = null;
+    setState(() => _viewingPhotoIndex = null);
+    oldController?.dispose();
+  }
+
+  void _jumpToPhoto(int index) {
+    if (_viewingPhotoIndex == index) return;
+    setState(() => _viewingPhotoIndex = index);
+    _pageController?.animateToPage(
+      index,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  List<String> _componentSegments() {
+    final task = widget.task;
+    if (task != null) {
+      final comp = taskComponentOf(task);
+      if (comp == null) return const [];
+      return [
+        for (final seg in comp.segments)
+          if (seg.trim().isNotEmpty) seg.trim(),
+      ];
+    }
+    final raw = widget.pt.node?.trim() ?? '';
+    if (raw.isEmpty) return const [];
+    return [
+      for (final seg in raw.split(kComponentPathSeparator))
+        if (seg.trim().isNotEmpty) seg.trim(),
+    ];
+  }
+
+  Widget _buildImage(BuildContext context, String url, BoxFit fit,
+      {bool compact = false}) {
+    if (widget.imageBuilder != null) {
+      return widget.imageBuilder!(context, url, fit);
+    }
+    final cs = Theme.of(context).colorScheme;
+    return Image.network(
+      url,
+      fit: fit,
+      loadingBuilder: (context, child, progress) {
+        if (progress == null) return child;
+        return Center(
+          child: SizedBox(
+            width: compact ? 18 : 28,
+            height: compact ? 18 : 28,
+            child: CircularProgressIndicator(
+              strokeWidth: compact ? 2 : 3,
+              color: cs.primary,
+            ),
+          ),
+        );
+      },
+      errorBuilder: (context, _, __) => Center(
+        child: compact
+            ? Icon(
+                Icons.broken_image_outlined,
+                size: 20,
+                color: cs.onSurfaceVariant,
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.broken_image_outlined,
+                    size: 36,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    TaskCardStrings.photoLoadFailed,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _buildDragHandle(BuildContext context) {
+    final isLight = Theme.of(context).brightness == Brightness.light;
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 10, bottom: 12),
+      child: Center(
+        child: Container(
+          width: 36,
+          height: 4,
+          decoration: BoxDecoration(
+            color: isLight
+                ? const Color(0xFFD5CFC6)
+                : cs.onSurfaceVariant.withValues(alpha: 0.4),
+            borderRadius: BorderRadius.circular(AppConstants.radiusFull),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPrimaryAction(
+    BuildContext context, {
+    required String label,
+    required VoidCallback onPressed,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 12, 16, 16 + bottomInset),
+      child: SizedBox(
+        width: double.infinity,
+        height: 48,
+        child: FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: cs.primary,
+            foregroundColor: cs.onPrimary,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+            textStyle: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.1,
+            ),
+          ),
+          onPressed: onPressed,
+          child: Text(label),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDetailsPage(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final pt = widget.pt;
+    final task = widget.task;
+    final usage = widget.usage;
+    final rework = widget.rework;
+    final now = DateTime.now();
+
+    final deadline = task == null ? null : taskDeadlineValue(task, now);
+    final overdue = task?.isOverdueAt(now) ?? false;
+    final lastRun = pt.lastRunAt == null
+        ? null
+        : NotificationFormatters.formatDateTime(pt.lastRunAt!);
+    final description = pt.description?.trim() ?? '';
+    final periodicity = pt.periodicityRuleDisplay.trim();
+    final equipmentName = (task?.equipmentName?.trim().isNotEmpty == true)
+        ? task!.equipmentName!.trim()
+        : pt.equipment.name.trim();
+    final segments = _componentSegments();
+
+    return ConstrainedBox(
+      key: const ValueKey('task_sheet_details'),
+      constraints: BoxConstraints(
+        // Как на макетах 4 и 5 (`top: 168px` при высоте `844px`): сверху
+        // остаётся видимым контекст экрана за затемнением, карточка не
+        // растягивается вплотную к верхнему краю экрана.
+        maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildDragHandle(context),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _SheetSectionLabel(TaskCardStrings.titleLabel),
+                  const SizedBox(height: 5),
+                  Text(
+                    pt.title,
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                      color: cs.onSurface,
+                      height: 1.3,
+                      letterSpacing: -0.17,
+                    ),
+                  ),
+                  if (rework != null && rework.returned) ...[
+                    const SizedBox(height: 12),
+                    _ReworkBlock(access: rework),
+                  ],
+                  if (description.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    _SheetSectionLabel(TaskCardStrings.descriptionLabel),
+                    const SizedBox(height: 5),
+                    Text(
+                      description,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w400,
+                        color: cs.onSurface,
+                        height: 1.45,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  _KeyFactsCard(
+                    deadline: deadline,
+                    overdue: overdue,
+                    lastRun: lastRun,
+                    periodicity: periodicity,
+                    equipmentName: equipmentName,
+                    componentSegments: segments,
+                  ),
+                  if (usage != null && usage.hasPlan) ...[
+                    const SizedBox(height: 12),
+                    _SheetSectionLabel(TaskCardStrings.normLabel),
+                    const SizedBox(height: 8),
+                    for (var i = 0; i < usage.planned.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 8),
+                      _NormSparePartCard(item: usage.planned[i]),
+                    ],
+                  ],
+                  if (_photos.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    _SheetSectionLabel(TaskCardStrings.photosLabel),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (var i = 0; i < _photos.length; i++)
+                          _PhotoThumbTile(
+                            key: ValueKey('task_photo_thumb_$i'),
+                            onTap: () => _openPhoto(i),
+                            child: _buildImage(
+                              context,
+                              _photos[i].url,
+                              BoxFit.cover,
+                              compact: true,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          _buildPrimaryAction(
+            context,
+            label: TaskCardStrings.close,
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPhotoPage(BuildContext context, int activeIndex) {
+    final cs = Theme.of(context).colorScheme;
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final targetHeight = (screenHeight * 0.78).clamp(360.0, screenHeight * 0.78);
+    final safeIndex = activeIndex.clamp(0, _photos.length - 1);
+
+    return SizedBox(
+      key: const ValueKey('task_sheet_photo'),
+      height: targetHeight,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildDragHandle(context),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Row(
+              children: [
+                Text(
+                  TaskCardStrings.photoViewerTitle,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurface,
+                    letterSpacing: -0.16,
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  height: 22,
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHigh,
+                    borderRadius:
+                        BorderRadius.circular(AppConstants.radiusFull),
+                  ),
+                  child: Text(
+                    '${safeIndex + 1} / ${_photos.length}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+                  border: Border.all(color: cs.outlineVariant, width: 0.5),
+                ),
+                child: ClipRRect(
+                  borderRadius:
+                      BorderRadius.circular(AppConstants.radiusLG - 0.5),
+                  child: PageView.builder(
+                    controller: _pageController,
+                    itemCount: _photos.length,
+                    onPageChanged: (index) {
+                      setState(() => _viewingPhotoIndex = index);
+                    },
+                    itemBuilder: (context, index) => InteractiveViewer(
+                      minScale: 1.0,
+                      maxScale: 4.0,
+                      child: SizedBox.expand(
+                        child: _buildImage(
+                          context,
+                          _photos[index].url,
+                          BoxFit.contain,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (_photos.length > 1)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: Center(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < _photos.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 10),
+                        _PhotoStripThumb(
+                          key: ValueKey('photo_strip_thumb_$i'),
+                          active: i == safeIndex,
+                          onTap: () => _jumpToPhoto(i),
+                          child: _buildImage(
+                            context,
+                            _photos[i].url,
+                            BoxFit.cover,
+                            compact: true,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          _buildPrimaryAction(
+            context,
+            label: TaskCardStrings.back,
+            onPressed: _closePhoto,
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final photoIndex = _viewingPhotoIndex;
+    return PopScope(
+      canPop: photoIndex == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && photoIndex != null && mounted) {
+          _closePhoto();
+        }
+      },
+      child: photoIndex == null || _photos.isEmpty
+          ? _buildDetailsPage(context)
+          : _buildPhotoPage(context, photoIndex),
+    );
+  }
+}
+
+/// Подпись секции внутри карточки задачи (`НАЗВАНИЕ`, `ОПИСАНИЕ`,
+/// `НОРМА РАСХОДА ЗИП`, `ФОТО`).
+class _SheetSectionLabel extends StatelessWidget {
+  final String text;
+
+  const _SheetSectionLabel(this.text);
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Text(
+      text,
+      style: TextStyle(
+        fontSize: 11,
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0.66,
+        color: cs.onSurfaceVariant,
+        height: 1.2,
+      ),
+    );
+  }
+}
+
+/// Симметричная карточка ключевых фактов (макет 4):
+/// - Строка 1: «Срок до» | «Прошлый осмотр» (при отсутствии одного из полей
+///   оставшееся занимает всю ширину — вариант 4Б; без обоих строка скрыта);
+/// - Строка 2: «Периодичность»;
+/// - Строка 3: «Расположение» (оборудование + хлебные крошки компонента
+///   `□ Блок › ○ Узел`).
+class _KeyFactsCard extends StatelessWidget {
+  final String? deadline;
+  final bool overdue;
+  final String? lastRun;
+  final String periodicity;
+  final String equipmentName;
+  final List<String> componentSegments;
+
+  const _KeyFactsCard({
+    required this.deadline,
+    required this.overdue,
+    required this.lastRun,
+    required this.periodicity,
+    required this.equipmentName,
+    required this.componentSegments,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final rows = <Widget>[];
+
+    if (deadline != null && lastRun != null) {
+      rows.add(
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: _FactCell(
+                  label: TaskCardStrings.deadlineLabel,
+                  value: deadline!,
+                  valueStyle: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: overdue ? cs.error : cs.onSurface,
+                    height: 1.35,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              VerticalDivider(
+                width: 0.5,
+                thickness: 0.5,
+                color: cs.outlineVariant,
+              ),
+              Expanded(
+                child: _FactCell(
+                  label: TaskCardStrings.lastRunLabel,
+                  value: lastRun!,
+                  valueStyle: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: cs.onSurface,
+                    height: 1.35,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (periodicity.isNotEmpty) {
+        rows.add(
+          _FactCell(
+            label: TaskCardStrings.periodicityLabel,
+            value: periodicity,
+          ),
+        );
+      }
+    } else if (deadline != null) {
+      rows.add(
+        _FactCell(
+          label: TaskCardStrings.deadlineLabel,
+          value: deadline!,
+          valueStyle: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: overdue ? cs.error : cs.onSurface,
+            height: 1.35,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      );
+      if (periodicity.isNotEmpty) {
+        rows.add(
+          _FactCell(
+            label: TaskCardStrings.periodicityLabel,
+            value: periodicity,
+          ),
+        );
+      }
+    } else if (periodicity.isNotEmpty && lastRun != null) {
+      // Как на макете задачи доработки (без «Срок до»): «Периодичность» и
+      // «Прошлый осмотр» встают в одну симметричную двухколоночную строку.
+      rows.add(
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: _FactCell(
+                  label: TaskCardStrings.periodicityLabel,
+                  value: periodicity,
+                ),
+              ),
+              VerticalDivider(
+                width: 0.5,
+                thickness: 0.5,
+                color: cs.outlineVariant,
+              ),
+              Expanded(
+                child: _FactCell(
+                  label: TaskCardStrings.lastRunLabel,
+                  value: lastRun!,
+                  valueStyle: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: cs.onSurface,
+                    height: 1.35,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      if (lastRun != null) {
+        rows.add(
+          _FactCell(
+            label: TaskCardStrings.lastRunLabel,
+            value: lastRun!,
+            valueStyle: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+              color: cs.onSurface,
+              height: 1.35,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        );
+      }
+      if (periodicity.isNotEmpty) {
+        rows.add(
+          _FactCell(
+            label: TaskCardStrings.periodicityLabel,
+            value: periodicity,
+          ),
+        );
+      }
+    }
+
+    if (equipmentName.isNotEmpty || componentSegments.isNotEmpty) {
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                TaskCardStrings.locationLabel,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  color: cs.onSurfaceVariant,
+                  height: 1.25,
+                ),
+              ),
+              if (equipmentName.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  equipmentName,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                    height: 1.35,
+                  ),
+                ),
+              ],
+              if (componentSegments.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 5,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    for (var i = 0; i < componentSegments.length; i++) ...[
+                      if (i > 0)
+                        _PathChevron(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (i == 0)
+                            TaskComponentGlyph.block(
+                              size: 12,
+                              strokeWidth: 2.5,
+                              color: cs.onSurface,
+                            )
+                          else if (i == 1)
+                            TaskComponentGlyph.node(
+                              size: 11,
+                              strokeWidth: 2.5,
+                              color: cs.onSurface,
+                            )
+                          else
+                            TaskComponentGlyph.subnode(
+                              size: 10,
+                              strokeWidth: 2.6,
+                              color: Theme.of(context).brightness ==
+                                      Brightness.light
+                                  ? const Color(0xFF525252)
+                                  : cs.onSurface.withValues(alpha: 0.78),
+                            ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              componentSegments[i],
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: cs.onSurface,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (rows.isEmpty) return const SizedBox.shrink();
+
+    return Container(
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: cs.outlineVariant, width: 0.5),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(13.5),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var i = 0; i < rows.length; i++) ...[
+              if (i > 0)
+                Divider(height: 0.5, thickness: 0.5, color: cs.outlineVariant),
+              rows[i],
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PathChevron extends StatelessWidget {
+  final Color color;
+
+  const _PathChevron({required this.color});
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 11,
+      height: 11,
+      child: CustomPaint(
+        painter: _PathChevronPainter(color: color),
+      ),
+    );
+  }
+}
+
+class _PathChevronPainter extends CustomPainter {
+  final Color color;
+
+  const _PathChevronPainter({required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scale = size.width / 24.0;
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3.6 * scale
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
+    final path = Path()
+      ..moveTo(9 * scale, 5.5 * scale)
+      ..lineTo(15.5 * scale, 12 * scale)
+      ..lineTo(9 * scale, 18.5 * scale);
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(_PathChevronPainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+class _FactCell extends StatelessWidget {
+  final String label;
+  final String value;
+  final TextStyle? valueStyle;
+
+  const _FactCell({
+    required this.label,
+    required this.value,
+    this.valueStyle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: cs.onSurfaceVariant,
+              height: 1.25,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            value,
+            style: valueStyle ??
+                TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: cs.onSurface,
+                  height: 1.35,
+                ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Карточка позиции нормы расхода ЗИП (макет 4): белая подложка, иконка ЗИП
+/// в контейнере `38×38`, название и приглушённая read-only пилюля количества.
+class _NormSparePartCard extends StatelessWidget {
+  final SparePartUsageItem item;
+
+  const _NormSparePartCard({required this.item});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final quantity = formatConsumptionQuantity(item.quantity);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+        border: Border.all(color: cs.outlineVariant, width: 0.5),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(AppConstants.radiusSM),
+            ),
+            child: SvgPicture.asset(
+              'assets/images/spare_part.svg',
+              width: 20,
+              height: 20,
+              colorFilter:
+                  ColorFilter.mode(cs.onSurfaceVariant, BlendMode.srcIn),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              item.sparePartName,
+              style: TextStyle(
+                fontSize: 14.5,
+                fontWeight: FontWeight.w400,
+                color: cs.onSurface,
+                height: 1.3,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Opacity(
+            opacity: 0.6,
+            child: Container(
+              constraints: const BoxConstraints(minWidth: 54, minHeight: 36),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(AppConstants.radiusFull),
+                border: Border.all(color: cs.outlineVariant, width: 1),
+              ),
+              child: Text(
+                quantity,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurface,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Превью фото `64×64` на странице карточки задачи (макет 4).
+class _PhotoThumbTile extends StatelessWidget {
+  final VoidCallback onTap;
+  final Widget child;
+
+  const _PhotoThumbTile({
+    super.key,
+    required this.onTap,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 64,
+        height: 64,
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(AppConstants.radiusSM),
+          border: Border.all(color: cs.outlineVariant, width: 0.5),
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(AppConstants.radiusSM - 0.5),
+          child: child,
+        ),
+      ),
+    );
+  }
+}
+
+/// Миниатюра в нижней ленте переключения фото (макет 5).
+class _PhotoStripThumb extends StatelessWidget {
+  final bool active;
+  final VoidCallback onTap;
+  final Widget child;
+
+  const _PhotoStripThumb({
+    super.key,
+    required this.active,
+    required this.onTap,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    if (active) {
+      return GestureDetector(
+        onTap: onTap,
+        child: Container(
+          width: 58,
+          height: 58,
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(color: cs.primary, width: 2),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: child,
+          ),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onTap: onTap,
+      child: Opacity(
+        opacity: 0.6,
+        child: Container(
+          width: 54,
+          height: 54,
+          decoration: BoxDecoration(
+            color: cs.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(9),
+            border: Border.all(color: cs.outlineVariant, width: 0.5),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8.5),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Блок «Возвращено на доработку» (макет 6): тёплая персиковая карточка
+/// `#FDF1E8` с обводкой `#F3D1B8`, левой полосой `4px #EA580C`, причиной
+/// возврата и отдельным полем «КТО ВЕРНУЛ» под тонким разделителем.
 class _ReworkBlock extends StatelessWidget {
   final TaskAccess access;
 
@@ -203,111 +1070,110 @@ class _ReworkBlock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
+    final isLight = Theme.of(context).brightness == Brightness.light;
     final comment = access.returnComment?.trim() ?? '';
     final returnedBy = access.returnedBy?.trim() ?? '';
+
+    final bgColor =
+        isLight ? const Color(0xFFFDF1E8) : cs.warning.withValues(alpha: 0.14);
+    final borderColor =
+        isLight ? const Color(0xFFF3D1B8) : cs.warning.withValues(alpha: 0.35);
+    final dividerColor =
+        isLight ? const Color(0xFFF1D7C3) : cs.warning.withValues(alpha: 0.25);
+    final titleColor = isLight ? const Color(0xFFC2410C) : cs.warning;
+    final labelColor = isLight ? const Color(0xFF8A6A55) : cs.onSurfaceVariant;
+
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(AppConstants.spacingMD),
       decoration: BoxDecoration(
-        color: cs.warning.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+        color: bgColor,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor, width: 0.5),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Без значка, во всю ширину — как у всех плашек-подсказок; при
-          // крупном шрифте заголовок переносится.
-          Text(
-            ReworkStrings.sectionTitle,
-            style: tt.labelLarge?.copyWith(
-              color: cs.warning,
-              fontWeight: FontWeight.w700,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(13.5),
+        child: Stack(
+          children: [
+            const Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: 4,
+              child: ColoredBox(color: reworkGroupColor),
             ),
-          ),
-          const SizedBox(height: AppConstants.spacingSM),
-          Text(
-            ReworkStrings.reasonLabel.toUpperCase(),
-            style: tt.labelSmall?.copyWith(
-              color: cs.onSurfaceVariant,
-              letterSpacing: 0.4,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            comment.isEmpty ? ReworkStrings.reasonEmpty : comment,
-            style: tt.bodyMedium?.copyWith(
-              color: comment.isEmpty ? cs.onSurfaceVariant : cs.onSurface,
-            ),
-          ),
-          if (returnedBy.isNotEmpty) ...[
-            const SizedBox(height: AppConstants.spacingSM),
-            Text(
-              ReworkStrings.returnedBy(returnedBy),
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 13, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    ReworkStrings.sectionTitle,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: titleColor,
+                      height: 1.25,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    ReworkStrings.reasonLabel.toUpperCase(),
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.52,
+                      color: labelColor,
+                      height: 1.2,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    comment.isEmpty ? ReworkStrings.reasonEmpty : comment,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w400,
+                      height: 1.38,
+                      color: comment.isEmpty
+                          ? cs.onSurfaceVariant
+                          : cs.onSurface,
+                    ),
+                  ),
+                  if (returnedBy.isNotEmpty) ...[
+                    const SizedBox(height: 7),
+                    Divider(
+                      height: 0.5,
+                      thickness: 0.5,
+                      color: dividerColor,
+                    ),
+                    const SizedBox(height: 7),
+                    Text(
+                      ReworkStrings.returnedByLabel.toUpperCase(),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.52,
+                        color: labelColor,
+                        height: 1.2,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      returnedBy,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        height: 1.38,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ],
-        ],
+        ),
       ),
     );
   }
-}
-
-/// Подпись раздела карточки — «НОРМА РАСХОДА ЗИП», «ФОТО».
-Widget _buildSectionLabel(BuildContext context, String text) {
-  final tt = Theme.of(context).textTheme;
-  return Text(
-    text,
-    style: tt.labelSmall?.copyWith(
-      color: Theme.of(context).colorScheme.onSurfaceVariant,
-      letterSpacing: 0.6,
-      fontWeight: FontWeight.w600,
-    ),
-  );
-}
-
-/// Строка нормы: «Болт 6347-59 × 3». По левому краю, вровень с описанием и
-/// узлом — карточка вся набрана без отступов и маркеров.
-///
-/// Знак «×» — уже принятый в приложении разделитель для состава нормы, тот же
-/// что в `ConsumptionNorm.compositionSummary`. Единицу измерения не
-/// показываем: в составе плана сервер её не присылает, в админке её тоже нет,
-/// а тянуть ради неё каталог ЗИП на экран задач слишком дорого.
-Widget _buildNormRow(BuildContext context, SparePartUsageItem item) {
-  final tt = Theme.of(context).textTheme;
-  final quantity = formatConsumptionQuantity(item.quantity);
-  return Padding(
-    padding: const EdgeInsets.only(bottom: AppConstants.spacingXS),
-    child: Text(
-      '${item.sparePartName} × $quantity',
-      style: tt.bodyMedium,
-    ),
-  );
-}
-
-Widget _buildDetailRow(
-  BuildContext context,
-  String label,
-  String value, {
-  TextStyle? valueStyle,
-}) {
-  final cs = Theme.of(context).colorScheme;
-  final tt = Theme.of(context).textTheme;
-  return Padding(
-    padding: const EdgeInsets.only(bottom: 10),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label.replaceAll(':', '').toUpperCase(),
-          style: tt.labelSmall?.copyWith(
-            color: cs.onSurfaceVariant,
-            letterSpacing: 0.4,
-          ),
-        ),
-        const SizedBox(height: 2),
-        Text(value, style: valueStyle ?? tt.bodyMedium),
-      ],
-    ),
-  );
 }

@@ -48,7 +48,11 @@ void main() {
 
     expect(find.text(ReworkStrings.sectionTitle), findsOneWidget);
     expect(find.text('Не приложено фото'), findsOneWidget);
-    expect(find.text(ReworkStrings.returnedBy('Иванов И. И.')), findsOneWidget);
+    expect(
+      find.text(ReworkStrings.returnedByLabel.toUpperCase()),
+      findsOneWidget,
+    );
+    expect(find.text('Иванов И. И.'), findsOneWidget);
   });
 
   testWidgets('без причины — так и сказано', (tester) async {
