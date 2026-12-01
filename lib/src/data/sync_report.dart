@@ -14,8 +14,14 @@ class SyncReport {
   /// синхронизированы».
   final bool scansWereQueued;
 
-  /// Часть осмотров или наработки не ушла.
+  /// Часть осмотров или наработки не ушла по временной причине (связь, сбой
+  /// сервера, ждут повтора) — уйдут сами.
   final bool scansLeft;
+
+  /// Осмотры или показания наработки отклонены сервером — сами не уйдут,
+  /// обходчик разбирает их через полосу на главном экране (повторить или
+  /// удалить).
+  final bool scansRejected;
 
   /// Черновики или правки ремонтов ждут отправки: связи нет, сервер не
   /// ответил, ремонт ещё не начался — уйдут сами.
@@ -46,6 +52,7 @@ class SyncReport {
     this.noConnection = false,
     this.scansWereQueued = false,
     this.scansLeft = false,
+    this.scansRejected = false,
     this.repairsLeft = false,
     this.repairsRejected = false,
     this.problemReportsLeft = false,
@@ -92,6 +99,13 @@ class SyncReport {
             rejected: true,
             opensRepairs: true,
           ),
+        if (scansRejected)
+          const SyncTrouble(
+            title: DialogStrings.syncScansRejectedTitle,
+            body: DialogStrings.syncScansRejectedBody,
+            rejected: true,
+            opensScans: true,
+          ),
         if (repairsLeft)
           const SyncTrouble(
             title: DialogStrings.syncRepairsFailedTitle,
@@ -122,6 +136,9 @@ class SyncTrouble {
   /// Разбирается в «Ремонтах» — окно предлагает туда перейти.
   final bool opensRepairs;
 
+  /// Разбирается через экран/лист отклонённых осмотров или наработки.
+  final bool opensScans;
+
   /// Лечится обновлением — окно предлагает открыть RuStore.
   final bool opensStore;
 
@@ -134,6 +151,7 @@ class SyncTrouble {
     required this.body,
     this.rejected = false,
     this.opensRepairs = false,
+    this.opensScans = false,
     this.opensStore = false,
     this.isWorkBlocked = false,
   });

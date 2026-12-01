@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:provider/provider.dart';
 import '../../settings.dart';
+import '../../strings.dart';
 import '../../src/app_bar/app_bar.dart';
 import '../../src/data/data_provider.dart';
 import '../../src/onboarding/scanner_demo_modal.dart';
@@ -81,6 +82,34 @@ class _BarcodeScannerWithControllerState
 
   bool get _isOnboardingScanner =>
       Settings.onboardingInProgress && Settings.onboardingStep == 2;
+
+  /// Последний QR оборудования, которого нет в данных телефона, и когда о нём
+  /// сказали: `onDetect` зовётся на каждом кадре, и без паузы сообщение
+  /// повторялось бы десятки раз в секунду, пока код в объективе.
+  String? _unknownUuid;
+  DateTime? _unknownReportedAt;
+  static const Duration _unknownRepeatAfter = Duration(seconds: 4);
+
+  /// Раньше сканер на такой QR молчал, и выглядело это как «сканер сломался»
+  /// (прод, 30.11.2026): без связи у учётки не было справочника. Теперь
+  /// обходчик видит причину и что делать.
+  void _reportUnknownEquipment(String uuid) {
+    final now = DateTime.now();
+    final last = _unknownReportedAt;
+    if (_unknownUuid == uuid &&
+        last != null &&
+        now.difference(last) < _unknownRepeatAfter) {
+      return;
+    }
+    _unknownUuid = uuid;
+    _unknownReportedAt = now;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.clearSnackBars();
+    messenger.showSnackBar(const SnackBar(
+      content: Text(AccountDataStrings.unknownEquipment),
+      behavior: SnackBarBehavior.floating,
+    ));
+  }
 
   @override
   void initState() {
@@ -274,6 +303,9 @@ class _BarcodeScannerWithControllerState
                                 unawaited(_startCamera());
                                 return;
                               }
+                            }
+                            if (barcodeUUID.isNotEmpty) {
+                              _reportUnknownEquipment(barcodeUUID);
                             }
                           }
                         }

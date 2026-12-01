@@ -55,14 +55,14 @@ void main() {
       final provider = await testDataProvider();
       GlobalState.dataProvider = provider;
       for (final key in lookupEtagKeys) {
-        await provider.stringBox.put(key, '"etag"');
+        await provider.accountStateBox.put(key, '"etag"');
       }
       await provider.stringBox.put('themeId', 'fresh');
 
       await provider.clearCachedData();
 
       for (final key in lookupEtagKeys) {
-        expect(provider.stringBox.containsKey(key), isFalse, reason: key);
+        expect(provider.accountStateBox.containsKey(key), isFalse, reason: key);
       }
       // Настройки обходчика к аккаунту не относятся и остаются.
       expect(provider.stringBox.get('themeId'), 'fresh');

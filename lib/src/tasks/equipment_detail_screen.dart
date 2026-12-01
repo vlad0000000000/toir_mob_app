@@ -161,10 +161,14 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
   /// Варианты чипов — группы этого оборудования, в порядке экрана. Правила
   /// периодичности, которых у оборудования нет, не показываем: они всегда
   /// давали бы «Ничего не найдено».
-  Map<String, String> get _groupOptions => {
-        for (final checklist in equipment.layout.allChecklists)
-          _filterKeyOf(checklist.period): _filterKeyOf(checklist.period),
-      };
+  Map<String, String> get _groupOptions {
+    final keys = {
+      for (final checklist in equipment.layout.allChecklists)
+        _filterKeyOf(checklist.period),
+    }.toList()
+      ..sort(_compareGroups);
+    return {for (final key in keys) key: key};
+  }
 
   /// Задача подходит под запрос — по названию или узлу, без учёта регистра
   /// и «ё/е». [query] — уже из [normalizeSearchText].
@@ -215,29 +219,41 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     return result;
   }
 
-  /// Раскладка после поиска и фильтра: группы и секции компонентов — только
-  /// с найденными задачами, счётчики — по найденным, найденное раскрыто.
-  /// Одна функция и для экрана, и для «Показать N задач».
-  TaskLayout _filteredLayout(Set<String> groups, String query) {
-    final normalized = normalizeSearchText(query);
-    final layout = equipment.layout;
-    if (groups.isEmpty && normalized.isEmpty) return layout;
-    final sections = <ComponentSection>[];
-    for (final section in layout.components) {
+  /// Рекурсивно фильтрует дерево секций компонентов: остаются только ветки
+  /// с найденными задачами, все совпавшие уровни раскрываются.
+  List<ComponentSection> _filterSections(
+    List<ComponentSection> sections,
+    Set<String> groups,
+    String normalized,
+  ) {
+    final result = <ComponentSection>[];
+    for (final section in sections) {
       final checklists = _filterChecklists(
         section.checklists,
         groups,
         normalized,
         (_) => true,
       );
-      if (checklists.isEmpty) continue;
-      sections.add(ComponentSection(
+      final children = _filterSections(section.children, groups, normalized);
+      if (checklists.isEmpty && children.isEmpty) continue;
+      result.add(ComponentSection(
         section.key,
         section.label,
         checklists,
+        children: children,
         isExpanded: _filteredExpanded[_sectionExpandKey(section)] ?? true,
       ));
     }
+    return result;
+  }
+
+  /// Раскладка после поиска и фильтра: группы и дерево компонентов — только
+  /// с найденными задачами, счётчики — по найденным, найденное раскрыто.
+  /// Одна функция и для экрана, и для «Показать N задач».
+  TaskLayout _filteredLayout(Set<String> groups, String query) {
+    final normalized = normalizeSearchText(query);
+    final layout = equipment.layout;
+    if (groups.isEmpty && normalized.isEmpty) return layout;
     return TaskLayout(
       _filterChecklists(
         layout.top,
@@ -245,7 +261,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
         normalized,
         (checklist) => _filteredExpanded[checklist.period] ?? true,
       ),
-      sections,
+      _filterSections(layout.components, groups, normalized),
     );
   }
 
@@ -296,13 +312,6 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     return task.periodicTask!.periodicityRuleDisplay;
   }
 
-  /// Группы, которые остаются наверху целиком, а не делятся по компонентам:
-  /// это срочная или особая работа, её не прячут внутрь секций.
-  static bool _isCrossComponent(String group) =>
-      group == ReworkStrings.group ||
-      group == TaskFilterStrings.assignedGroup ||
-      group.startsWith(kPprGroupName);
-
   static int _compareGroups(String a, String b) {
     final byOrder = _periodOrder(a).compareTo(_periodOrder(b));
     if (byOrder != 0) return byOrder;
@@ -316,7 +325,6 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
       buildTaskLayout(
         tasks,
         groupNameOf: _groupNameOf,
-        isCrossComponent: _isCrossComponent,
         compareGroups: _compareGroups,
         compareTasks: compareTasksByDeadline,
       ),
@@ -394,11 +402,8 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
                 right: AppConstants.spacingMD,
                 bottom: AppConstants.spacingMD,
               ),
-              // Наверху задача без секции компонента — путь пишем у неё
-              // самой (доработка, ППР, назначенные бывают и на компоненте).
               children: [
-                for (final task in checklist.tasks)
-                  _buildTaskItem(task, showComponent: true),
+                for (final task in checklist.tasks) _buildTaskItem(task),
               ],
               onExpansionChanged: (expanded) {
                 setState(() {
@@ -417,69 +422,116 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     );
   }
 
-  /// Секция компонента: раскрывается одним нажатием, внутри — группы по
-  /// периодичности заголовками, без второго уровня раскрытия (решение
-  /// 30.11.2026: «не делать, чтобы много кликать»).
-  Widget _buildComponentSection(ComponentSection section, bool filtering) {
+  /// Секция компонента в дереве: корневые компоненты — карточками, вложенные
+  /// узлы — компактными секциями внутри родителя. Внутри каждого уровня:
+  /// прямые задачи этого компонента по периодичности и дочерние компоненты,
+  /// на которых есть задачи.
+  Widget _buildComponentSection(
+    ComponentSection section,
+    bool filtering, {
+    int depth = 0,
+  }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final label = section.label.isEmpty
         ? TaskFilterStrings.componentUnnamed
         : section.label;
-    return Card(
-      margin: const EdgeInsets.symmetric(
-          horizontal: AppConstants.spacingMD,
-          vertical: AppConstants.spacingSM / 2 + 2),
-      clipBehavior: Clip.antiAlias,
-      child: ExpansionTile(
-        key: ValueKey('component:${section.key}|$filtering'),
-        initiallyExpanded: section.isExpanded,
-        shape: const Border(),
-        collapsedShape: const Border(),
-        tilePadding:
-            const EdgeInsets.symmetric(horizontal: AppConstants.spacingMD),
-        leading: Icon(Icons.account_tree_outlined, color: cs.primary),
-        title: Row(
-          children: [
-            Expanded(
-              child: Text(
-                label,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+    final isRoot = depth == 0;
+    final hasChildren = section.children.isNotEmpty;
+
+    final tile = ExpansionTile(
+      key: ValueKey('component:${section.key}|$filtering'),
+      initiallyExpanded: section.isExpanded,
+      shape: const Border(),
+      collapsedShape: const Border(),
+      tilePadding: EdgeInsets.symmetric(
+        horizontal:
+            isRoot ? AppConstants.spacingMD : AppConstants.spacingMD - 4,
+      ),
+      leading: Icon(
+        isRoot || hasChildren
+            ? Icons.account_tree_outlined
+            : Icons.subdirectory_arrow_right_rounded,
+        size: isRoot ? 22 : 18,
+        color: isRoot || hasChildren ? cs.primary : cs.onSurfaceVariant,
+      ),
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: (isRoot ? tt.titleMedium : tt.titleSmall)?.copyWith(
+                fontWeight: FontWeight.w700,
               ),
             ),
-            const SizedBox(width: AppConstants.spacingSM),
-            _countChip(section.taskCount),
-          ],
-        ),
-        trailing: AnimatedRotation(
-          turns: section.isExpanded ? 0.5 : 0,
-          duration: const Duration(milliseconds: 180),
-          child: const Icon(Icons.expand_more_rounded),
-        ),
-        childrenPadding: const EdgeInsets.only(
-          left: AppConstants.spacingMD,
-          right: AppConstants.spacingMD,
-          bottom: AppConstants.spacingMD,
-        ),
-        children: [
-          for (final checklist in section.checklists) ...[
-            _PeriodHeader(
-              period: checklist.period,
-              count: checklist.tasks.length,
-            ),
-            ...checklist.tasks.map(_buildTaskItem),
-          ],
+          ),
+          const SizedBox(width: AppConstants.spacingSM),
+          _countChip(section.taskCount),
         ],
-        onExpansionChanged: (expanded) {
-          setState(() {
-            section.isExpanded = expanded;
-            if (filtering) {
-              _filteredExpanded[_sectionExpandKey(section)] = expanded;
-            }
-          });
-        },
+      ),
+      trailing: AnimatedRotation(
+        turns: section.isExpanded ? 0.5 : 0,
+        duration: const Duration(milliseconds: 180),
+        child: const Icon(Icons.expand_more_rounded),
+      ),
+      childrenPadding: isRoot
+          ? const EdgeInsets.only(
+              left: AppConstants.spacingMD,
+              right: AppConstants.spacingMD,
+              bottom: AppConstants.spacingMD,
+            )
+          : const EdgeInsets.only(
+              left: AppConstants.spacingSM + 4,
+              right: AppConstants.spacingSM + 4,
+              bottom: AppConstants.spacingSM + 4,
+            ),
+      children: [
+        for (final checklist in section.checklists) ...[
+          _PeriodHeader(
+            period: checklist.period,
+            count: checklist.tasks.length,
+          ),
+          ...checklist.tasks.map(_buildTaskItem),
+        ],
+        for (final child in section.children)
+          _buildComponentSection(child, filtering, depth: depth + 1),
+      ],
+      onExpansionChanged: (expanded) {
+        setState(() {
+          section.isExpanded = expanded;
+          if (filtering) {
+            _filteredExpanded[_sectionExpandKey(section)] = expanded;
+          }
+        });
+      },
+    );
+
+    if (isRoot) {
+      return Card(
+        margin: const EdgeInsets.symmetric(
+          horizontal: AppConstants.spacingMD,
+          vertical: AppConstants.spacingSM / 2 + 2,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: tile,
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(top: AppConstants.spacingSM),
+      child: Material(
+        color: cs.surfaceContainerLowest,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+          side: BorderSide(
+            color: cs.outlineVariant.withValues(alpha: 0.7),
+            width: 0.8,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: tile,
       ),
     );
   }
@@ -635,16 +687,13 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     );
   }
 
-  /// [showComponent] — подписать путь компонента под названием: задача лежит
-  /// не в секции своего компонента, а в группе верха.
-  Widget _buildTaskItem(Task task, {bool showComponent = false}) {
+  Widget _buildTaskItem(Task task) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final isSelected =
         _isSelectionMode && _selectionController.selectedTasks.contains(task);
 
     final scopeLabel = GlobalState.dataProvider.taskScopeLabelFor(task);
-    final componentLabel = showComponent ? task.nodeLabel : null;
     final title = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -656,15 +705,6 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
             color: cs.onSurface,
           ),
         ),
-        if (componentLabel != null) ...[
-          const SizedBox(height: 2),
-          Text(
-            componentLabel,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-          ),
-        ],
         if (scopeLabel != null) ...[
           const SizedBox(height: 2),
           Text(

@@ -78,6 +78,22 @@ class GlobalState {
   //   return false;
   // }
 
+  /// Форматирует счётчик очереди для экрана «Информация»: если есть записи
+  /// в повторе (`inFlight`) или отклонённые сервером (`rejected`), добавляет
+  /// точную расшифровку в скобках.
+  static String formatQueueSummary(
+    int total, {
+    int inFlight = 0,
+    int rejected = 0,
+  }) {
+    final details = <String>[
+      if (inFlight > 0) 'ждут повтора: $inFlight',
+      if (rejected > 0) 'отклонено сервером: $rejected',
+    ];
+    if (details.isEmpty) return '$total';
+    return '$total (${details.join(', ')})';
+  }
+
   static Future<String> buildInfo() async {
     PackageInfo packageInfo = await PackageInfo.fromPlatform();
 
@@ -92,8 +108,16 @@ class GlobalState {
     }
     // Только записи вошедшего обходчика: очереди другого аккаунта на этом
     // телефоне ему не принадлежат (п. 1.5 отчёта).
-    String pendingScans = dataProvider.myQueuedScansCount.toString();
-    String pendingUsageUpdates = dataProvider.myQueuedUsageCount.toString();
+    String pendingScans = formatQueueSummary(
+      dataProvider.myQueuedScansCount,
+      inFlight: dataProvider.myInFlightScansCount,
+      rejected: dataProvider.rejectedScans.length,
+    );
+    String pendingUsageUpdates = formatQueueSummary(
+      dataProvider.myQueuedUsageCount,
+      inFlight: dataProvider.myInFlightUsageCount,
+      rejected: dataProvider.rejectedUsage.length,
+    );
     // String problems = dataProvider.typicalProblemBox.length.toString();
     String inventory = dataProvider.inventoryRecords.length.toString();
 
@@ -107,9 +131,16 @@ class GlobalState {
     // Ремонты: черновики создания и неотправленные правки. Очередь работает в
     // фоне, поэтому «Сервис» — единственное место, где видно её состояние
     // целиком, включая истёкший токен.
-    String pendingRepairs = dataProvider.pendingRepairs.length.toString();
-    String pendingRepairEdits =
-        dataProvider.myQueuedRepairEditsCount.toString();
+    final drafts = dataProvider.pendingRepairs;
+    final edits = dataProvider.myPendingRepairUpdates;
+    String pendingRepairs = formatQueueSummary(
+      drafts.length,
+      rejected: drafts.where((d) => d.isRejected).length,
+    );
+    String pendingRepairEdits = formatQueueSummary(
+      edits.length,
+      rejected: edits.where((e) => e.isRejected).length,
+    );
     // Заявки «Проблема»: ждущие отправки (вместе с «в полёте») и отклонённые
     // отдельно — отклонённые сами не уйдут, и по этой строке видно, что
     // застряло именно у сервера.

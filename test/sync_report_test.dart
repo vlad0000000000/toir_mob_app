@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/data/sync_report.dart';
 import 'package:qr_scan_industry/src/notifications/max_future_days.dart';
 import 'package:qr_scan_industry/strings.dart';
@@ -82,6 +83,47 @@ void main() {
 
       expect(troubles.single.rejected, isFalse);
       expect(troubles.single.body, DialogStrings.syncProblemReportsFailedBody);
+    });
+
+    test('отклонённые осмотры идут отдельной бедой с opensScans и выше временных',
+        () {
+      const report = SyncReport(
+        scansWereQueued: true,
+        scansRejected: true,
+        scansLeft: true,
+        repairsRejected: true,
+        repairsLeft: true,
+      );
+
+      final troubles = report.troubles;
+      expect(troubles.map((t) => t.title), [
+        DialogStrings.syncRepairsRejectedTitle,
+        DialogStrings.syncScansRejectedTitle,
+        DialogStrings.syncRepairsFailedTitle,
+        DialogStrings.syncScansFailedTitle,
+      ]);
+      expect(troubles[1].rejected, isTrue);
+      expect(troubles[1].opensScans, isTrue);
+      expect(troubles[3].rejected, isFalse);
+      expect(troubles[3].opensScans, isFalse);
+    });
+
+    test('formatQueueSummary показывает расшифровку только при ненулевых деталях',
+        () {
+      expect(GlobalState.formatQueueSummary(0), '0');
+      expect(GlobalState.formatQueueSummary(2), '2');
+      expect(
+        GlobalState.formatQueueSummary(1, inFlight: 1),
+        '1 (ждут повтора: 1)',
+      );
+      expect(
+        GlobalState.formatQueueSummary(2, rejected: 1),
+        '2 (отклонено сервером: 1)',
+      );
+      expect(
+        GlobalState.formatQueueSummary(3, inFlight: 1, rejected: 2),
+        '3 (ждут повтора: 1, отклонено сервером: 2)',
+      );
     });
   });
 

@@ -65,7 +65,7 @@ import '../../src/widgets/session_expired_strip.dart';
 import 'global_state.dart';
 import 'src/app_lifecycle/app_lifecycle.dart';
 import 'src/data/access_session.dart';
-import 'src/data/cache_box_opener.dart';
+import 'src/data/account_data_store.dart';
 import 'src/data/data_provider.dart';
 import 'src/data/hive_storage_location.dart';
 import 'src/data/session_server.dart';
@@ -77,29 +77,6 @@ import 'src/http/token_refresher.dart';
 import 'src/login/sign_out.dart';
 import 'src/model/session.dart';
 import 'src/model/user.dart';
-
-/// Справочники, в которых при открытии не хватило записей (выброшены
-/// нечитаемые или бокс пересоздан): их следующая синхронизация должна быть
-/// полной ([DataProvider.resyncRecoveredCacheBoxes]).
-final Set<String> _recoveredCacheBoxes = {};
-
-/// Открывает бокс-кэш, а если он не читается — сохраняет читаемые записи
-/// ([openCacheBox]).
-///
-/// Без этого `main()` на нечитаемом боксе никогда не завершился бы:
-/// приложение навсегда осталось бы на заставке, и починить это можно было
-/// бы только переустановкой — то есть потеряв заодно неотправленные осмотры.
-/// Так и вышло, когда в адаптер вложенного `PeriodicTask` дописали поле.
-///
-/// Годится **только** для боксов, содержимое которых целиком приходит с
-/// сервера. Очереди отправки (`scans`, `pending_*`) и данные входа
-/// открываются обычным `Hive.openBox` — молча выбросить неотправленное
-/// нельзя, такой сбой обязан быть заметным.
-Future<Box<T>> _openCacheBox<T>(String name) async {
-  final result = await openCacheBox<T>(name);
-  if (result.lostRecords) _recoveredCacheBoxes.add(name);
-  return result.box;
-}
 
 Future<void> main() async {
   if (kReleaseMode) {
@@ -180,42 +157,66 @@ Future<void> main() async {
   Hive.registerAdapter(PendingRepairAdapter());
   Hive.registerAdapter(PendingRepairUpdateAdapter());
 
+  // Справочники и задачи — свои у каждой учётки (решение 30.11.2026,
+  // [AccountDataStore]). Сначала общие настройки: по их отметкам видно, чьи
+  // данные открывать.
+  final stringBox = await Hive.openBox<String>('strings');
+  final accountStore = AccountDataStore.besides(stringBox);
+  // Общие справочники прошлой версии — в папку учётки, чьи они были, до
+  // открытия: обновление не должно стоить обходчику ни синхронизации, ни
+  // справочников без связи.
+  try {
+    await accountStore.migrateLegacy(
+      stringBox: stringBox,
+      serverFallback: API.baseUrl,
+      accountKeys: DataProvider.accountStateKeys,
+    );
+  } catch (error) {
+    // Перенос не удался — стартуем на пустой папке учётки: справочники
+    // нальёт синхронизация, а запуск не должен зависеть от переноса.
+    debugPrint('[Accounts] перенос общих справочников не удался: $error');
+  }
+  final accountScope = AccountDataStore.storedScope(stringBox, API.baseUrl);
+  final account = await accountStore.open(accountScope);
+
   var dataProvider = DataProvider(
       api: API(),
       userBox: await Hive.openBox<User>('users'),
-      inventoryBox: await _openCacheBox<InventoryRecord>('inventory'),
+      inventoryBox: account.inventory,
       scanBox: await Hive.openBox<Scan>('scans'),
       scanUsageBox: await Hive.openBox<UsageUpdate>('usage_scans'),
       scanPendingBox: await Hive.openBox<Scan>('pending_scans'),
       scanUsagePendingBox:
           await Hive.openBox<UsageUpdate>('pending_usage_scans'),
-      sessionBox: await _openCacheBox<Session>('sessions'),
-      usageUnitBox: await _openCacheBox<UsageUnit>('usage_units'),
-      typicalProblemBox:
-          await _openCacheBox<TypicalProblem>('typical_problems'),
-      stringBox: await Hive.openBox<String>('strings'),
-      periodicityRuleBox:
-          await _openCacheBox<PeriodicityRule>('periodicity_rules'),
-      taskBox: await _openCacheBox<Task>('tasks'),
-      companyBox: await _openCacheBox<Company>('company'),
-      equipmentStateBox:
-          await _openCacheBox<EquipmentState>('equipment_states'),
-      sparePartBox: await _openCacheBox<SparePart>('spare_parts'),
-      repairBox: await _openCacheBox<Repair>('repairs'),
+      sessionBox: account.sessions,
+      usageUnitBox: account.usageUnits,
+      typicalProblemBox: account.typicalProblems,
+      stringBox: stringBox,
+      accountStateBox: account.state,
+      periodicityRuleBox: account.periodicityRules,
+      taskBox: account.tasks,
+      companyBox: account.company,
+      equipmentStateBox: account.equipmentStates,
+      sparePartBox: account.spareParts,
+      repairBox: account.repairs,
       pendingRepairBox: await Hive.openBox<PendingRepair>('pending_repairs'),
       pendingRepairUpdateBox:
           await Hive.openBox<PendingRepairUpdate>('pending_repair_updates'),
-      consumptionNormBox:
-          await _openCacheBox<ConsumptionNorm>('consumption_norms'),
+      consumptionNormBox: account.consumptionNorms,
       periodicTaskBox:
           await Hive.openBox<PeriodicTaskRequest>('periodic_tasks'),
       periodicTaskPendingBox:
-          await Hive.openBox<PeriodicTaskRequest>('pending_periodic_tasks'));
+          await Hive.openBox<PeriodicTaskRequest>('pending_periodic_tasks'),
+      activeAccountScope: accountScope,
+      accountStore: accountStore);
 
   // Справочникам, из которых при открытии выброшены нечитаемые записи, —
   // полный проход при следующей синхронизации: дельта «что изменилось с тех
   // пор» выброшенные записи не вернула бы.
-  await dataProvider.resyncRecoveredCacheBoxes(_recoveredCacheBoxes);
+  await dataProvider.resyncRecoveredCacheBoxes(account.recovered);
+  // Данные учёток, в которые не входили 30 дней, — долой. Фоном: запуск их
+  // не ждёт, а текущую учётку очистка не трогает никогда.
+  unawaited(dataProvider.purgeStaleAccounts());
 
   for (var scan in dataProvider.scanPendingBox.values) {
     await dataProvider.scanPendingBox.delete(scan.key());

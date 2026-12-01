@@ -1315,7 +1315,14 @@ class DialogStrings {
   static const String syncScansFailedTitle =
       'Не получилось синхронизировать осмотры';
   static const String syncScansFailedBody =
-      'Часть осмотров или показаний наработки ещё не отправлена.';
+      'Часть осмотров или показаний наработки ещё не отправлена — они уйдут '
+      'сами при следующей попытке.';
+  static const String syncScansRejectedTitle =
+      'Осмотры или наработка не приняты сервером';
+  static const String syncScansRejectedBody =
+      'Откройте полосу вверху главного экрана, чтобы посмотреть причину, '
+      'повторить или удалить запись.';
+  static const String syncResolveScans = 'Разобрать осмотры';
   static const String syncProblemReportsFailedTitle =
       'Не все заявки о проблеме отправлены';
 
@@ -1495,11 +1502,29 @@ class TaskFilterStrings {
   /// Секция компонента, у задач которого нет подписи пути.
   static const String componentUnnamed = 'Компонент';
 
-  /// Группа назначенных задач — общая для всех компонентов, над секциями.
+  /// Группа назначенных задач (`result_status == 'open'`).
   static const String assignedGroup = 'Назначенные задачи';
 }
 
 /// Взятые задачи по оборудованию, удалённому в вебе (`isTaskEquipmentShown`).
+/// Данные учётки на телефоне (решение 30.11.2026): у каждой учётки свои
+/// справочники и задачи.
+class AccountDataStrings {
+  AccountDataStrings._();
+
+  /// Плашка на главной: учётка ни разу не синхронизировалась на телефоне.
+  static const String notLoadedTitle = 'Данные учётки ещё не загружены';
+  static const String notLoadedBody =
+      'На этом телефоне пока нет оборудования и задач вашей учётки. '
+      'Подключитесь к сети — синхронизация загрузит их, и дальше можно будет '
+      'работать без связи.';
+
+  /// Сканер: QR оборудования, которого нет в данных телефона.
+  static const String unknownEquipment =
+      'Этого оборудования нет в данных телефона. Подключитесь к сети и '
+      'синхронизируйтесь';
+}
+
 class RemovedEquipmentStrings {
   RemovedEquipmentStrings._();
 

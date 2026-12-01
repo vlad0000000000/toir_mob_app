@@ -192,7 +192,7 @@ void main() {
 
     test('смена аккаунта или сервера снимает пояс', () async {
       final provider = await testDataProvider();
-      await provider.stringBox.put('company_timezone', 'Asia/Omsk');
+      await provider.accountStateBox.put('company_timezone', 'Asia/Omsk');
       CompanyTime.configure(provider.companyTimezone);
       expect(CompanyTime.zoneName, 'Asia/Omsk');
 

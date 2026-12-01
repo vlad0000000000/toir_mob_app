@@ -254,7 +254,7 @@ extension DataProviderSync on DataProvider {
       final generation = cacheGeneration;
       final result = await api.getPeriodicityRules(
         ifNoneMatch: ifNoneMatchFor(
-          storedEtag: stringBox.get(periodicityRulesEtagKey),
+          storedEtag: accountStateBox.get(periodicityRulesEtagKey),
           hasCachedData: periodicityRuleBox.isNotEmpty,
         ),
       );
@@ -266,11 +266,11 @@ extension DataProviderSync on DataProvider {
         // ETag — снять до перезаписи и поставить после: оборвись запись
         // посреди, следующий запрос уйдёт без условия, а не получит 304 на
         // неполный бокс.
-        await stringBox.delete(periodicityRulesEtagKey);
+        await accountStateBox.delete(periodicityRulesEtagKey);
         await periodicityRuleBox.clear();
         await periodicityRuleBox.addAll(rules);
         if (result.etag != null) {
-          await stringBox.put(periodicityRulesEtagKey, result.etag!);
+          await accountStateBox.put(periodicityRulesEtagKey, result.etag!);
         }
       });
     } catch (e) {
@@ -287,7 +287,7 @@ extension DataProviderSync on DataProvider {
       final generation = cacheGeneration;
       final result = await api.getUsageUnitTypes(
         ifNoneMatch: ifNoneMatchFor(
-          storedEtag: stringBox.get(usageUnitTypesEtagKey),
+          storedEtag: accountStateBox.get(usageUnitTypesEtagKey),
           hasCachedData: usageUnitBox.isNotEmpty,
         ),
       );
@@ -295,11 +295,11 @@ extension DataProviderSync on DataProvider {
       if (units == null) return;
       await _commit(generation, 'Единицы наработки', () async {
         _usageUnits = units;
-        await stringBox.delete(usageUnitTypesEtagKey);
+        await accountStateBox.delete(usageUnitTypesEtagKey);
         await usageUnitBox.clear();
         await usageUnitBox.addAll(units);
         if (result.etag != null) {
-          await stringBox.put(usageUnitTypesEtagKey, result.etag!);
+          await accountStateBox.put(usageUnitTypesEtagKey, result.etag!);
         }
       });
     } catch (e) {
@@ -860,7 +860,7 @@ extension DataProviderSync on DataProvider {
       final generation = cacheGeneration;
       final result = await api.getEquipmentStates(
         ifNoneMatch: ifNoneMatchFor(
-          storedEtag: stringBox.get(equipmentStatesEtagKey),
+          storedEtag: accountStateBox.get(equipmentStatesEtagKey),
           hasCachedData: equipmentStateBox.containsKey('equipment_state'),
         ),
       );
@@ -868,10 +868,10 @@ extension DataProviderSync on DataProvider {
       if (states == null) return;
       await _commit(generation, 'Состояния оборудования', () async {
         _equipmentState = states;
-        await stringBox.delete(equipmentStatesEtagKey);
+        await accountStateBox.delete(equipmentStatesEtagKey);
         await equipmentStateBox.put('equipment_state', states);
         if (result.etag != null) {
-          await stringBox.put(equipmentStatesEtagKey, result.etag!);
+          await accountStateBox.put(equipmentStatesEtagKey, result.etag!);
         }
       });
     } catch (e) {
@@ -1018,7 +1018,7 @@ extension DataProviderSync on DataProvider {
         // (`ppr_waiting.dart`): ждущие можно показывать.
         if (accessEpoch == _pprAccessEpoch) _pprAccessStale = false;
         setActivePprs(pprs);
-        await stringBox.put(DataProvider.pprCacheKey,
+        await accountStateBox.put(DataProvider.pprCacheKey,
             jsonEncode(pprs.map((ppr) => ppr.toJson()).toList()));
       });
       // Проход прошлого аккаунта: прогресс по чужим ППР считать незачем.
@@ -1064,7 +1064,7 @@ extension DataProviderSync on DataProvider {
     await _commit(generation, 'Прогресс ППР', () async {
       _pprCompletedByMe = mine;
       _pprCompletedByMeChecked = checked;
-      await stringBox.put(
+      await accountStateBox.put(
           DataProvider.pprCompletedByMeCacheKey,
           jsonEncode({
             'mine': mine.toList(),
@@ -1355,12 +1355,14 @@ extension DataProviderSync on DataProvider {
       // её внёс. Присоединившись, кнопка ответила бы «не получилось» по тому,
       // что уехало бы следующим циклом.
       if (queueWas > 0) _flushUsageAndScans(),
-      if (myQueuedProblemReportsCount > 0) syncPeriodicTasksFresh(),
+      if (myQueuedProblemReportsCount > 0)
+        syncPeriodicTasksFresh(requeuePendingNow: true),
     ]);
-    // Остаток считаем по обеим очередям и вместе с «в полёте»: раньше
-    // смотрели только на основной бокс осмотров, и осмотр, ушедший после
-    // временного сбоя в pending, или застрявшая наработка давали «успешно».
-    final left = _myScansAndUsageCount;
+    // Остаток считаем раздельно: отклонённые сервером сами не уйдут и требуют
+    // разбора обходчиком, а ждущие повтора (включая pending-боксы) уйдут сами.
+    final scansRejected = rejectedScans.isNotEmpty || rejectedUsage.isNotEmpty;
+    final pendingScansAndUsage =
+        myPendingScansOnlyCount + myPendingUsageOnlyCount;
     // Заявки «Проблема» — тоже данные обходчика: раньше их остаток не
     // считался, и при 503 на создании задачи кнопка отвечала «успешно».
     // Отклонённые — отдельно, с причинами: сами они не уйдут.
@@ -1379,7 +1381,8 @@ extension DataProviderSync on DataProvider {
       workBlocked: support?.workBlocked ?? false,
       storeUri: support?.safeUpdateUri,
       scansWereQueued: queueWas > 0,
-      scansLeft: queueWas > 0 && left > 0,
+      scansLeft: queueWas > 0 && pendingScansAndUsage > 0,
+      scansRejected: scansRejected,
       repairsRejected: drafts.any((draft) => draft.isRejected) ||
           edits.any((edit) => edit.isRejected),
       repairsLeft: drafts.any((draft) => !draft.isRejected) ||
@@ -1404,19 +1407,14 @@ extension DataProviderSync on DataProvider {
   /// предыдущий. Останавливаемся, когда отправлять нечего или раунд ничего
   /// не сдвинул (отклонённые, нет связи): крутиться дальше бессмысленно.
   Future<void> _flushUsageAndScans() async {
-    int unsent() =>
-        scanBox.values
-            .where((scan) => !scan.isRejected && isMine(scan))
-            .length +
-        countMine(scanPendingBox.values) +
-        scanUsageBox.values
-            .where((usage) => !usage.isRejected && isMine(usage))
-            .length +
-        countMine(scanUsagePendingBox.values);
+    int unsent() => myPendingScansOnlyCount + myPendingUsageOnlyCount;
     for (var round = 0; round < 3; round++) {
       final before = unsent();
       await syncUsageScansFresh();
-      await syncScansFresh();
+      // На первом раунде ручной синхронизации сразу возвращаем мои осмотры из
+      // `scanPendingBox` без ожидания 120 с; на следующих раундах — уже нет,
+      // чтобы не долбить сервер трижды подряд при текущем 5xx.
+      await syncScansFresh(requeuePendingNow: round == 0);
       final after = unsent();
       if (after == 0 || after >= before) break;
     }

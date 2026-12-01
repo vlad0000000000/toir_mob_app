@@ -48,6 +48,7 @@ import 'ppr_waiting.dart';
 import 'repair_update_queue.dart';
 import 'problem_report_photos.dart';
 import 'cache_commit_queue.dart';
+import 'account_data_store.dart';
 import 'conditional_cache.dart';
 import 'generation_pass.dart';
 import 'mobile_installation.dart';
@@ -78,31 +79,6 @@ part 'data_provider_outbox.dart';
 /// пришло сообщение.
 final _dataLog = Logger('DataProvider');
 
-/// Выбрасывать ли кэш справочников при входе.
-///
-/// [stored] — чей кэш сейчас лежит в боксах, [incoming] — кто вошёл. Оба
-/// значения — uuid пользователя, пустая строка означает «неизвестно».
-///
-/// Три правила, и каждое стоит того, чтобы быть явным:
-///
-/// * **Вошёл неизвестно кто** ([incoming] пуст) — не трогаем ничего. Так
-///   выглядит офлайн-вход по локальной записи без uuid: выбросить рабочий кэш
-///   и остаться без сети и без данных было бы худшим из исходов.
-/// * **Тот же пользователь** — не трогаем. Кэш ровно для того и нужен, чтобы
-///   обходчик, вошедший заново, сразу видел свои задачи и остатки даже без
-///   связи.
-/// * **Другой пользователь либо кэш ничей** ([stored] пуст) — чистим. Пустой
-///   [stored] бывает у первого входа после установки и после обновления с
-///   версии, которая отметку не вела; чей кэш лежит в боксах, мы не знаем, и
-///   единственный безопасный ответ — считать его чужим.
-bool shouldResetCacheForAccount({
-  required String stored,
-  required String incoming,
-}) {
-  if (incoming.isEmpty) return false;
-  return stored != incoming;
-}
-
 /// Запись очереди отправки с владельцем [owner] — работа пользователя
 /// [userUuid] (п. 1.5 отчёта): её считают, показывают и отправляют только
 /// ему. Записи другого обходчика ждут, пока тот снова войдёт на этом
@@ -111,7 +87,7 @@ bool shouldResetCacheForAccount({
 /// * [owner] пуст — запись прошлой версии без владельца: своя у любого, как
 ///   и было, — так работа не теряется;
 /// * [userUuid] пуст — вошёл неизвестно кто (офлайн-вход по локальной записи
-///   без uuid, см. [shouldResetCacheForAccount]): чужим не считаем ничего,
+///   без uuid, см. [DataProvider.ensureAccountScope]): чужим не считаем ничего,
 ///   иначе обходчик остался бы без собственных неотправленных записей.
 ///
 /// Сервер — проверка **первой и строже**: запись для сервера [ownerServer]
@@ -171,26 +147,48 @@ String pendingRepairUpdateKey(
 class DataProvider {
   final API api;
   final Box<User> userBox;
-  final Box<Task> taskBox;
-  final Box<InventoryRecord> inventoryBox;
   final Box<Scan> scanBox;
   final Box<UsageUpdate> scanUsageBox;
   final Box<Scan> scanPendingBox;
   final Box<UsageUpdate> scanUsagePendingBox;
   final Box<PeriodicTaskRequest> periodicTaskBox;
   final Box<PeriodicTaskRequest> periodicTaskPendingBox;
-  final Box<Session> sessionBox;
-  final Box<TypicalProblem> typicalProblemBox;
-  final Box<PeriodicityRule> periodicityRuleBox;
-  final Box<UsageUnit> usageUnitBox;
-  final Box<Company> companyBox;
-  final Box<EquipmentState> equipmentStateBox;
-  final Box<SparePart> sparePartBox;
-  final Box<Repair> repairBox;
   final Box<PendingRepair> pendingRepairBox;
   final Box<PendingRepairUpdate> pendingRepairUpdateBox;
-  final Box<ConsumptionNorm> consumptionNormBox;
+
+  /// Общие настройки устройства и отметки очередей — не учётки.
   final Box<String> stringBox;
+
+  // Справочники и задачи вошедшей учётки — свои у каждой учётки
+  // ([AccountDataStore]). Не `final`: при смене учётки их заменяют боксы
+  // другой учётки ([ensureAccountScope]), поэтому ссылку на бокс дольше
+  // одной операции у себя не держат — берут из провайдера каждый раз.
+  Box<Task> taskBox;
+  Box<InventoryRecord> inventoryBox;
+  Box<Session> sessionBox;
+  Box<TypicalProblem> typicalProblemBox;
+  Box<PeriodicityRule> periodicityRuleBox;
+  Box<UsageUnit> usageUnitBox;
+  Box<Company> companyBox;
+  Box<EquipmentState> equipmentStateBox;
+  Box<SparePart> sparePartBox;
+  Box<Repair> repairBox;
+  Box<ConsumptionNorm> consumptionNormBox;
+
+  /// Отметки синхронизации вошедшей учётки — [accountStateKeys].
+  Box<String> accountStateBox;
+
+  /// Где лежат данные учёток. `null` — по корню бокса `strings`.
+  final AccountDataStore? _accountStoreOverride;
+  late final AccountDataStore _accountStore =
+      _accountStoreOverride ?? AccountDataStore.besides(stringBox);
+
+  /// Учётка, чьи боксы сейчас открыты. `null` — не задана при создании:
+  /// тогда по отметкам `stringBox` ([AccountDataStore.storedScope]).
+  String? _activeScope;
+
+  String get activeAccountScope =>
+      _activeScope ??= AccountDataStore.storedScope(stringBox, API.baseUrl);
 
   DataProvider(
       {required this.api,
@@ -205,6 +203,7 @@ class DataProvider {
       required this.typicalProblemBox,
       required this.periodicityRuleBox,
       required this.stringBox,
+      required this.accountStateBox,
       required this.usageUnitBox,
       required this.companyBox,
       required this.equipmentStateBox,
@@ -214,21 +213,59 @@ class DataProvider {
       required this.pendingRepairUpdateBox,
       required this.consumptionNormBox,
       required this.periodicTaskBox,
-      required this.periodicTaskPendingBox}) {
+      required this.periodicTaskPendingBox,
+      String? activeAccountScope,
+      AccountDataStore? accountStore})
+      : _activeScope = activeAccountScope,
+        _accountStoreOverride = accountStore {
+    _rebuildClosedTaskIndex();
+    _loadSupersededDraftIds();
+    refreshRejectedScansCount();
+    refreshRejectedUsageCount();
+    refreshRejectedProblemReportsCount();
+    _users = userBox.values.toList();
+    _loadAccountMemory();
+  }
+
+  /// Ключи `stringBox` прошлой версии, которые описывают данные учётки и
+  /// живут теперь в её [accountStateBox]: курсоры и отметки справочников,
+  /// ETag, кэш ППР, помещения подразделений, пояс. При переносе со старой
+  /// версии ([AccountDataStore.migrateLegacy]) они переезжают туда.
+  static const List<String> accountStateKeys = [
+    _sparePartsCursorKey,
+    _sparePartsSyncKey,
+    _legacySparePartsSyncKey,
+    _sparePartsWriteKey,
+    _normsWriteKey,
+    _equipmentCursorKey,
+    _equipmentWriteKey,
+    _equipmentFullSyncKey,
+    _equipmentFormatKey,
+    _removedEquipmentKey,
+    _archivedLoadedKey,
+    _typicalProblemsCursorKey,
+    _typicalProblemsWriteKey,
+    _typicalProblemsFullSyncKey,
+    'last_sync_date',
+    pprCacheKey,
+    pprCompletedByMeCacheKey,
+    legacyPprWaitingVisibilityKey,
+    _myLocationsKey,
+    _companyTimezoneKey,
+    ...lookupEtagKeys,
+  ];
+
+  /// Состояние учётки в памяти — из её боксов: при запуске и после смены
+  /// учётки ([ensureAccountScope]).
+  void _loadAccountMemory() {
     // Сортируем на старте, а не полагаемся на порядок записи в Hive: после
     // инкрементального прохода новые позиции лежат в конце бокса, и порядок
     // на диске отсортированным быть перестал. Один проход по каталогу при
     // запуске дешевле сортировки в `build` экрана.
     _spareParts = sparePartBox.values.toList()..sort(SparePart.compareByName);
     _rebuildSparePartIndex();
-    _rebuildClosedTaskIndex();
     _repairs = repairBox.values.toList();
-    _loadSupersededDraftIds();
     _refreshActiveRepairsCount();
-    refreshRejectedScansCount();
-    refreshRejectedUsageCount();
-    refreshRejectedProblemReportsCount();
-    _users = userBox.values.toList();
     _inventoryRecords = inventoryBox.values.toList();
     _typicalProblems = typicalProblemBox.values.toList();
     _periodicityRules = periodicityRuleBox.values.toList();
@@ -242,7 +279,7 @@ class DataProvider {
   /// Восстанавливает актуальные ППР из кэша (`stringBox`), чтобы кнопка
   /// «ППР» и группа «ППР» работали до первой синхронизации и офлайн.
   void _loadCachedPprs() {
-    final completed = stringBox.get(pprCompletedByMeCacheKey);
+    final completed = accountStateBox.get(pprCompletedByMeCacheKey);
     if (completed != null && completed.isNotEmpty) {
       try {
         final raw = jsonDecode(completed) as Map<String, dynamic>;
@@ -258,10 +295,10 @@ class DataProvider {
     }
     // Кэш видимости ждущих задач прошлой версии больше не нужен
     // (`ppr_waiting.dart`).
-    if (stringBox.containsKey(legacyPprWaitingVisibilityKey)) {
-      unawaited(stringBox.delete(legacyPprWaitingVisibilityKey));
+    if (accountStateBox.containsKey(legacyPprWaitingVisibilityKey)) {
+      unawaited(accountStateBox.delete(legacyPprWaitingVisibilityKey));
     }
-    final cached = stringBox.get(pprCacheKey);
+    final cached = accountStateBox.get(pprCacheKey);
     if (cached == null || cached.isEmpty) return;
     try {
       final List<dynamic> raw = jsonDecode(cached);
@@ -559,39 +596,128 @@ class DataProvider {
     });
   }
 
-  /// Сбрасывает кэши, если вошёл не тот пользователь, чьи данные лежат в
-  /// боксах. `true` — кэш был сброшен.
+  /// Открывает данные вошедшей учётки. `true` — учётка сменилась.
   ///
   /// Зовётся из [DataProviderRemote.login] сразу после успешной проверки
-  /// учётных данных и **до** первой синхронизации: та должна наполнять уже
-  /// пустые боксы.
+  /// учётных данных — онлайн и без связи — и **до** первой синхронизации.
   ///
-  /// Тот же пользователь — не трогаем ничего: кэш для того и нужен, чтобы
-  /// обходчик, вошедший заново, сразу видел свои задачи и остатки даже без
-  /// связи.
+  /// Данные принадлежат паре «сервер + пользователь» ([accountScopeId]) и
+  /// лежат у каждой учётки свои ([AccountDataStore], решение 30.11.2026).
+  /// Вошёл другой — боксы прежней учётки закрываются, свои открываются: без
+  /// связи обходчик работает со своими справочниками и задачами, а не с
+  /// пустым телефоном, и данные прежнего обходчика ждут его возвращения.
+  /// Тот же — не трогаем ничего.
   ///
-  /// Кэш принадлежит паре «сервер + пользователь»: если база стенда —
-  /// копия другого, uuid обходчика на обоих совпадает, и после пересборки
-  /// под другой сервер он видел бы справочники и задачи прежнего. Сервер
-  /// кэша — `account_scope_server`; у кэша прошлой версии его нет — кэш
-  /// считается кэшем текущего сервера (иначе обновление обнулило бы всех).
+  /// Неизвестный uuid (офлайн-вход по локальной записи прошлой версии) —
+  /// данные не переключаем: сказать, чьи они, нечем.
   Future<bool> ensureAccountScope(String? userUuid) async {
-    final scope = (userUuid ?? '').trim();
-    final previous = stringBox.get(_accountScopeKey) ?? '';
-    final previousServer = stringBox.get(_accountServerKey);
-    final serverChanged = scope.isNotEmpty &&
-        !isSameServer(stored: previousServer, current: API.baseUrl);
-    if (!serverChanged &&
-        !shouldResetCacheForAccount(stored: previous, incoming: scope)) {
-      if (scope.isNotEmpty && previousServer == null) {
-        await stringBox.put(_accountServerKey, API.baseUrl);
-      }
-      return false;
-    }
-    await clearCachedData();
-    await stringBox.put(_accountScopeKey, scope);
+    final user = (userUuid ?? '').trim();
+    if (user.isEmpty) return false;
+    final scope = accountScopeId(API.baseUrl, user);
+    final switched = scope != activeAccountScope;
+    if (switched) await _activateAccount(scope);
+    // Отметки — после переключения: оборвись процесс посередине, следующий
+    // запуск откроет прежнюю учётку целой, а не наполовину чужую.
+    await stringBox.put(_accountScopeKey, user);
     await stringBox.put(_accountServerKey, API.baseUrl);
-    return previous.isNotEmpty;
+    await stringBox.put(
+      accountSeenKey(scope),
+      DateTime.now().toUtc().toIso8601String(),
+    );
+    if (switched) unawaited(purgeStaleAccounts());
+    return switched;
+  }
+
+  /// Забывает работу, начатую под прежней учёткой: всё, что сейчас летит из
+  /// сети, принадлежит ей и записано быть не должно ([cacheGeneration]).
+  void _forgetAccountWork() {
+    _commits.invalidate();
+    // Ручная синхронизация прошлого аккаунта ещё может идти — дописать она
+    // уже ничего не сможет, но держала бы новому обходчику крутящуюся иконку
+    // и недоступную кнопку до своего конца. Забываем её и гасим индикатор
+    // сразу; её поздний конец индикатор нового прохода не тронет.
+    _manualSync.forget();
+    manualSyncRunning.value = false;
+    // Отметки событий оборудования и записей ремонтов — прошлого аккаунта.
+    _equipmentEventSeqOf.clear();
+    _repairSeqOf.clear();
+    _draftSwap.clearCompletedDrafts();
+  }
+
+  /// Боксы данных вошедшей учётки.
+  List<BoxBase<dynamic>> get _accountBoxes => [
+        inventoryBox,
+        taskBox,
+        sparePartBox,
+        repairBox,
+        consumptionNormBox,
+        typicalProblemBox,
+        periodicityRuleBox,
+        usageUnitBox,
+        equipmentStateBox,
+        companyBox,
+        sessionBox,
+        accountStateBox,
+      ];
+
+  /// Переключает данные на учётку [scope]: открывает её боксы, затем
+  /// закрывает прежние.
+  ///
+  /// В той же очереди, что и записи синхронизации: запись, которая уже идёт,
+  /// доделается в боксы прежней учётки, а всё, что встанет следом, увидит
+  /// новое поколение и писать не станет. Новые боксы открываются до закрытия
+  /// прежних — имена у них свои ([AccountDataStore.boxNameOf]), и экран, что
+  /// читает бокс в этот момент, не наткнётся на закрытый.
+  Future<void> _activateAccount(String scope) async {
+    _forgetAccountWork();
+    await _commits.run(() async {
+      final previous = _accountBoxes;
+      final next = await _accountStore.open(scope);
+      inventoryBox = next.inventory;
+      taskBox = next.tasks;
+      sparePartBox = next.spareParts;
+      repairBox = next.repairs;
+      consumptionNormBox = next.consumptionNorms;
+      typicalProblemBox = next.typicalProblems;
+      periodicityRuleBox = next.periodicityRules;
+      usageUnitBox = next.usageUnits;
+      equipmentStateBox = next.equipmentStates;
+      companyBox = next.company;
+      sessionBox = next.sessions;
+      accountStateBox = next.state;
+      _activeScope = scope;
+      for (final box in previous) {
+        try {
+          await box.close();
+        } catch (error) {
+          _dataLog.warning('не удалось закрыть бокс прежней учётки: $error');
+        }
+      }
+      _resetAccountMemory();
+      _loadAccountMemory();
+      CompanyTime.configure(companyTimezone);
+      await resyncRecoveredCacheBoxes(next.recovered);
+      inventoryRevision.value++;
+      sparePartsRevision.value++;
+      _dataLog.info('Сменилась учётка — открыты её данные ($scope)');
+    });
+  }
+
+  /// Удаляет данные учёток, в которые не входили 30 дней (решение
+  /// 30.11.2026). Очереди отправки не трогает — они в общих боксах.
+  Future<void> purgeStaleAccounts() async {
+    try {
+      final removed = await _accountStore.purgeStale(
+        stringBox: stringBox,
+        activeScope: activeAccountScope,
+        now: DateTime.now(),
+      );
+      if (removed.isNotEmpty) {
+        _dataLog.info('Удалены данные давних учёток: ${removed.length}');
+      }
+    } catch (error) {
+      _dataLog.warning('Не удалось убрать данные давних учёток: $error');
+    }
   }
 
   /// Сервер, чей кэш лежит в боксах, — вторая половина [_accountScopeKey].
@@ -623,21 +749,55 @@ class DataProvider {
   int get myQueuedScansCount =>
       countMine(scanBox.values) + countMine(scanPendingBox.values);
 
+  /// Осмотры вошедшего обходчика, ожидающие повтора в `scanPendingBox`.
+  int get myInFlightScansCount => countMine(scanPendingBox.values);
+
+  /// Неотправленные (не отклонённые) осмотры вошедшего обходчика.
+  int get myPendingScansOnlyCount =>
+      scanBox.values.where((scan) => !scan.isRejected && isMine(scan)).length +
+      countMine(scanPendingBox.values);
+
   /// «Сбросить осмотры»: удаляет неотправленные осмотры вошедшего обходчика —
-  /// и в основном боксе, и «в полёте». Чужие остаются: это работа другого
+  /// и в основном боксе, и «в полёте», вместе со служебными отметками
+  /// таймстампов и ожидания наработки. Чужие остаются: это работа другого
   /// аккаунта, сбросить её может только он сам.
   Future<void> deleteMyScans() async {
+    final removedKeys = <String>[];
+    final removedTaskUuids = <String>[];
     for (final box in [scanBox, scanPendingBox]) {
-      final mine = [
-        for (final entry in box.toMap().entries)
-          if (isMine(entry.value)) entry.key,
-      ];
+      final mine = <dynamic>[];
+      for (final entry in box.toMap().entries) {
+        if (!isMine(entry.value)) continue;
+        mine.add(entry.key);
+        removedKeys.add(entry.key.toString());
+        final taskUuid = entry.value.taskUuid;
+        if (taskUuid != null && taskUuid.isNotEmpty) {
+          removedTaskUuids.add(taskUuid);
+        }
+      }
       if (mine.isNotEmpty) await box.deleteAll(mine);
+    }
+    for (final key in removedKeys) {
+      await stringBox.delete('scan_pending_$key');
+    }
+    for (final taskUuid in removedTaskUuids) {
+      await stringBox.delete('maintenance_task_$taskUuid');
     }
   }
 
-  /// Неотправленная наработка вошедшего обходчика (без «в полёте»).
-  int get myQueuedUsageCount => countMine(scanUsageBox.values);
+  /// Неотправленная наработка вошедшего обходчика — вместе с «в полёте».
+  int get myQueuedUsageCount =>
+      countMine(scanUsageBox.values) + countMine(scanUsagePendingBox.values);
+
+  /// Наработка вошедшего обходчика в `scanUsagePendingBox`.
+  int get myInFlightUsageCount => countMine(scanUsagePendingBox.values);
+
+  /// Неотправленная (не отклонённая) наработка вошедшего обходчика.
+  int get myPendingUsageOnlyCount =>
+      scanUsageBox.values
+          .where((usage) => !usage.isRejected && isMine(usage))
+          .length +
+      countMine(scanUsagePendingBox.values);
 
   /// Неотправленные правки ремонтов вошедшего обходчика.
   int get myQueuedRepairEditsCount => countMine(pendingRepairUpdateBox.values);
@@ -856,129 +1016,45 @@ class DataProvider {
     }
   }
 
-  /// Выбрасывает всё, что принадлежит аккаунту и восстанавливается
-  /// синхронизацией.
-  ///
-  /// Границу «кэш или не кэш» проводит не этот метод, а `main.dart`: боксы,
-  /// открытые через `_openCacheBox`, объявлены восстановимыми — он их
-  /// пересоздаёт, если файл не читается. Ровно они здесь и чистятся.
+  /// Выбрасывает данные вошедшей учётки — справочники, задачи и её отметки
+  /// синхронизации ([accountStateBox]). Следующая синхронизация нальёт их
+  /// заново. Смена учётки этим больше не пользуется: она переключает данные
+  /// ([ensureAccountScope]).
   ///
   /// **Очереди отправки не трогаем.** В них лежит несделанная работа
   /// обходчика — осмотры, наработка, черновики ремонтов, — и стирать её
-  /// молча при входе нельзя. Про их принадлежность прошлому аккаунту см.
-  /// комментарий в [DataProviderRemote.login].
+  /// молча нельзя. Отметки очередей (`closed_task_`, `maintenance_task_`) —
+  /// в общем `stringBox`, рядом с самими очередями, и тоже остаются.
   Future<void> clearCachedData() async {
-    // Первым делом: всё, что сейчас летит к нам из сети, принадлежит прошлому
-    // аккаунту и записано быть не должно — см. [cacheGeneration].
-    _commits.invalidate();
-    // Ручная синхронизация прошлого аккаунта ещё может идти — дописать она
-    // уже ничего не сможет, но держала бы новому обходчику крутящуюся иконку
-    // и недоступную кнопку до своего конца. Забываем её и гасим индикатор
-    // сразу; её поздний конец индикатор нового прохода не тронет.
-    _manualSync.forget();
-    manualSyncRunning.value = false;
-    // Отметки событий оборудования и записей ремонтов — прошлого аккаунта.
-    _equipmentEventSeqOf.clear();
-    _repairSeqOf.clear();
-    _draftSwap.clearCompletedDrafts();
+    _forgetAccountWork();
     // Сама очистка — в той же очереди, что и записи синхронизации. Запись,
     // которая уже идёт, доделается, и очистка сотрёт её результат; всё, что
-    // встанет следом, увидит новое поколение и писать не станет. Без очереди
-    // прошлый проход, сверивший поколение за мгновение до смены аккаунта,
-    // дописывал свои данные поверх уже загруженных новым.
+    // встанет следом, увидит новое поколение и писать не станет.
     await _commits.run(_clearCachedDataNow);
   }
 
   Future<void> _clearCachedDataNow() async {
     await Future.wait([
-      inventoryBox.clear(),
-      taskBox.clear(),
-      sparePartBox.clear(),
-      repairBox.clear(),
-      consumptionNormBox.clear(),
-      typicalProblemBox.clear(),
-      periodicityRuleBox.clear(),
-      usageUnitBox.clear(),
-      equipmentStateBox.clear(),
-      companyBox.clear(),
-      // Сессия инвентаризации — сессия компании, а не устройства: чужая
-      // висела бы в «Информации» до первой синхронизации нового аккаунта.
-      sessionBox.clear(),
-    ]);
-
-    // Отметки синхронизации из `stringBox`. Целиком бокс чистить нельзя — в
-    // нём же лежат настройки обходчика (тема, онбординг, переключатели
-    // экрана результата), а они к аккаунту не относятся.
-    await stringBox.deleteAll([
-      _sparePartsCursorKey,
-      _sparePartsSyncKey,
-      _legacySparePartsSyncKey,
-      _sparePartsWriteKey,
-      _normsWriteKey,
-      // Курсоры инкрементальных справочников — по той же причине, что и у
-      // ЗИП: переживи курсор смену аккаунта, проход попросил бы «что
-      // изменилось с тех пор», и оборудование прошлой компании осталось бы
-      // в боксе навсегда.
-      _equipmentCursorKey,
-      _equipmentWriteKey,
-      _equipmentFullSyncKey,
-      // Подтверждённо удалённое оборудование — компании прошлого аккаунта.
-      _removedEquipmentKey,
-      _archivedLoadedKey,
-      _typicalProblemsCursorKey,
-      _typicalProblemsWriteKey,
-      _typicalProblemsFullSyncKey,
-      'last_sync_date',
-      pprCacheKey,
-      pprCompletedByMeCacheKey,
-      // Кэш видимости ждущих задач ППР прошлой версии.
-      legacyPprWaitingVisibilityKey,
-      // Помещения подразделений — того, кто вошёл: чужие сделали бы «своим»
-      // не то оборудование.
-      _myLocationsKey,
-      // Пояс — компании прошлого аккаунта или сервера.
-      _companyTimezoneKey,
-      // ETag справочников — их боксы очищены выше, 304 подтвердил бы пустоту
-      // (`conditional_cache.dart`).
-      ...lookupEtagKeys,
+      for (final box in _accountBoxes) box.clear(),
     ]);
     CompanyTime.configure(null);
-    // Ключи с переменной частью — отметки закрытых задач и ожидания
-    // наработки по ТО. Их имена содержат uuid, списком не перечислить.
-    //
-    // `toList()` обязателен: `where` ленив, и без него `deleteAll` удалял бы
-    // из бокса, по ключам которого сам же в этот момент идёт.
-    await stringBox.deleteAll(
-      stringBox.keys
-          .where((key) =>
-              key is String &&
-              (key.startsWith(_closedTaskPrefix) ||
-                  key.startsWith('maintenance_task_')))
-          .toList(),
-    );
+    _resetAccountMemory();
+    _loadAccountMemory();
+    inventoryRevision.value++;
+    sparePartsRevision.value++;
+  }
 
-    // Состояние в памяти — следом за боксами, иначе экраны продолжат рисовать
-    // прошлый аккаунт до первого прохода синхронизации.
-    _inventoryRecords = [];
+  /// Состояние в памяти, которое не перечитывается из боксов, а копится
+  /// по ходу работы, — обнуляется вместе со сменой или очисткой данных
+  /// учётки, иначе экраны рисовали бы прежнюю учётку.
+  void _resetAccountMemory() {
     _myLocations = null;
     _myLocationsLoaded = false;
-    inventoryRevision.value++;
-    _typicalProblems = [];
-    _periodicityRules = [];
-    _usageUnits = [];
-    _spareParts = [];
-    _repairs = [];
-    _company = null;
-    _equipmentState = null;
-    _currentSession = null;
     _repairsCursor = null;
     _pprCompletedByMe = {};
     _pprCompletedByMeChecked = {};
     _pprAccessStale = false;
     setActivePprs(const []);
-    _rebuildSparePartIndex();
-    _rebuildClosedTaskIndex();
-    _refreshActiveRepairsCount();
     invalidateScanTaskCache();
   }
 
@@ -1257,7 +1333,7 @@ class DataProvider {
   Set<String>? get myLocationUuids {
     if (_myLocationsLoaded) return _myLocations;
     _myLocationsLoaded = true;
-    final raw = stringBox.get(_myLocationsKey);
+    final raw = accountStateBox.get(_myLocationsKey);
     if (raw == null) return _myLocations = null;
     try {
       final data = jsonDecode(raw);
@@ -1274,7 +1350,7 @@ class DataProvider {
   Future<void> saveMyLocationUuids(Iterable<String> uuids) async {
     _myLocations = uuids.toSet();
     _myLocationsLoaded = true;
-    await stringBox.put(_myLocationsKey, jsonEncode(uuids.toList()));
+    await accountStateBox.put(_myLocationsKey, jsonEncode(uuids.toList()));
     // Помещения поменяли, что считать своим оборудованием.
     inventoryRevision.value++;
   }
@@ -1305,14 +1381,14 @@ class DataProvider {
 
   /// Часовой пояс компании из `/user/me`. В `stringBox`: нужен и без сети.
   /// `null` — не знаем: ещё не было синхронизации или сервер прошлой версии.
-  String? get companyTimezone => stringBox.get(_companyTimezoneKey);
+  String? get companyTimezone => accountStateBox.get(_companyTimezoneKey);
 
   Future<void> _saveCompanyTimezone(String? timezone) async {
     CompanyTime.configure(timezone);
     if (timezone == null) {
-      await stringBox.delete(_companyTimezoneKey);
+      await accountStateBox.delete(_companyTimezoneKey);
     } else {
-      await stringBox.put(_companyTimezoneKey, timezone);
+      await accountStateBox.put(_companyTimezoneKey, timezone);
     }
   }
 
@@ -2371,7 +2447,7 @@ class DataProvider {
   /// показывается он по поясу компании ([getLastSyncDate]), а пояс может
   /// прийти и позже самой синхронизации.
   saveLastSyncDate() async {
-    await stringBox.put(
+    await accountStateBox.put(
       'last_sync_date',
       DateTime.now().millisecondsSinceEpoch.toString(),
     );
@@ -2380,8 +2456,15 @@ class DataProvider {
   /// Время последней синхронизации для «Сервиса» — по поясу компании, как и
   /// всё остальное время в приложении. Строка прошлой версии (уже готовая, по
   /// часам телефона) — как есть, до следующей синхронизации.
+  /// У вошедшей учётки на телефоне уже есть данные: справочник оборудования
+  /// или хотя бы одна завершённая синхронизация. `false` — учётка ни разу не
+  /// синхронизировалась на этом телефоне, и без связи взять её оборудование и
+  /// задачи неоткуда (плашка на главной, `AccountDataBanner`).
+  bool get hasAccountData =>
+      inventoryBox.isNotEmpty || accountStateBox.containsKey('last_sync_date');
+
   String getLastSyncDate() {
-    final date = stringBox.get('last_sync_date');
+    final date = accountStateBox.get('last_sync_date');
     if (date == null) return '';
     final ms = int.tryParse(date);
     if (ms == null) return date;
@@ -2418,13 +2501,13 @@ class DataProvider {
 
   /// Прервалась ли последняя запись каталога ЗИП.
   bool get isSparePartsWriteIncomplete =>
-      stringBox.get(_sparePartsWriteKey) == '1';
+      accountStateBox.get(_sparePartsWriteKey) == '1';
 
   Future<void> markSparePartsWriteStarted() =>
-      stringBox.put(_sparePartsWriteKey, '1');
+      accountStateBox.put(_sparePartsWriteKey, '1');
 
   Future<void> markSparePartsWriteFinished() =>
-      stringBox.delete(_sparePartsWriteKey);
+      accountStateBox.delete(_sparePartsWriteKey);
 
   /// То же самое для норм расхода.
   ///
@@ -2434,11 +2517,11 @@ class DataProvider {
   /// приём готовый, а цена ошибки та же.
   static const String _normsWriteKey = 'consumption_norms_write_in_progress';
 
-  bool get isNormsWriteIncomplete => stringBox.get(_normsWriteKey) == '1';
+  bool get isNormsWriteIncomplete => accountStateBox.get(_normsWriteKey) == '1';
 
-  Future<void> markNormsWriteStarted() => stringBox.put(_normsWriteKey, '1');
+  Future<void> markNormsWriteStarted() => accountStateBox.put(_normsWriteKey, '1');
 
-  Future<void> markNormsWriteFinished() => stringBox.delete(_normsWriteKey);
+  Future<void> markNormsWriteFinished() => accountStateBox.delete(_normsWriteKey);
 
   /// То же для оборудования и типовых неисправностей: оба синхронизируются
   /// инкрементально, и обоим нужен курсор и отметка незавершённой записи.
@@ -2454,7 +2537,7 @@ class DataProvider {
       'typical_problems_write_in_progress';
 
   DateTime? _readCursor(String key) {
-    final raw = stringBox.get(key);
+    final raw = accountStateBox.get(key);
     if (raw == null || raw.isEmpty) return null;
     return DateTime.tryParse(raw);
   }
@@ -2463,10 +2546,10 @@ class DataProvider {
     if (value == null) {
       // Сервер границу не назвал — забываем отметку, иначе следующий проход
       // считал бы окно от устаревшего момента.
-      await stringBox.delete(key);
+      await accountStateBox.delete(key);
       return;
     }
-    await stringBox.put(key, value.toUtc().toIso8601String());
+    await accountStateBox.put(key, value.toUtc().toIso8601String());
   }
 
   /// Как часто справочник перечитывается целиком, даже когда курсор цел.
@@ -2504,7 +2587,7 @@ class DataProvider {
   /// Пора ли перечитать справочник целиком. Само правило — в
   /// [isFullResyncDue], здесь только чтение отметки.
   bool _isFullResyncDue(String key) {
-    final raw = stringBox.get(key);
+    final raw = accountStateBox.get(key);
     final ms = raw == null ? null : int.tryParse(raw);
     return isFullResyncDue(
       lastFullSyncAt:
@@ -2514,7 +2597,7 @@ class DataProvider {
     );
   }
 
-  Future<void> _markFullResyncDone(String key) => stringBox.put(
+  Future<void> _markFullResyncDone(String key) => accountStateBox.put(
         key,
         DateTime.now().millisecondsSinceEpoch.toString(),
       );
@@ -2535,11 +2618,11 @@ class DataProvider {
 
   bool get isEquipmentFullResyncDue =>
       _isFullResyncDue(_equipmentFullSyncKey) ||
-      stringBox.get(_equipmentFormatKey) == null;
+      accountStateBox.get(_equipmentFormatKey) == null;
 
   Future<void> markEquipmentFullResyncDone() async {
     await _markFullResyncDone(_equipmentFullSyncKey);
-    await stringBox.put(_equipmentFormatKey, '1');
+    await accountStateBox.put(_equipmentFormatKey, '1');
   }
 
   bool get isTypicalProblemsFullResyncDue =>
@@ -2554,13 +2637,13 @@ class DataProvider {
       _writeCursor(_equipmentCursorKey, value);
 
   bool get isEquipmentWriteIncomplete =>
-      stringBox.get(_equipmentWriteKey) == '1';
+      accountStateBox.get(_equipmentWriteKey) == '1';
 
   Future<void> markEquipmentWriteStarted() =>
-      stringBox.put(_equipmentWriteKey, '1');
+      accountStateBox.put(_equipmentWriteKey, '1');
 
   Future<void> markEquipmentWriteFinished() =>
-      stringBox.delete(_equipmentWriteKey);
+      accountStateBox.delete(_equipmentWriteKey);
 
   DateTime? getTypicalProblemsCursor() =>
       _readCursor(_typicalProblemsCursorKey);
@@ -2569,13 +2652,13 @@ class DataProvider {
       _writeCursor(_typicalProblemsCursorKey, value);
 
   bool get isTypicalProblemsWriteIncomplete =>
-      stringBox.get(_typicalProblemsWriteKey) == '1';
+      accountStateBox.get(_typicalProblemsWriteKey) == '1';
 
   Future<void> markTypicalProblemsWriteStarted() =>
-      stringBox.put(_typicalProblemsWriteKey, '1');
+      accountStateBox.put(_typicalProblemsWriteKey, '1');
 
   Future<void> markTypicalProblemsWriteFinished() =>
-      stringBox.delete(_typicalProblemsWriteKey);
+      accountStateBox.delete(_typicalProblemsWriteKey);
 
   /// Справочники, в которых при открытии не хватило записей (`openCacheBox`
   /// выбросил нечитаемые или пересоздал бокс), — к полной синхронизации.
@@ -2598,11 +2681,11 @@ class DataProvider {
         case 'spare_parts':
           await markSparePartsWriteStarted();
         case 'equipment_states':
-          await stringBox.delete(equipmentStatesEtagKey);
+          await accountStateBox.delete(equipmentStatesEtagKey);
         case 'usage_units':
-          await stringBox.delete(usageUnitTypesEtagKey);
+          await accountStateBox.delete(usageUnitTypesEtagKey);
         case 'periodicity_rules':
-          await stringBox.delete(periodicityRulesEtagKey);
+          await accountStateBox.delete(periodicityRulesEtagKey);
       }
     }
   }
@@ -2642,7 +2725,7 @@ class DataProvider {
   /// Момент, до которого каталог ЗИП уже согласован с сервером. `null` — ни
   /// разу, нужен полный проход.
   DateTime? getSparePartsCursor() {
-    final raw = stringBox.get(_sparePartsCursorKey);
+    final raw = accountStateBox.get(_sparePartsCursorKey);
     if (raw == null || raw.isEmpty) return null;
     return DateTime.tryParse(raw);
   }
@@ -2651,17 +2734,17 @@ class DataProvider {
     if (value == null) {
       // Сервер границу не назвал — забываем отметку, иначе следующий проход
       // считал бы окно от устаревшего момента.
-      await stringBox.delete(_sparePartsCursorKey);
+      await accountStateBox.delete(_sparePartsCursorKey);
       return;
     }
-    await stringBox.put(
+    await accountStateBox.put(
       _sparePartsCursorKey,
       value.toUtc().toIso8601String(),
     );
   }
 
   saveSparePartsSyncDate() async {
-    await stringBox.put(
+    await accountStateBox.put(
       _sparePartsSyncKey,
       DateTime.now().millisecondsSinceEpoch.toString(),
     );
@@ -2669,11 +2752,11 @@ class DataProvider {
 
   /// Когда справочник ЗИП выгружали в последний раз. `null` — ни разу.
   DateTime? getSparePartsSyncAt() {
-    final raw = stringBox.get(_sparePartsSyncKey);
+    final raw = accountStateBox.get(_sparePartsSyncKey);
     final ms = raw == null ? null : int.tryParse(raw);
     if (ms != null) return DateTime.fromMillisecondsSinceEpoch(ms);
 
-    final legacy = stringBox.get(_legacySparePartsSyncKey);
+    final legacy = accountStateBox.get(_legacySparePartsSyncKey);
     if (legacy == null || legacy.isEmpty) return null;
     try {
       return DateFormat('dd-MM-yyyy HH:mm:ss').parse(legacy);
@@ -3188,7 +3271,7 @@ class DataProvider {
   /// Кэш по сохранённой строке: фильтр задач спрашивает набор на каждую
   /// задачу каждого прохода, а меняется он редко.
   Set<String> get removedEquipmentUuids {
-    final raw = stringBox.get(_removedEquipmentKey);
+    final raw = accountStateBox.get(_removedEquipmentKey);
     if (!identical(raw, _removedEquipmentRaw)) {
       _removedEquipmentRaw = raw;
       _removedEquipmentCache = _decodeUuidSet(raw);
@@ -3220,8 +3303,8 @@ class DataProvider {
         updateRemovedEquipment(before, deleted: deleted, restored: restored);
     if (after.length == before.length && after.containsAll(before)) return;
     await (after.isEmpty
-        ? stringBox.delete(_removedEquipmentKey)
-        : stringBox.put(_removedEquipmentKey, jsonEncode(after.toList())));
+        ? accountStateBox.delete(_removedEquipmentKey)
+        : accountStateBox.put(_removedEquipmentKey, jsonEncode(after.toList())));
     // Набор решает, какие взятые задачи видны в «Задачах»: открытый список
     // должен перестроиться. Архив грузится уже после прохода справочника,
     // и его собственная ревизия к этому моменту уже сдвинута.
@@ -3235,13 +3318,13 @@ class DataProvider {
   /// и смена аккаунта ([clearCachedData]); у установок прошлой версии отметки
   /// нет — архив подтянется при первой же синхронизации.
   bool get isArchivedEquipmentLoaded =>
-      stringBox.get(_archivedLoadedKey) == '1';
+      accountStateBox.get(_archivedLoadedKey) == '1';
 
   Future<void> markArchivedEquipmentLoaded() =>
-      stringBox.put(_archivedLoadedKey, '1');
+      accountStateBox.put(_archivedLoadedKey, '1');
 
   Future<void> markArchivedEquipmentStale() =>
-      stringBox.delete(_archivedLoadedKey);
+      accountStateBox.delete(_archivedLoadedKey);
 
   static const String _archivedLoadedKey = 'equipment_archived_loaded';
 

@@ -1,0 +1,297 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:hive_ce/hive.dart';
+
+import '../../global_state.dart';
+import '../model/company.dart';
+import '../model/consumption_norm.dart';
+import '../model/equipment_state.dart';
+import '../model/inventory_record.dart';
+import '../model/periodicity_rule.dart';
+import '../model/repair.dart';
+import '../model/session.dart';
+import '../model/spare_part.dart';
+import '../model/task.dart';
+import '../model/typical_problem.dart';
+import '../model/usage_unit.dart';
+import 'cache_box_opener.dart';
+import 'session_server.dart';
+
+/// Учётка, под которой ещё никто не входил (свежая установка), — её данные
+/// тоже живут в своей папке, чтобы у [DataProvider] всегда были боксы.
+const String noAccountScope = 'none';
+
+/// Ключ данных учётки: сервер и uuid пользователя. Один uuid на двух
+/// стендах — разные учётки (базы стендов бывают копиями друг друга).
+String accountScopeId(String server, String userUuid) => GlobalState.digest(
+      '${normalizeServerAddress(server)}|${userUuid.trim()}',
+    );
+
+/// Отметка последнего входа в учётку — в общем `stringBox`: по ней
+/// [AccountDataStore.purgeStale] удаляет данные давно не входивших.
+String accountSeenKey(String scope) => 'account_seen:$scope';
+
+/// Боксы-справочники одной учётки и её служебные отметки синхронизации.
+///
+/// Решение 30.11.2026 (`docs/mobile-plan-components-accounts.md`, задача 3):
+/// справочники и задачи хранятся отдельно для каждой учётки, и смена учётки —
+/// это переключение, а не очистка. Тогда обходчик, вошедший без связи после
+/// коллеги, работает со своими данными, а не с пустым телефоном.
+class AccountBoxes {
+  AccountBoxes({
+    required this.scope,
+    required this.inventory,
+    required this.tasks,
+    required this.spareParts,
+    required this.repairs,
+    required this.consumptionNorms,
+    required this.typicalProblems,
+    required this.periodicityRules,
+    required this.usageUnits,
+    required this.equipmentStates,
+    required this.company,
+    required this.sessions,
+    required this.state,
+    this.recovered = const {},
+  });
+
+  final String scope;
+  final Box<InventoryRecord> inventory;
+  final Box<Task> tasks;
+  final Box<SparePart> spareParts;
+  final Box<Repair> repairs;
+  final Box<ConsumptionNorm> consumptionNorms;
+  final Box<TypicalProblem> typicalProblems;
+  final Box<PeriodicityRule> periodicityRules;
+  final Box<UsageUnit> usageUnits;
+  final Box<EquipmentState> equipmentStates;
+  final Box<Company> company;
+  final Box<Session> sessions;
+
+  /// Курсоры, ETag, кэш ППР, помещения, пояс — всё, что описывает данные
+  /// этой учётки ([DataProvider.accountStateKeys]).
+  final Box<String> state;
+
+  /// Базовые имена боксов, в которых при открытии не хватило записей —
+  /// им нужна полная синхронизация ([DataProvider.resyncRecoveredCacheBoxes]).
+  final Set<String> recovered;
+
+  Iterable<BoxBase<dynamic>> get all => [
+        inventory,
+        tasks,
+        spareParts,
+        repairs,
+        consumptionNorms,
+        typicalProblems,
+        periodicityRules,
+        usageUnits,
+        equipmentStates,
+        company,
+        sessions,
+        state,
+      ];
+
+  Future<void> close() => Future.wait([for (final box in all) box.close()]);
+}
+
+/// Где и как лежат данные учёток: `<корень Hive>/accounts/<ключ>/`.
+///
+/// Имена боксов — с ключом учётки (`inventory_<ключ>`): Hive различает боксы
+/// по имени, и с одинаковыми именами новую учётку нельзя было бы открыть,
+/// пока открыта прежняя.
+class AccountDataStore {
+  AccountDataStore(this.rootPath, {HiveInterface? hive}) : _hive = hive ?? Hive;
+
+  /// Корень базы Hive — каталог, где лежат общие боксы.
+  final String rootPath;
+  final HiveInterface _hive;
+
+  /// Корень по уже открытому боксу из корня (обычно `strings`).
+  factory AccountDataStore.besides(BoxBase<dynamic> rootBox) =>
+      AccountDataStore(File(rootBox.path!).parent.path);
+
+  /// Базовые имена боксов-справочников учётки — те же, что были у общих
+  /// боксов до разделения по учёткам.
+  static const String inventoryBox = 'inventory';
+  static const String tasksBox = 'tasks';
+  static const String sparePartsBox = 'spare_parts';
+  static const String repairsBox = 'repairs';
+  static const String consumptionNormsBox = 'consumption_norms';
+  static const String typicalProblemsBox = 'typical_problems';
+  static const String periodicityRulesBox = 'periodicity_rules';
+  static const String usageUnitsBox = 'usage_units';
+  static const String equipmentStatesBox = 'equipment_states';
+  static const String companyBox = 'company';
+  static const String sessionsBox = 'sessions';
+  static const String stateBox = 'account_state';
+
+  static const List<String> cacheBoxNames = [
+    inventoryBox,
+    tasksBox,
+    sparePartsBox,
+    repairsBox,
+    consumptionNormsBox,
+    typicalProblemsBox,
+    periodicityRulesBox,
+    usageUnitsBox,
+    equipmentStatesBox,
+    companyBox,
+    sessionsBox,
+  ];
+
+  /// Отметка выполненного переноса общих боксов в папку учётки.
+  static const String migrationKey = 'account_storage_v1';
+
+  String get _accountsPath => '$rootPath${Platform.pathSeparator}accounts';
+
+  String folderOf(String scope) =>
+      '$_accountsPath${Platform.pathSeparator}$scope';
+
+  static String boxNameOf(String base, String scope) => '${base}_$scope';
+
+  /// Открывает боксы учётки [scope], создавая папку при первом входе.
+  /// Нечитаемые записи справочников выбрасываются, а не роняют запуск
+  /// ([openCacheBox]).
+  Future<AccountBoxes> open(String scope) async {
+    final folder = folderOf(scope);
+    await Directory(folder).create(recursive: true);
+    final recovered = <String>{};
+    Future<Box<T>> openBox<T>(String base) async {
+      final result = await openCacheBox<T>(
+        boxNameOf(base, scope),
+        hive: _hive,
+        path: folder,
+      );
+      if (result.lostRecords) recovered.add(base);
+      return result.box;
+    }
+
+    return AccountBoxes(
+      scope: scope,
+      inventory: await openBox<InventoryRecord>(inventoryBox),
+      tasks: await openBox<Task>(tasksBox),
+      spareParts: await openBox<SparePart>(sparePartsBox),
+      repairs: await openBox<Repair>(repairsBox),
+      consumptionNorms: await openBox<ConsumptionNorm>(consumptionNormsBox),
+      typicalProblems: await openBox<TypicalProblem>(typicalProblemsBox),
+      periodicityRules: await openBox<PeriodicityRule>(periodicityRulesBox),
+      usageUnits: await openBox<UsageUnit>(usageUnitsBox),
+      equipmentStates: await openBox<EquipmentState>(equipmentStatesBox),
+      company: await openBox<Company>(companyBox),
+      sessions: await openBox<Session>(sessionsBox),
+      state: await openBox<String>(stateBox),
+      recovered: recovered,
+    );
+  }
+
+  /// Учётка, чьи данные лежат на телефоне сейчас, по отметкам `stringBox`
+  /// (`account_scope` и `account_scope_server`). Сервера в отметке нет
+  /// (прошлая версия) — [serverFallback], нынешний.
+  static String storedScope(Box<String> stringBox, String serverFallback) {
+    final user = (stringBox.get('account_scope') ?? '').trim();
+    if (user.isEmpty) return noAccountScope;
+    final server = stringBox.get('account_scope_server') ?? serverFallback;
+    return accountScopeId(server, user);
+  }
+
+  /// Переносит общие боксы-справочники прошлой версии в папку учётки, чьи
+  /// они были, — без повторной синхронизации. Ключи [accountKeys] из
+  /// `stringBox` переезжают в её бокс отметок.
+  ///
+  /// Повтор после обрыва безопасен: файл, уже перенесённый, повторно не
+  /// трогается, ключи пишутся поверх тех же значений, а отметка о переносе
+  /// ставится последней. Общие боксы к этому моменту не открыты.
+  Future<void> migrateLegacy({
+    required Box<String> stringBox,
+    required String serverFallback,
+    required List<String> accountKeys,
+  }) async {
+    if (stringBox.get(migrationKey) == '1') return;
+    final scope = storedScope(stringBox, serverFallback);
+    final folder = folderOf(scope);
+    await Directory(folder).create(recursive: true);
+    var moved = 0;
+    for (final base in cacheBoxNames) {
+      final legacy = File('$rootPath${Platform.pathSeparator}$base.hive');
+      final lock = File('$rootPath${Platform.pathSeparator}$base.lock');
+      if (await lock.exists()) await lock.delete();
+      if (!await legacy.exists()) continue;
+      final target = File(
+        '$folder${Platform.pathSeparator}${boxNameOf(base, scope)}.hive',
+      );
+      if (await target.exists()) {
+        // Папка учётки уже есть — её данные свежее общего бокса.
+        await legacy.delete();
+      } else {
+        await legacy.rename(target.path);
+        moved++;
+      }
+    }
+
+    final present = [
+      for (final key in accountKeys)
+        if (stringBox.containsKey(key)) key,
+    ];
+    if (present.isNotEmpty) {
+      final state = await _hive.openBox<String>(
+        boxNameOf(stateBox, scope),
+        path: folder,
+      );
+      await state.putAll({
+        for (final key in present) key: stringBox.get(key)!,
+      });
+      await state.close();
+      await stringBox.deleteAll(present);
+    }
+    // Перенесённой учётке — отметка входа сейчас: иначе очистка по сроку
+    // сочла бы её данные давними и удалила бы сразу после обновления.
+    await stringBox.put(
+      accountSeenKey(scope),
+      DateTime.now().toUtc().toIso8601String(),
+    );
+    await stringBox.put(migrationKey, '1');
+    debugPrint('[Accounts] общие справочники перенесены в учётку $scope: '
+        'боксов $moved, отметок ${present.length}');
+  }
+
+  /// Удаляет данные учёток, в которые не входили дольше [maxAge] (решение
+  /// 30.11.2026 — 30 дней). Учётку [activeScope] не трогает никогда; очереди
+  /// отправки лежат в общих боксах и здесь не участвуют вовсе.
+  ///
+  /// Учётке без отметки входа (папка появилась до отметок) отметка ставится
+  /// сейчас — отсчёт начинается с этого запуска. Возвращает удалённые ключи.
+  Future<List<String>> purgeStale({
+    required Box<String> stringBox,
+    required String activeScope,
+    required DateTime now,
+    Duration maxAge = const Duration(days: 30),
+  }) async {
+    final root = Directory(_accountsPath);
+    if (!await root.exists()) return const [];
+    final removed = <String>[];
+    await for (final entity in root.list(followLinks: false)) {
+      if (entity is! Directory) continue;
+      final scope =
+          entity.uri.pathSegments.where((segment) => segment.isNotEmpty).last;
+      if (scope == activeScope) continue;
+      final seenKey = accountSeenKey(scope);
+      final seen = DateTime.tryParse(stringBox.get(seenKey) ?? '');
+      if (seen == null) {
+        await stringBox.put(seenKey, now.toUtc().toIso8601String());
+        continue;
+      }
+      if (now.difference(seen) <= maxAge) continue;
+      try {
+        await entity.delete(recursive: true);
+        await stringBox.delete(seenKey);
+        removed.add(scope);
+      } catch (error) {
+        // Файл занят или каталог недоступен — попробуем при следующем запуске.
+        debugPrint('[Accounts] не удалось удалить данные учётки $scope: '
+            '$error');
+      }
+    }
+    return removed;
+  }
+}

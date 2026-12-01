@@ -140,12 +140,12 @@ void main() {
     test('кэш видимости прошлой версии стирается вместе с ППР', () async {
       final provider = await testDataProvider();
       GlobalState.dataProvider = provider;
-      await provider.stringBox.put(legacyPprWaitingVisibilityKey, '{}');
+      await provider.accountStateBox.put(legacyPprWaitingVisibilityKey, '{}');
 
       await provider.clearCachedData();
 
       expect(
-        provider.stringBox.containsKey(legacyPprWaitingVisibilityKey),
+        provider.accountStateBox.containsKey(legacyPprWaitingVisibilityKey),
         isFalse,
       );
     });

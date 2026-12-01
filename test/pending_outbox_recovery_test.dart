@@ -1,0 +1,270 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:qr_scan_industry/global_state.dart';
+import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/http/api.dart';
+import 'package:qr_scan_industry/src/model/periodic_task_request.dart';
+import 'package:qr_scan_industry/src/model/scan.dart';
+import 'package:qr_scan_industry/src/model/usage_update.dart';
+import 'package:qr_scan_industry/src/model/user.dart';
+
+import 'support/test_data_provider.dart';
+
+Scan _scan({
+  required String taskUuid,
+  String ownerUuid = 'user-1',
+  String? ownerServer,
+}) =>
+    Scan(
+      taskUuid: taskUuid,
+      resultStatus: 'closed',
+      taskTitle: 'Осмотр',
+      equipmentName: 'Компрессор',
+      files: const [],
+      comment: 'Ок',
+      priority: '',
+      equipmentUuid: 'eq-1',
+      faultUuid: '',
+      closedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+      periodicTaskUuid: 'pt-1',
+      eventId: 'evt-$taskUuid',
+      ownerUuid: ownerUuid,
+      ownerServer: ownerServer ?? API.baseUrl,
+    );
+
+PeriodicTaskRequest _problemReport({
+  required String id,
+  String ownerUuid = 'user-1',
+  String? ownerServer,
+}) =>
+    PeriodicTaskRequest(
+      equipmentUuid: 'eq-1',
+      title: 'Проблема $id',
+      description: 'Течь масла',
+      periodicityRule: 'once',
+      nextDueAt: '2026-12-01T10:00:00Z',
+      params: const {},
+      photos: const [],
+      ownerUuid: ownerUuid,
+      ownerServer: ownerServer ?? API.baseUrl,
+    );
+
+void main() {
+  late Directory dir;
+  late HttpServer server;
+  late DataProvider provider;
+  late String previousBaseUrl;
+
+  setUp(() async {
+    dir = await Directory.systemTemp.createTemp('pending_outbox_recovery');
+    Hive.init(dir.path);
+    Hive.registerAdapter(ScanAdapter(), override: true);
+    Hive.registerAdapter(UsageUpdateAdapter(), override: true);
+    Hive.registerAdapter(PeriodicTaskRequestAdapter(), override: true);
+    Hive.registerAdapter(UserAdapter(), override: true);
+
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    dotenv.testLoad(fileInput: 'API_ENDPOINT=http://127.0.0.1:${server.port}');
+    previousBaseUrl = API.baseUrl;
+    API.baseUrl = 'http://127.0.0.1:${server.port}';
+    API.retryConnectionNow();
+
+    provider = await testDataProvider();
+    GlobalState.dataProvider = provider;
+    final user = User(username: 'walker1', role: 'walker')
+      ..uuid = 'user-1'
+      ..JWTToken = 'jwt-token-1';
+    GlobalState.authUser = user;
+    await provider.userBox.put('auth_user', user);
+    provider.startAccessSession();
+  });
+
+  tearDown(() async {
+    await server.close(force: true);
+    API.baseUrl = previousBaseUrl;
+    API.retryConnectionNow();
+    GlobalState.authUser = null;
+    await Hive.close();
+    await dir.delete(recursive: true);
+  });
+
+  test(
+    'осмотр в scanPendingBox без таймстампа (или с битым) возвращается и уходит',
+    () async {
+      final paths = <String>[];
+      server.listen((req) async {
+        await req.drain<void>();
+        paths.add(req.uri.path);
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+        await req.response.close();
+      });
+
+      final noStamp = _scan(taskUuid: 'task-no-stamp');
+      final badStamp = _scan(taskUuid: 'task-bad-stamp');
+      await provider.scanPendingBox.put(noStamp.key(), noStamp);
+      await provider.scanPendingBox.put(badStamp.key(), badStamp);
+      await provider.stringBox.put(
+        'scan_pending_${badStamp.key()}',
+        'not-a-number',
+      );
+
+      await provider.syncScans();
+
+      expect(
+          paths,
+          containsAll([
+            '/v1/company/fault_inspections/task-no-stamp',
+            '/v1/company/fault_inspections/task-bad-stamp',
+          ]));
+      expect(provider.scanPendingBox.isEmpty, isTrue);
+      expect(provider.scanBox.isEmpty, isTrue);
+      expect(
+        provider.stringBox.containsKey('scan_pending_${badStamp.key()}'),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'syncScansFresh(requeuePendingNow: true) сразу повторяет мой осмотр в scanPendingBox и не трогает чужой',
+    () async {
+      final paths = <String>[];
+      server.listen((req) async {
+        await req.drain<void>();
+        paths.add(req.uri.path);
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+        await req.response.close();
+      });
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final mine = _scan(taskUuid: 'task-mine-pending', ownerUuid: 'user-1');
+      final foreign =
+          _scan(taskUuid: 'task-other-pending', ownerUuid: 'user-2');
+      await provider.scanPendingBox.put(mine.key(), mine);
+      await provider.scanPendingBox.put(foreign.key(), foreign);
+      await provider.stringBox.put('scan_pending_${mine.key()}', '$now');
+      await provider.stringBox.put('scan_pending_${foreign.key()}', '$now');
+
+      // Обычный фоновый проход уважает 120-секундный таймер.
+      await provider.syncScans();
+      expect(paths, isEmpty);
+      expect(provider.myInFlightScansCount, 1);
+
+      // Ручная синхронизация немедленно повторяет мой осмотр, не трогая чужой.
+      await provider.syncScansFresh(requeuePendingNow: true);
+      expect(paths, ['/v1/company/fault_inspections/task-mine-pending']);
+      expect(provider.scanPendingBox.containsKey(mine.key()), isFalse);
+      expect(provider.scanPendingBox.containsKey(foreign.key()), isTrue);
+      expect(provider.myInFlightScansCount, 0);
+    },
+  );
+
+  test(
+    'заявка в periodicTaskPendingBox без таймстампа возвращается, а requeuePendingNow обходит 120 с',
+    () async {
+      var posts = 0;
+      server.listen((req) async {
+        await req.drain<void>();
+        if (req.method == 'POST') {
+          posts++;
+          req.response
+            ..statusCode = 201
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'uuid': 'srv-pt-$posts'}));
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final noStamp = _problemReport(id: 'no-stamp');
+      final freshStamp = _problemReport(id: 'fresh-stamp');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await provider.periodicTaskPendingBox.put(noStamp.key(), noStamp);
+      await provider.periodicTaskPendingBox.put(freshStamp.key(), freshStamp);
+      await provider.stringBox.put(
+        'periodic_task_pending_${freshStamp.key()}',
+        '$now',
+      );
+
+      // Фоновый проход возвращает и отправляет только запись без таймстампа.
+      await provider.syncPeriodicTasks();
+      expect(posts, 1);
+      expect(
+        provider.periodicTaskPendingBox.containsKey(noStamp.key()),
+        isFalse,
+      );
+      expect(
+        provider.periodicTaskPendingBox.containsKey(freshStamp.key()),
+        isTrue,
+      );
+
+      // Ручной повтор сразу досылает заявку со свежим таймстампом.
+      await provider.syncPeriodicTasksFresh(requeuePendingNow: true);
+      expect(posts, 2);
+      expect(provider.periodicTaskPendingBox.isEmpty, isTrue);
+      expect(provider.periodicTaskBox.isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'deleteMyScans чистит scan_pending_* и maintenance_task_*, а myQueuedUsageCount включает pending-бокс',
+    () async {
+      final mine = _scan(taskUuid: 'task-reset-1', ownerUuid: 'user-1');
+      final foreign = _scan(taskUuid: 'task-reset-2', ownerUuid: 'user-2');
+      await provider.scanPendingBox.put(mine.key(), mine);
+      await provider.scanPendingBox.put(foreign.key(), foreign);
+      await provider.stringBox.put('scan_pending_${mine.key()}', '12345');
+      await provider.stringBox.put('scan_pending_${foreign.key()}', '12345');
+      await provider.stringBox.put('maintenance_task_task-reset-1', '1');
+      await provider.stringBox.put('maintenance_task_task-reset-2', '1');
+
+      await provider.deleteMyScans();
+
+      expect(provider.scanPendingBox.containsKey(mine.key()), isFalse);
+      expect(provider.scanPendingBox.containsKey(foreign.key()), isTrue);
+      expect(
+        provider.stringBox.containsKey('scan_pending_${mine.key()}'),
+        isFalse,
+      );
+      expect(
+        provider.stringBox.containsKey('scan_pending_${foreign.key()}'),
+        isTrue,
+      );
+      expect(
+        provider.stringBox.containsKey('maintenance_task_task-reset-1'),
+        isFalse,
+      );
+      expect(
+        provider.stringBox.containsKey('maintenance_task_task-reset-2'),
+        isTrue,
+      );
+
+      // Наработка в `scanUsagePendingBox` теперь видна в `myQueuedUsageCount`.
+      final usage = UsageUpdate(
+        usageParameterUuid: 'param-1',
+        usageParameterValue: 42,
+        equipmentUuid: 'eq-1',
+        createdAt: '2026-12-01T10:00:00Z',
+        ownerUuid: 'user-1',
+        ownerServer: API.baseUrl,
+      );
+      await provider.scanUsagePendingBox.put(usage.key(), usage);
+      expect(provider.myQueuedUsageCount, 1);
+      expect(provider.myInFlightUsageCount, 1);
+      expect(provider.myPendingUsageOnlyCount, 1);
+    },
+  );
+}

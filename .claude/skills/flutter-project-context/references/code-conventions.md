@@ -140,8 +140,11 @@ try { return reader.read().cast<T>(); } catch (_) { return const []; }
 синхронизацией), либо клади блок одной JSON-строкой (образец:
 `Task.sparePartUsage`).
 
-Боксы-кэши открываются через `_openCacheBox` в `main.dart`
-(`data/cache_box_opener.dart`, `openCacheBox`). Если бокс не открывается, он
+Боксы-кэши — это данные учётки. Они открываются из её папки через
+`AccountDataStore.open` (`data/account_data_store.dart`), а он — через
+`openCacheBox` (`data/cache_box_opener.dart`). Новый бокс-справочник
+добавляют в `AccountDataStore.cacheBoxNames` и `AccountBoxes`, а не открывают
+в `main.dart`. Если бокс не открывается, он
 не роняет запуск и не стирается целиком. Бокс переоткрывается ленивым (при
 открытии читаются только ключи), каждая запись читается отдельно, нечитаемые
 удаляются, файл сжимается, и бокс открывается заново. Пересоздание пустым —

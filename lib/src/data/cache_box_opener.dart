@@ -47,10 +47,11 @@ class CacheBoxOpenResult<T> {
 Future<CacheBoxOpenResult<T>> openCacheBox<T>(
   String name, {
   HiveInterface? hive,
+  String? path,
 }) async {
   final store = hive ?? Hive;
   try {
-    return CacheBoxOpenResult(await store.openBox<T>(name));
+    return CacheBoxOpenResult(await store.openBox<T>(name, path: path));
   } catch (error) {
     // Текст «не читается» ищут в logcat при разборе офлайн-сбоев — не менять.
     debugPrint('[Hive] бокс "$name" не читается ($error) — '
@@ -58,8 +59,8 @@ Future<CacheBoxOpenResult<T>> openCacheBox<T>(
   }
 
   try {
-    final dropped = await _dropUnreadableRecords<T>(store, name);
-    final box = await store.openBox<T>(name);
+    final dropped = await _dropUnreadableRecords<T>(store, name, path);
+    final box = await store.openBox<T>(name, path: path);
     debugPrint('[Hive] бокс "$name": отброшено нечитаемых записей — '
         '$dropped, сохранено — ${box.length}');
     return CacheBoxOpenResult(box, droppedRecords: dropped);
@@ -75,14 +76,19 @@ Future<CacheBoxOpenResult<T>> openCacheBox<T>(
       // Закрыть не вышло — удаление ниже всё равно попробует.
     }
   }
-  await store.deleteBoxFromDisk(name);
-  return CacheBoxOpenResult(await store.openBox<T>(name), recreated: true);
+  await store.deleteBoxFromDisk(name, path: path);
+  return CacheBoxOpenResult(await store.openBox<T>(name, path: path),
+      recreated: true);
 }
 
 /// Удаляет из бокса [name] записи, которые не читаются, и сжимает файл.
 /// Возвращает число удалённых.
-Future<int> _dropUnreadableRecords<T>(HiveInterface store, String name) async {
-  final lazy = await _openLazyAfterFailure<T>(store, name);
+Future<int> _dropUnreadableRecords<T>(
+  HiveInterface store,
+  String name,
+  String? path,
+) async {
+  final lazy = await _openLazyAfterFailure<T>(store, name, path);
   try {
     final unreadable = <dynamic>[];
     String? firstError;
@@ -115,6 +121,7 @@ Future<int> _dropUnreadableRecords<T>(HiveInterface store, String name) async {
 Future<LazyBox<T>> _openLazyAfterFailure<T>(
   HiveInterface store,
   String name,
+  String? path,
 ) async {
   const attempts = 5;
   for (var attempt = 1;; attempt++) {
@@ -123,6 +130,7 @@ Future<LazyBox<T>> _openLazyAfterFailure<T>(
       // удаления нечитаемых записей.
       return await store.openLazyBox<T>(
         name,
+        path: path,
         compactionStrategy: (entries, deletedEntries) => false,
       );
     } catch (_) {

@@ -17,6 +17,7 @@ import '../../strings.dart';
 import '../../settings.dart';
 import '../widgets/app_bottom_sheet.dart';
 import '../widgets/no_access.dart';
+import '../widgets/account_data_banner.dart';
 import '../widgets/support_status_banner.dart';
 import '../model/usage_update.dart';
 import '../repairs/repair_delete_dialog.dart';
@@ -162,19 +163,27 @@ class _QRActionsState extends State<QRActions> {
         ? Icons.report_gmailerrorred_rounded
         : Icons.sync_problem_rounded;
     final tone = rejected ? DialogTone.error : DialogTone.warning;
-    // Ремонты разбираются в своём разделе — окно ведёт туда кнопкой, а не
-    // только словами «откройте «Ремонты»».
+    // Ремонты и отклонённые осмотры/наработка разбираются по кнопке прямо из
+    // окна синхронизации, а не только словами.
     final opensRepairs = troubles.any((trouble) => trouble.opensRepairs);
+    final opensScans = troubles.any((trouble) => trouble.opensScans);
     // Работа версии ограничена (бэкенд `811c4dc`) — главная кнопка RuStore:
     // без обновления новых задач не будет. Итог отправки — строкой под
     // текстом, если всё ушло.
     final storeUri =
         troubles.any((trouble) => trouble.opensStore) ? report.storeUri : null;
     final note = report.sentNote;
+    Future<void> openScansResolution() async {
+      if (GlobalState.dataProvider.rejectedScans.isNotEmpty) {
+        await _onRejectedScans();
+      } else if (GlobalState.dataProvider.rejectedUsage.isNotEmpty) {
+        await _onRejectedUsage();
+      }
+    }
+
     Future<void> show({String? body, Widget? content, required String title}) async {
-      if (storeUri != null) {
-        // RuStore — главной кнопкой; если есть и ремонты для разбора, переход
-        // в «Ремонты» остаётся второй, а не пропадает.
+      if (storeUri != null || (opensRepairs && opensScans)) {
+        // Несколько целевых действий — показываем явные кнопки в одном окне.
         final choice = await showDialog<String>(
           context: context,
           builder: (ctx) => InfoDialog(
@@ -185,15 +194,26 @@ class _QRActionsState extends State<QRActions> {
             content: content,
             note: note,
             actions: [
-              DialogPrimaryButton(
-                label: MobileSupportStrings.openStore,
-                icon: Icons.arrow_circle_up_rounded,
-                onPressed: () => Navigator.of(ctx).pop('store'),
-              ),
+              if (storeUri != null)
+                DialogPrimaryButton(
+                  label: MobileSupportStrings.openStore,
+                  icon: Icons.arrow_circle_up_rounded,
+                  onPressed: () => Navigator.of(ctx).pop('store'),
+                ),
               if (opensRepairs)
+                storeUri == null
+                    ? DialogPrimaryButton(
+                        label: DialogStrings.syncOpenRepairs,
+                        onPressed: () => Navigator.of(ctx).pop('repairs'),
+                      )
+                    : DialogSecondaryButton(
+                        label: DialogStrings.syncOpenRepairs,
+                        onPressed: () => Navigator.of(ctx).pop('repairs'),
+                      ),
+              if (opensScans)
                 DialogSecondaryButton(
-                  label: DialogStrings.syncOpenRepairs,
-                  onPressed: () => Navigator.of(ctx).pop('repairs'),
+                  label: DialogStrings.syncResolveScans,
+                  onPressed: () => Navigator.of(ctx).pop('scans'),
                 ),
               DialogSecondaryButton(
                 label: DialogStrings.syncGotIt,
@@ -203,11 +223,16 @@ class _QRActionsState extends State<QRActions> {
           ),
         );
         if (!mounted) return;
-        if (choice == 'store') await openStoreLink(context, storeUri);
-        if (choice == 'repairs') _onRepairs();
+        if (choice == 'store' && storeUri != null) {
+          await openStoreLink(context, storeUri);
+        } else if (choice == 'repairs') {
+          _onRepairs();
+        } else if (choice == 'scans') {
+          await openScansResolution();
+        }
         return;
       }
-      if (!opensRepairs) {
+      if (!opensRepairs && !opensScans) {
         await showInfoDialog(
           context,
           icon: icon,
@@ -226,10 +251,18 @@ class _QRActionsState extends State<QRActions> {
         title: title,
         body: body,
         content: content,
-        confirmLabel: DialogStrings.syncOpenRepairs,
+        confirmLabel: opensRepairs
+            ? DialogStrings.syncOpenRepairs
+            : DialogStrings.syncResolveScans,
         cancelLabel: DialogStrings.syncGotIt,
       );
-      if (open && mounted) _onRepairs();
+      if (open && mounted) {
+        if (opensRepairs) {
+          _onRepairs();
+        } else {
+          await openScansResolution();
+        }
+      }
     }
 
     if (troubles.length == 1) {
@@ -463,6 +496,9 @@ class _QRActionsState extends State<QRActions> {
           // которые сами уже не уйдут, эта — о самом приложении. Над
           // кнопками разделов (решение 18.11).
           const SupportStatusBanner(),
+          // Учётка ни разу не синхронизировалась на этом телефоне — без
+          // связи у неё нет ни оборудования, ни задач (решение 30.11.2026).
+          const AccountDataBanner(),
           _PrimaryActionCard(
             icon: Icons.qr_code_scanner_rounded,
             title: Strings.scanner,

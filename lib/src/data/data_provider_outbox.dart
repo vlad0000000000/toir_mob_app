@@ -1936,27 +1936,36 @@ extension DataProviderOutbox on DataProvider {
   /// его наработку, и повтор отклонённого. Идущий фоновый проход такой осмотр
   /// уже пропустил («ждёт наработку», «отклонён») и к нему не вернётся, а
   /// присоединившись к нему, вызывающий получил бы ложное «не получилось».
-  Future<void> syncScansFresh() =>
-      _scanSync.runFresh(DataProvider._outboxPassGeneration, _syncScansImpl);
+  ///
+  /// [requeuePendingNow] — сразу вернуть мои записи из `scanPendingBox` в
+  /// `scanBox`, не дожидаясь 120-секундного таймера (безопасно, потому что
+  /// `runFresh` предварительно дожидается завершения идущего прохода).
+  Future<void> syncScansFresh({bool requeuePendingNow = false}) =>
+      _scanSync.runFresh(
+        DataProvider._outboxPassGeneration,
+        () => _syncScansImpl(requeuePendingNow: requeuePendingNow),
+      );
 
-  Future<void> _syncScansImpl() async {
-    // Проверяем pending сканы — возвращаем в scanBox те, что прождали 120 секунд
+  Future<void> _syncScansImpl({bool requeuePendingNow = false}) async {
+    // Проверяем pending-сканы: возвращаем в scanBox те, что прождали 120 с,
+    // потеряли/повредили timestamp в stringBox (обрыв между записью и
+    // таймстампом) либо были запрошены на немедленный повтор кнопкой
+    // «Синхронизировать данные».
     final pendingScans = scanPendingBox.values.toList();
     final now = DateTime.now().millisecondsSinceEpoch;
     for (final scan in pendingScans) {
-      final timestampKey = 'scan_pending_${scan.key()}';
+      final key = scan.key();
+      final timestampKey = 'scan_pending_$key';
       final timestampStr = stringBox.get(timestampKey);
-      if (timestampStr != null) {
-        final timestamp = int.tryParse(timestampStr);
-        if (timestamp != null) {
-          final elapsedSeconds = (now - timestamp) ~/ 1000;
-          // Удалённый, пока шёл проход («Сбросить осмотры»), не воскрешаем.
-          if (elapsedSeconds >= 120 && scanPendingBox.containsKey(scan.key())) {
-            // Прошло 120 секунд — возвращаем скан в scanBox для повторной попытки
-            await _moveScan(scan, from: scanPendingBox, to: scanBox);
-            await stringBox.delete(timestampKey);
-          }
-        }
+      final timestamp =
+          timestampStr == null ? null : int.tryParse(timestampStr);
+      final shouldRequeue = (requeuePendingNow && isMine(scan)) ||
+          timestamp == null ||
+          (now - timestamp) ~/ 1000 >= 120;
+      // Удалённый, пока шёл проход («Сбросить осмотры»), не воскрешаем.
+      if (shouldRequeue && scanPendingBox.containsKey(key)) {
+        await _moveScan(scan, from: scanPendingBox, to: scanBox);
+        await stringBox.delete(timestampKey);
       }
     }
 
@@ -2052,11 +2061,10 @@ extension DataProviderOutbox on DataProvider {
       }
 
       try {
-        // Перемещаем скан в pending перед отправкой
-        await _moveScan(scan, from: scanBox, to: scanPendingBox);
-
-        // Сохраняем timestamp текущей попытки
+        // Сначала фиксируем timestamp, потом перекладываем в pending — чтобы
+        // обрыв процесса между операциями не оставил запись без таймстампа.
         await stringBox.put(timestampKey, now.toString());
+        await _moveScan(scan, from: scanBox, to: scanPendingBox);
 
         if (switched()) {
           await returnToQueue();
@@ -2329,27 +2337,34 @@ extension DataProviderOutbox on DataProvider {
   /// бы как отклонённые: присоединившись к нему, кнопка ответила бы «не всё
   /// отправлено» по тому, что даже не пробовала. Проход по-прежнему один —
   /// идущий дожидаемся.
-  Future<void> syncPeriodicTasksFresh() => _periodicTaskSync.runFresh(
-      DataProvider._outboxPassGeneration, _syncPeriodicTasksImpl);
+  /// [requeuePendingNow] — сразу вернуть мои заявки из `periodicTaskPendingBox`
+  /// в `periodicTaskBox`, не дожидаясь 120-секундного таймера.
+  Future<void> syncPeriodicTasksFresh({bool requeuePendingNow = false}) =>
+      _periodicTaskSync.runFresh(
+        DataProvider._outboxPassGeneration,
+        () => _syncPeriodicTasksImpl(requeuePendingNow: requeuePendingNow),
+      );
 
-  Future<void> _syncPeriodicTasksImpl() async {
-    // Проверяем pending задачи — возвращаем в periodicTaskBox те, что прождали 120 секунд
+  Future<void> _syncPeriodicTasksImpl({bool requeuePendingNow = false}) async {
+    // Проверяем pending-задачи: возвращаем в periodicTaskBox те, что прождали
+    // 120 с, остались без валидного timestamp либо запрошены на немедленный
+    // повтор ручной синхронизацией.
     final pendingTasks = periodicTaskPendingBox.values.toList();
     final now = DateTime.now().millisecondsSinceEpoch;
     for (final task in pendingTasks) {
-      final timestampKey = 'periodic_task_pending_${task.key()}';
+      final key = task.key();
+      final timestampKey = 'periodic_task_pending_$key';
       final timestampStr = stringBox.get(timestampKey);
-      if (timestampStr != null) {
-        final timestamp = int.tryParse(timestampStr);
-        if (timestamp != null) {
-          final elapsedSeconds = (now - timestamp) ~/ 1000;
-          if (elapsedSeconds >= 120) {
-            // Прошло 120 секунд - возвращаем задачу в periodicTaskBox для повторной попытки
-            await periodicTaskPendingBox.delete(task.key());
-            await stringBox.delete(timestampKey);
-            await periodicTaskBox.put(task.key(), task);
-          }
-        }
+      final timestamp =
+          timestampStr == null ? null : int.tryParse(timestampStr);
+      final shouldRequeue = (requeuePendingNow && isMine(task)) ||
+          timestamp == null ||
+          (now - timestamp) ~/ 1000 >= 120;
+      if (shouldRequeue && periodicTaskPendingBox.containsKey(key)) {
+        // Сначала кладём в основной бокс, потом удаляем из pending.
+        await periodicTaskBox.put(key, task);
+        await periodicTaskPendingBox.delete(key);
+        await stringBox.delete(timestampKey);
       }
     }
 
@@ -2379,12 +2394,11 @@ extension DataProviderOutbox on DataProvider {
       bool switched() =>
           isStaleCacheGeneration(generation) || session != _accessSession;
       try {
-        // Перемещаем задачу в pending перед отправкой
-        await periodicTaskBox.delete(task.key());
-        await periodicTaskPendingBox.put(task.key(), task);
-
-        // Сохраняем timestamp текущей попытки
+        // Сначала фиксируем timestamp и пишем в pending, потом убираем из
+        // основного бокса — чтобы падение процесса не потеряло заявку.
         await stringBox.put(timestampKey, now.toString());
+        await periodicTaskPendingBox.put(task.key(), task);
+        await periodicTaskBox.delete(task.key());
 
         // Перекладка — три ожидания: сменись за них аккаунт, задача A
         // создалась бы от имени B. Заявка уже «в полёте» с отметкой — вернётся

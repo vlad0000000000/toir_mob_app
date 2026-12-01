@@ -51,7 +51,7 @@ class _NoLazyHive implements HiveInterface {
     String? collection,
     @Deprecated('Use encryptionCipher instead') List<int>? encryptionKey,
   }) =>
-      Hive.openBox<E>(name);
+      Hive.openBox<E>(name, path: path);
 
   @override
   Future<LazyBox<E>> openLazyBox<E>(
@@ -74,7 +74,7 @@ class _NoLazyHive implements HiveInterface {
 
   @override
   Future<void> deleteBoxFromDisk(String name, {String? path}) =>
-      Hive.deleteBoxFromDisk(name);
+      Hive.deleteBoxFromDisk(name, path: path);
 
   @override
   dynamic noSuchMethod(Invocation invocation) =>
@@ -260,7 +260,7 @@ void main() {
         final provider = await testDataProvider();
         GlobalState.dataProvider = provider;
         for (final key in lookupEtagKeys) {
-          await provider.stringBox.put(key, '"etag"');
+          await provider.accountStateBox.put(key, '"etag"');
         }
 
         await provider.resyncRecoveredCacheBoxes([
@@ -276,7 +276,8 @@ void main() {
         expect(provider.isTypicalProblemsWriteIncomplete, isTrue);
         expect(provider.isSparePartsWriteIncomplete, isTrue);
         for (final key in lookupEtagKeys) {
-          expect(provider.stringBox.containsKey(key), isFalse, reason: key);
+          expect(provider.accountStateBox.containsKey(key), isFalse,
+              reason: key);
         }
       },
     );
@@ -285,7 +286,7 @@ void main() {
       final provider = await testDataProvider();
       GlobalState.dataProvider = provider;
       for (final key in lookupEtagKeys) {
-        await provider.stringBox.put(key, '"etag"');
+        await provider.accountStateBox.put(key, '"etag"');
       }
 
       await provider.resyncRecoveredCacheBoxes(['tasks', 'repairs']);
@@ -295,7 +296,7 @@ void main() {
       expect(provider.isTypicalProblemsWriteIncomplete, isFalse);
       expect(provider.isSparePartsWriteIncomplete, isFalse);
       for (final key in lookupEtagKeys) {
-        expect(provider.stringBox.get(key), '"etag"', reason: key);
+        expect(provider.accountStateBox.get(key), '"etag"', reason: key);
       }
     });
   });

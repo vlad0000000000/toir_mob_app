@@ -1574,6 +1574,7 @@ void main() {
           typicalProblemBox: provider.typicalProblemBox,
           periodicityRuleBox: provider.periodicityRuleBox,
           stringBox: faultyStrings,
+          accountStateBox: provider.accountStateBox,
           usageUnitBox: provider.usageUnitBox,
           companyBox: provider.companyBox,
           equipmentStateBox: provider.equipmentStateBox,
