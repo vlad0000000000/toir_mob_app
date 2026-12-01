@@ -8,7 +8,7 @@
 | Dart | 3.7.0 |
 | JDK | **17 — обязательно** (Gradle 8.x поддерживает Java ≤ 20, JDK 21 ломает сборку) |
 | AGP / Kotlin | 8.1.1 / 2.1.10 |
-| compileSdk / NDK | 35 / 25.1.8937393 |
+| compileSdk / NDK | 35 / 26.3.11579264 |
 | Пакет Dart | `qr_scan_industry` |
 
 Версия приложения берётся **из `.env`**, а не из `pubspec.yaml` (там `0.0.1+2`,
@@ -74,6 +74,20 @@ keytool -genkeypair -v -keystore android/app/<SIGN_STORE_FILE> \
 
 Пути к Flutter и Android SDK. Не в git, но обязателен —
 `settings.gradle` содержит `assert flutterSdkPath != null`.
+
+---
+
+## Интеграционный тест Android
+
+Из корня проекта, когда эмулятор Android запущен и виден в `adb devices`:
+
+```powershell
+.\integration_test\run_android.ps1 -DeviceId emulator-5554
+```
+
+Скрипт собирает временную копию с отдельным Android ID и фиктивным `.env`.
+Тест запускает приложение, проверяет отказ во входе и повторную отправку
+формы через локальный HTTP-сервер внутри эмулятора. Для разрешения Dart-зависимостей из кэша доступен `-Offline`.
 
 ---
 
