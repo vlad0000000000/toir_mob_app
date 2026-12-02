@@ -11,6 +11,7 @@ import '../../src/http/api.dart';
 import '../../src/http/token_refresher.dart';
 import '../../src/model/access_profile.dart';
 import '../../src/model/company.dart';
+import '../../src/model/component_target.dart';
 import '../../src/model/inventory_record.dart';
 import '../../src/model/pending_repair.dart';
 import '../../src/model/pending_repair_update.dart';
@@ -187,6 +188,12 @@ class DataProvider {
   /// Отметки синхронизации вошедшей учётки — [accountStateKeys].
   Box<String> accountStateBox;
 
+  /// Структура оборудования вошедшей учётки для работы без сети
+  /// ([AccountBoxes.equipmentComponents], бэкенд `c5d685d`). `null` — кэша
+  /// структуры нет (тесты, собранные без него): выбор компонента тогда —
+  /// только онлайн.
+  Box<String>? equipmentComponentBox;
+
   /// Где лежат данные учёток. `null` — по корню бокса `strings`.
   final AccountDataStore? _accountStoreOverride;
   late final AccountDataStore _accountStore =
@@ -223,6 +230,7 @@ class DataProvider {
       required this.consumptionNormBox,
       required this.periodicTaskBox,
       required this.periodicTaskPendingBox,
+      this.equipmentComponentBox,
       String? activeAccountScope,
       AccountDataStore? accountStore})
       : _activeScope = activeAccountScope,
@@ -701,6 +709,7 @@ class DataProvider {
         companyBox,
         sessionBox,
         accountStateBox,
+        if (equipmentComponentBox case final box?) box,
       ];
 
   /// Переключает данные на учётку [scope]: открывает её боксы, затем
@@ -728,6 +737,7 @@ class DataProvider {
       companyBox = next.company;
       sessionBox = next.sessions;
       accountStateBox = next.state;
+      equipmentComponentBox = next.equipmentComponents;
       // Ещё раз — уже после подмены боксов (ревью 01.12.2026): проход,
       // начатый между первым сбросом и подменой, взял поколение новой
       // учётки, а данные запросил прежней, и его фиксация легла бы в боксы
@@ -3280,8 +3290,42 @@ class DataProvider {
   Future<void> saveEquipmentCursor(DateTime? value) =>
       _writeCursor(_equipmentCursorKey, value);
 
+  /// Сервер не знает `include=components` (до бэкенда `c5d685d`) — до конца
+  /// сеанса оборудование синхронизируется без структуры.
+  bool equipmentComponentsUnsupported = false;
+
+  /// Структура оборудования ни разу не легла в кэш этой учётки целиком
+  /// (учётка заведена до `c5d685d` или кэш был без бокса): следующий проход
+  /// оборудования — полный, иначе дельта принесла бы структуру только
+  /// изменившимся карточкам.
+  bool get equipmentComponentsMissing =>
+      !equipmentComponentsUnsupported &&
+      equipmentComponentBox != null &&
+      !accountStateBox.containsKey(_equipmentComponentsKey);
+
+  /// Отметка «структура оборудования загружена полным проходом».
+  static const String _equipmentComponentsKey = 'equipment_components_at';
+
+  Future<void> markEquipmentComponentsLoaded() => accountStateBox.put(
+        _equipmentComponentsKey,
+        DateTime.now().toUtc().toIso8601String(),
+      );
+
+  /// Компоненты оборудования [equipmentUuid] из кэша структуры — все, и
+  /// отключённые (для подписей старых задач). `null` — структуры этой
+  /// карточки в кэше нет: выбор компонента тогда — онлайн.
+  List<EquipmentComponentItem>? cachedEquipmentComponents(
+    String equipmentUuid,
+  ) {
+    final raw = equipmentComponentBox?.get(equipmentUuid);
+    if (raw == null) return null;
+    return decodeEquipmentComponents(raw);
+  }
+
   bool get isEquipmentWriteIncomplete =>
       _fullResyncBases.contains(AccountDataStore.inventoryBox) ||
+      // Структуру приносит тот же проход: потерянную вернёт полный.
+      _fullResyncBases.contains(AccountDataStore.equipmentComponentsBox) ||
       (!_memoryOnlyBases.contains(AccountDataStore.inventoryBox) &&
           accountStateBox.get(_equipmentWriteKey) == '1');
 

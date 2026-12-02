@@ -168,3 +168,13 @@ SyncPage<T> parseSyncPage<T>(
     resyncRequired: parseResyncRequired(decoded),
   );
 }
+
+/// Сервер не знает `include=components` (до бэкенда `c5d685d` он отвечает
+/// 422 на первую же страницу): синхронизация оборудования идёт без
+/// структуры, выбор компонента остаётся онлайн.
+class IncludeComponentsUnsupported implements Exception {
+  const IncludeComponentsUnsupported();
+
+  @override
+  String toString() => 'IncludeComponentsUnsupported';
+}

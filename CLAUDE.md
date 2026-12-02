@@ -53,12 +53,12 @@ These break user data or the build if ignored. Full detail lives in the skill.
 
 ```bash
 flutter pub get
-flutter analyze     # baseline: 93 infos, zero warnings/errors; any warning is your regression
-flutter test        # baseline: green, 934 tests in 76 files
+flutter analyze     # baseline: 92 infos, zero warnings/errors; any warning is your regression
+flutter test        # baseline: green, 961 tests in 79 files
 flutter run -d <device>
 ```
 
-`flutter test` is green and must stay green — 76 suites under `test/`, covering
+`flutter test` is green and must stay green — 79 suites under `test/`, covering
 the symmetry of the `Repair`, `PendingRepair` and `Scan` Hive adapters, how the
 inspection and repair outboxes classify a failure (retry, reject, or treat as
 already delivered), spare-part consumption and write-off, the insufficient-stock
@@ -74,5 +74,5 @@ the loop handed it the wrong object.
 
 The analyzer only started applying rules in August 2026 — `analysis_options.yaml`
 had included a package that was never a dependency, so nothing but the built-in
-checks ran. The 93 remaining findings are all `info` and pre-date that fix;
+checks ran. The 92 remaining findings are all `info` and pre-date that fix;
 working through them is separate from keeping the baseline free of warnings.

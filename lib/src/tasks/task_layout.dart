@@ -10,6 +10,7 @@ class TaskComponentKey {
     required this.segments,
     this.codes = const [],
     this.uuid,
+    this.pathUuids = const [],
   });
 
   /// UUID компонента (с префиксом `uuid:` при отсутствии пути) либо
@@ -28,6 +29,11 @@ class TaskComponentKey {
 
   /// UUID компонента, если он известен.
   final String? uuid;
+
+  /// UUID каждого уровня [segments] от корня до компонента
+  /// (`target.path_uuids`, бэкенд `c5d685d`). Пустой — цепочки нет: ветки
+  /// дерева тогда сводятся по именам.
+  final List<String> pathUuids;
 }
 
 /// Разделитель сегментов в ключах узлов дерева. Не « › »: имя компонента
@@ -66,12 +72,17 @@ TaskComponentKey? taskComponentOf(Task task) {
         ? fromServer
         : (label == null ? const <String>[] : _splitPathSegments(label));
     if (segments.isNotEmpty) {
+      // Цепочка uuid — только вровень с сегментами от сервера.
+      final chain = task.targetPathUuids ?? const <String>[];
       return TaskComponentKey(
         _pathKeyOf(segments),
         segments.join(kComponentPathSeparator),
         segments: segments,
         codes: codes,
         uuid: uuid,
+        pathUuids: fromServer.isNotEmpty && chain.length == segments.length
+            ? chain
+            : const [],
       );
     }
     return TaskComponentKey(
@@ -205,19 +216,28 @@ TaskLayout buildTaskLayout(
   final top = <String, List<Task>>{};
   final roots = <String, _MutableComponentNode>{};
 
-  // Разные компоненты с одинаковым путём (два блока «Привод» с разными
-  // кодами) — разные секции, а не одна (ревью 01.12.2026). Остальным ключ —
-  // путь: родительский блок у узла известен только по имени, и так задачи
-  // блока и его узлов сходятся в одну ветку.
-  final uuidsByPath = <String, Set<String>>{};
+  // Ветки дерева — по uuid компонентов (бэкенд `c5d685d`, `path_uuids`), а не
+  // по именам: два физических блока «Привод» — две ветки, даже если задачи
+  // есть только на их узлах (ревью 01.12.2026). Для каждого уровня пути
+  // собираем, какие uuid под ним известны: из полных цепочек и из самих
+  // компонентов задач. Задача без цепочки (снимок прошлой версии, кэш
+  // прошлой версии) встаёт на уровень по имени, если под этим именем ровно
+  // один известный uuid; их несколько — к какому относится, не сказать.
+  final uuidsAt = <String, Set<String>>{};
   for (final task in tasks) {
     if (groupNameOf(task).isEmpty) continue;
     final component = taskComponentOf(task);
-    final uuid = component?.uuid;
-    if (component == null || uuid == null || component.label.isEmpty) {
-      continue;
+    if (component == null || component.label.isEmpty) continue;
+    final chain = component.pathUuids;
+    for (var i = 0; i < component.segments.length; i++) {
+      final prefixKey = _pathKeyOf(component.segments.sublist(0, i + 1));
+      final isLeaf = i == component.segments.length - 1;
+      final known =
+          chain.isNotEmpty ? chain[i] : (isLeaf ? component.uuid : null);
+      if (known != null && known.isNotEmpty) {
+        (uuidsAt[prefixKey] ??= {}).add(known);
+      }
     }
-    (uuidsByPath[component.key] ??= {}).add(uuid);
   }
 
   for (final task in tasks) {
@@ -237,19 +257,37 @@ TaskLayout buildTaskLayout(
       continue;
     }
 
-    final ambiguous = (uuidsByPath[component.key]?.length ?? 0) > 1;
-    // Родительский блок известен только по имени. Если блоков с таким путём
-    // несколько (два «Привода»), к какому из них относится узел — не
-    // сказать: показываем его отдельной секцией с полным путём, а не в
-    // третьем, ложном «Приводе» (ревью 01.12.2026).
-    final ancestorAmbiguous = [
-      for (var i = 1; i < component.segments.length; i++)
-        component.segments.sublist(0, i),
-    ].any((prefix) => (uuidsByPath[_pathKeyOf(prefix)]?.length ?? 0) > 1);
-    if (ancestorAmbiguous) {
-      final nodeKey = ambiguous
-          ? '${component.key}#full#${component.uuid}'
-          : '${component.key}#full';
+    final chain = component.pathUuids;
+    // Ключ каждого уровня: uuid из цепочки; без неё — сам компонент на
+    // последнем уровне, единственный известный uuid под этим именем выше,
+    // иначе — имя.
+    final levelKeys = <String>[];
+    var ambiguousAncestor = false;
+    for (var i = 0; i < component.segments.length; i++) {
+      final prefixKey = _pathKeyOf(component.segments.sublist(0, i + 1));
+      final isLeaf = i == component.segments.length - 1;
+      if (chain.isNotEmpty) {
+        levelKeys.add('uuid:${chain[i]}');
+        continue;
+      }
+      final own = isLeaf ? component.uuid : null;
+      if (own != null && own.isNotEmpty) {
+        levelKeys.add('uuid:$own');
+        continue;
+      }
+      final known = uuidsAt[prefixKey] ?? const <String>{};
+      if (known.length == 1) {
+        levelKeys.add('uuid:${known.single}');
+      } else {
+        if (known.length > 1 && !isLeaf) ambiguousAncestor = true;
+        levelKeys.add(prefixKey);
+      }
+    }
+    // Предок известен только по имени, а блоков с таким именем несколько:
+    // показываем компонент отдельной секцией с полным путём, а не в
+    // ложной общей ветке (ревью 01.12.2026).
+    if (ambiguousAncestor) {
+      final nodeKey = '${component.key}#full#${levelKeys.last}';
       final node = roots.putIfAbsent(
         nodeKey,
         () => _MutableComponentNode(nodeKey, component.label),
@@ -258,18 +296,13 @@ TaskLayout buildTaskLayout(
       continue;
     }
     var level = roots;
-    final prefix = <String>[];
     late _MutableComponentNode current;
     for (var i = 0; i < component.segments.length; i++) {
       final segment = component.segments[i];
       final rawCode = i < component.codes.length ? component.codes[i] : null;
       final segCode =
           rawCode != null && rawCode.trim().isNotEmpty ? rawCode.trim() : null;
-      prefix.add(segment);
-      final isLeaf = i == component.segments.length - 1;
-      final nodeKey = isLeaf && ambiguous
-          ? '${_pathKeyOf(prefix)}#${component.uuid}'
-          : _pathKeyOf(prefix);
+      final nodeKey = levelKeys[i];
       current = level.putIfAbsent(
         nodeKey,
         () => _MutableComponentNode(nodeKey, segment, code: segCode),

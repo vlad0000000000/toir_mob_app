@@ -59,7 +59,7 @@ http/api.dart          ядро: baseUrl, jwtToken, таймауты, _client, �
 | POST | `/v1/auth/login` | `login()` |
 | GET | `/v1/user/me` (профиль доступа и блок `company` — флаги компании, `CompanyFlags`) | `me()` |
 | GET | `/v1/company/me` — только вход и сервер прошлой версии, у которого в `/user/me` нет блока `company` | `getCompany()` |
-| GET | `/v1/company/equipment` (`?equipment_uuids=…&include=structure` — активные компоненты для формы ремонта) | `getEquipment()`, `getEquipmentComponents()` |
+| GET | `/v1/company/equipment` (`?equipment_uuids=…&include=structure` — дерево одной карточки онлайн; `include=components` — структура каждой карточки в окне синхронизации, бэкенд `c5d685d`, без кода компонента; старый сервер отвечает 422 — `IncludeComponentsUnsupported`) | `getEquipment()`, `getEquipmentComponents()`, `getEquipmentWithComponentsPage()` |
 | GET | `/v1/company/equipment/states` | `getEquipmentStates()` — условный GET: `If-None-Match` с сохранённым ETag, 304 — бокс не трогаем (`conditional_cache.dart`, бэкенд `81f644c`) |
 | GET | `/v1/company/equipment/usage-unit-types` | `getUsageUnitTypes()` — условный GET, как у состояний |
 | PATCH | `/v1/company/equipment/{uuid}/usage-parameters/{uuid}` | `updateUsageParameter()` — `Idempotency-Key` = `UsageUpdate.eventId`, ставится перед первой отправкой и пишется в бокс до запроса (бэкенд `81f644c`) |
@@ -579,7 +579,11 @@ workspace, задача 3. Справочники и задачи хранятс
   md5 от нормализованного адреса сервера и uuid пользователя. Боксы называются
   с ключом учётки (`inventory_<ключ>`): Hive различает боксы по имени, и так
   новую учётку можно открыть, пока открыта прежняя.
-- **Что в них.** Одиннадцать боксов-справочников (`AccountDataStore.cacheBoxNames`)
+- **Что в них.** Двенадцать боксов-справочников (`AccountDataStore.cacheBoxNames`;
+  двенадцатый — структура оборудования `equipment_components`: uuid карточки →
+  массив компонентов строкой JSON, пишется той же фиксацией, что оборудование,
+  `DataProvider.cachedEquipmentComponents`; пока полный проход её ни разу не
+  положил — `equipment_components_at` нет, — проход оборудования полный)
   и бокс отметок `account_state` (`DataProvider.accountStateBox`). В отметках —
   `DataProvider.accountStateKeys`: курсоры и отметки полной сверки справочников,
   формат оборудования, ETag, кэш ППР, помещения, пояс, `last_sync_date`. Там

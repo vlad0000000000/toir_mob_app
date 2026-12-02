@@ -194,6 +194,7 @@ Future<void> main() async {
       typicalProblemBox: account.typicalProblems,
       stringBox: stringBox,
       accountStateBox: account.state,
+      equipmentComponentBox: account.equipmentComponents,
       periodicityRuleBox: account.periodicityRules,
       taskBox: account.tasks,
       companyBox: account.company,

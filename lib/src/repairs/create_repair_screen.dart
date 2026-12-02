@@ -87,6 +87,18 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     bool showUnavailableSnack = true,
   }) async {
     final seq = ++_componentsSeq;
+    // Структура — из кэша учётки (бэкенд `c5d685d`): выбор компонента у
+    // станка работает и без связи. Онлайн — только по «Повторить» или когда
+    // структуры этой карточки в кэше нет.
+    final cached = GlobalState.dataProvider
+        .cachedEquipmentComponents(widget.equipment.uuid);
+    if (cached != null && !userRetry) {
+      _componentsLoad.value = EquipmentComponentsLoadState.ready(
+        activeEquipmentComponents(cached),
+        found: true,
+      );
+      return;
+    }
     if (userRetry) {
       // Ручной «Повторить» обязан пробовать сеть честно, минуя 30-секундное
       // окно недоступности.
@@ -148,6 +160,14 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       }
     } catch (e) {
       if (!mounted || seq != _componentsSeq) return;
+      // Связи нет, а структура в кэше есть — берём её.
+      if (cached != null && isOfflineError(e)) {
+        _componentsLoad.value = EquipmentComponentsLoadState.ready(
+          activeEquipmentComponents(cached),
+          found: true,
+        );
+        return;
+      }
       // Без связи или при сбое форма остаётся рабочей: ремонт можно создать
       // на всё оборудование, а структуру перечитать кнопкой «Повторить».
       _componentsLoad.value = EquipmentComponentsLoadState.error(

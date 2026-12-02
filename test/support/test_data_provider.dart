@@ -46,6 +46,7 @@ Future<DataProvider> testDataProvider() async {
     typicalProblemBox: await open<TypicalProblem>('typical_problems'),
     stringBox: await open<String>('strings'),
     accountStateBox: await open<String>('account_state'),
+    equipmentComponentBox: await open<String>('equipment_components'),
     periodicityRuleBox: await open<PeriodicityRule>('periodicity_rules'),
     taskBox: await open<Task>('tasks'),
     companyBox: await open<Company>('company'),

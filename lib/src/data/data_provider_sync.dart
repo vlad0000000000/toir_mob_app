@@ -41,7 +41,8 @@ extension DataProviderSync on DataProvider {
         if (cursor != null &&
             inventoryBox.isNotEmpty &&
             !isEquipmentWriteIncomplete &&
-            !isEquipmentFullResyncDue) {
+            !isEquipmentFullResyncDue &&
+            !equipmentComponentsMissing) {
           await _syncInventoryIncremental(cursor, generation, fromSeq);
         } else {
           await _syncInventoryFull(generation, fromSeq);
@@ -101,12 +102,12 @@ extension DataProviderSync on DataProvider {
   /// [requestedSeq] — номер событий оборудования на начало прохода, см.
   /// [syncInventory].
   Future<void> _syncInventoryFull(int generation, int requestedSeq) async {
-    final window = await loadSyncWindow(
-      api.getEquipmentPage,
+    final loaded = await _loadEquipmentWindow(
       since: DateTime.utc(1970),
       fullPass: true,
-      guard: _guardPagingLimit,
     );
+    final window = loaded.window;
+    final components = loaded.components;
     final all = window.items;
     // Пока мы качали, обходчик мог выйти и войти другим — тогда всё
     // загруженное принадлежит прошлому аккаунту, и фиксация его отбросит
@@ -125,6 +126,13 @@ extension DataProviderSync on DataProvider {
       await markEquipmentWriteStarted();
       await inventoryBox.clear();
       await inventoryBox.putAll(merged);
+      // Структура — тем же проходом и той же фиксацией: целиком заново.
+      final structure = equipmentComponentBox;
+      if (components != null && structure != null) {
+        await structure.clear();
+        await structure.putAll(components);
+        await markEquipmentComponentsLoaded();
+      }
       // Снова пришедшее — уже не удалено. Списаний полный проход не сообщает:
       // их подтянет [_loadArchivedEquipmentIfNeeded] — отметку стираем.
       await rememberRemovedEquipment(deleted: const [], restored: merged.keys);
@@ -136,6 +144,50 @@ extension DataProviderSync on DataProvider {
     });
   }
 
+
+  /// Окно оборудования — со структурой каждой карточки (`include=components`,
+  /// бэкенд `c5d685d`), а сервер прошлой версии её не знает — без неё.
+  /// `components` `null` — структуры в этот раз нет, бокс не трогаем.
+  Future<
+      ({
+        SyncWindow<InventoryRecord> window,
+        Map<String, String>? components,
+      })> _loadEquipmentWindow({
+    required DateTime since,
+    required bool fullPass,
+  }) async {
+    if (!equipmentComponentsUnsupported && equipmentComponentBox != null) {
+      try {
+        final window = await loadSyncWindow(
+          api.getEquipmentWithComponentsPage,
+          since: since,
+          fullPass: fullPass,
+          guard: _guardPagingLimit,
+        );
+        return (
+          window: (
+            items: [for (final item in window.items) item.record],
+            deleted: window.deleted,
+            syncUntil: window.syncUntil,
+          ),
+          components: {
+            for (final item in window.items)
+              if (item.components case final json?) item.record.uuid: json,
+          },
+        );
+      } on IncludeComponentsUnsupported {
+        // До конца сеанса не спрашиваем: ответ сервера не изменится.
+        equipmentComponentsUnsupported = true;
+      }
+    }
+    final window = await loadSyncWindow(
+      api.getEquipmentPage,
+      since: since,
+      fullPass: fullPass,
+      guard: _guardPagingLimit,
+    );
+    return (window: window, components: null);
+  }
   /// Догружает оборудование, изменившееся с момента [cursor].
   ///
   /// Курсор двигаем последним: оборванный проход повторит то же окно, а
@@ -146,12 +198,12 @@ extension DataProviderSync on DataProvider {
     int generation,
     int requestedSeq,
   ) async {
-    final window = await loadSyncWindow(
-      api.getEquipmentPage,
+    final loaded = await _loadEquipmentWindow(
       since: cursor.subtract(DataProvider.syncOverlap),
       fullPass: false,
-      guard: _guardPagingLimit,
     );
+    final window = loaded.window;
+    final components = loaded.components;
     // Сервер не понял инкрементальный режим — откатываемся на полный
     // проход, чтобы не принять «всё подряд» за список изменений.
     if (window.syncUntil == null) {
@@ -170,6 +222,15 @@ extension DataProviderSync on DataProvider {
         });
       }
       if (deleted.isNotEmpty) await inventoryBox.deleteAll(deleted);
+      // Карточка пришла — её структура целиком новая (правка структуры
+      // двигает `equipment.updated_at`); удалена — структура тоже.
+      final structure = equipmentComponentBox;
+      if (structure != null) {
+        if (components != null && components.isNotEmpty) {
+          await structure.putAll(components);
+        }
+        if (deleted.isNotEmpty) await structure.deleteAll(deleted);
+      }
       // `deleted` — подтверждение удаления: взятые задачи такого
       // оборудования остаются видны ([isTaskEquipmentShown]).
       await rememberRemovedEquipment(

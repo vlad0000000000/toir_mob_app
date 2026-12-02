@@ -75,6 +75,12 @@ class Task {
   /// запись из кэша прошлой версии.
   final List<String?>? targetPathCodes;
 
+  /// UUID компонентов для сегментов [targetPathSegments], от корня до
+  /// [targetComponentUuid] (`target.path_uuids`, бэкенд `c5d685d`). Дерево
+  /// задач строит ветки по ним и так различает одноимённые блоки. `null` —
+  /// сервер их не прислал или запись кэша прошлой версии: тогда по именам.
+  final List<String>? targetPathUuids;
+
   Task({
     required this.uuid,
     required this.resultStatus,
@@ -94,6 +100,7 @@ class Task {
     this.targetComponentUuid,
     this.targetPathSegments,
     this.targetPathCodes,
+    this.targetPathUuids,
   });
 
   /// Цель задачи из ответа сервера: снимок экземпляра важнее шаблона, как и
@@ -126,6 +133,29 @@ class Task {
       return null;
     }
     return List.unmodifiable(target.pathCodes);
+  }
+
+  /// [targetPathUuids] из ответа сервера. У снимка экземпляра, выданного до
+  /// `c5d685d`, их нет (бэкенд дозаполняет старым снимкам только коды) —
+  /// тогда берём из шаблона (`periodic_task.target`), если он про тот же
+  /// компонент с тем же путём.
+  static List<String>? _targetPathUuidsOf(
+    ComponentTarget? instanceTarget,
+    Object? periodicTaskJson,
+  ) {
+    final target = _effectiveTargetOf(instanceTarget, periodicTaskJson);
+    if (target == null || !target.isComponent) return null;
+    if (target.pathUuids.isNotEmpty) return target.pathUuids;
+    final template = periodicTaskJson is Map
+        ? ComponentTarget.fromJson(periodicTaskJson['target'])
+        : null;
+    if (template == null ||
+        template.pathUuids.isEmpty ||
+        template.componentUuid != target.componentUuid ||
+        template.path.join('\u001F') != target.path.join('\u001F')) {
+      return null;
+    }
+    return template.pathUuids;
   }
 
   /// Подпись целевого узла/компонента для показа и поиска: приоритет у
@@ -218,6 +248,7 @@ class Task {
       targetPathCodes: _targetPathCodesOf(
         _effectiveTargetOf(target, json['periodic_task']),
       ),
+      targetPathUuids: _targetPathUuidsOf(target, json['periodic_task']),
     );
   }
 
@@ -327,6 +358,14 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       targetPathCodes = null;
     }
+    // Uuid сегментов пути — ещё дальше в конец, по тому же правилу (бэкенд
+    // `c5d685d`): у записей прошлых версий их нет, дерево тогда по именам.
+    List<String>? targetPathUuids;
+    try {
+      targetPathUuids = (reader.read() as List?)?.cast<String>();
+    } catch (_) {
+      targetPathUuids = null;
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -346,6 +385,7 @@ class TaskAdapter extends TypeAdapter<Task> {
       targetComponentUuid: targetComponentUuid,
       targetPathSegments: targetPathSegments,
       targetPathCodes: targetPathCodes,
+      targetPathUuids: targetPathUuids,
     );
   }
 
@@ -384,5 +424,6 @@ class TaskAdapter extends TypeAdapter<Task> {
     writer.write(obj.targetComponentUuid);
     writer.write(obj.targetPathSegments);
     writer.write(obj.targetPathCodes);
+    writer.write(obj.targetPathUuids);
   }
 }

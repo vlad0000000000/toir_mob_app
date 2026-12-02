@@ -54,6 +54,7 @@ class AccountBoxes {
     required this.company,
     required this.sessions,
     required this.state,
+    required this.equipmentComponents,
     this.recovered = const {},
     this.inMemory = const {},
   });
@@ -74,6 +75,12 @@ class AccountBoxes {
   /// Курсоры, ETag, кэш ППР, помещения, пояс — всё, что описывает данные
   /// этой учётки ([DataProvider.accountStateKeys]).
   final Box<String> state;
+
+  /// Структура оборудования для работы без сети (`include=components`, бэкенд
+  /// `c5d685d`): ключ — uuid оборудования, значение — массив компонентов
+  /// строкой JSON, как его прислал сервер. Без своего адаптера: формат
+  /// компонента в Hive не закрепляется.
+  final Box<String> equipmentComponents;
 
   /// Базовые имена боксов, в которых при открытии не хватило записей —
   /// им нужна полная синхронизация ([DataProvider.resyncRecoveredCacheBoxes]).
@@ -98,6 +105,7 @@ class AccountBoxes {
         company,
         sessions,
         state,
+        equipmentComponents,
       ];
 
   Future<void> close() => Future.wait([for (final box in all) box.close()]);
@@ -147,6 +155,7 @@ class AccountDataStore {
   static const String equipmentStatesBox = 'equipment_states';
   static const String companyBox = 'company';
   static const String sessionsBox = 'sessions';
+  static const String equipmentComponentsBox = 'equipment_components';
   static const String stateBox = 'account_state';
 
   static const List<String> cacheBoxNames = [
@@ -161,6 +170,7 @@ class AccountDataStore {
     equipmentStatesBox,
     companyBox,
     sessionsBox,
+    equipmentComponentsBox,
   ];
 
   /// Отметка выполненного переноса общих боксов в папку учётки.
@@ -255,6 +265,7 @@ class AccountDataStore {
           equipmentStates: await openBox<EquipmentState>(equipmentStatesBox),
           company: await openBox<Company>(companyBox),
           sessions: await openBox<Session>(sessionsBox),
+          equipmentComponents: await openBox<String>(equipmentComponentsBox),
           state: state,
           recovered: recovered,
           inMemory: inMemory,
@@ -279,6 +290,10 @@ class AccountDataStore {
         await state.delete('etag_equipment_states');
       case usageUnitsBox:
         await state.delete('etag_usage_unit_types');
+      // Структуру приносит синхронизация оборудования: потерянное вернёт её
+      // полный проход.
+      case equipmentComponentsBox:
+        await state.put('equipment_write_in_progress', '1');
       case periodicityRulesBox:
         await state.delete('etag_periodicity_rules');
       // Задачи синхронизируются целиком, но отметка готовности к работе без

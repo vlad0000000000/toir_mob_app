@@ -1,5 +1,13 @@
 part of 'api.dart';
 
+/// Карточка оборудования и её компоненты строкой JSON из
+/// `include=components` (бэкенд `c5d685d`). `components` `null` — сервер
+/// массив не прислал.
+typedef EquipmentWithComponents = ({
+  InventoryRecord record,
+  String? components,
+});
+
 /// Собирает uuid со всех страниц [loadPage] (страница — сырой JSON-список,
 /// аргумент — смещение). Короткая страница — последняя. [maxPages] —
 /// предохранитель от бесконечного цикла, если сервер не уважает `skip`.
@@ -180,6 +188,70 @@ extension EquipmentApi on API {
     );
   }
 
+
+  /// Окно оборудования вместе с деревом компонентов каждой карточки
+  /// (`include=components`, бэкенд `c5d685d`): полное и инкрементальное, тем
+  /// же протоколом, что [getEquipmentPage]. У компонента — `uuid`,
+  /// `parent_uuid`, `kind`, `name`, `position`, `is_active`, `path`; кода
+  /// нет. Отключённые приходят тоже.
+  ///
+  /// Сервер прошлой версии отвечает 422 на первую страницу —
+  /// [IncludeComponentsUnsupported].
+  Future<SyncPage<EquipmentWithComponents>> getEquipmentWithComponentsPage({
+    int limit = 100,
+    int offset = 0,
+    DateTime? updatedSince,
+    DateTime? syncUntil,
+    bool cursorMode = false,
+    String? cursor,
+  }) async {
+    _guardOffline();
+    if (API.jwtToken == null) {
+      throw Exception('Not authenticated');
+    }
+
+    final url = Uri.parse('${API.baseUrl}/v1/company/equipment/').replace(
+      queryParameters: {
+        ...syncPageParams(
+          limit: limit,
+          offset: offset,
+          updatedSince: updatedSince,
+          syncUntil: syncUntil,
+          cursorMode: cursorMode,
+          cursor: cursor,
+        ),
+        'include': 'components',
+      },
+    );
+
+    final response = await _client.get(
+      url,
+      headers: {
+        'Authorization': 'Bearer ${API.jwtToken}',
+      },
+    ).timeout(API._readTimeout);
+
+    if (response.statusCode == 422 && cursor != null) {
+      throw const SyncCursorRejected();
+    }
+    if (response.statusCode == 422) {
+      throw const IncludeComponentsUnsupported();
+    }
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw Exception('Failed to load inventory: ${response.statusCode}');
+    }
+    const utf8Decoder = Utf8Decoder(allowMalformed: true);
+    return parseSyncPage(
+      jsonDecode(utf8Decoder.convert(response.bodyBytes)),
+      (json) => (
+        record: InventoryRecord.fromJson(json),
+        components: json['components'] is List
+            ? jsonEncode(json['components'])
+            : null,
+      ),
+      'Failed to load inventory',
+    );
+  }
   Future<List<InventoryRecord>> getInventoryRecords(
       {limit = 10, offset = 0}) async {
     _guardOffline();
