@@ -5028,10 +5028,21 @@ class DataProvider {
   /// сюда не попадают и никогда не переводят очередь в «отклонённые».
   static const int maxConsecutiveOutboxFailures = 5;
   static const Duration minOutboxEscalationWindow = Duration(minutes: 30);
+  @visibleForTesting
   DateTime Function() outboxClock = DateTime.now;
   final Map<String, ({int count, DateTime firstAt})> _usageFailureState = {};
   final Map<String, ({int count, DateTime firstAt})> _periodicTaskFailureState =
       {};
+
+  /// Одноразовое предупреждение для обходчика, если при старте пришлось
+  /// восстанавливать или пересоздавать повреждённый бокс очереди отправки.
+  String? pendingStorageRecoveryNotice;
+
+  String? consumeStorageRecoveryNotice() {
+    final notice = pendingStorageRecoveryNotice;
+    pendingStorageRecoveryNotice = null;
+    return notice;
+  }
 
   /// Оборудование по локальному `id`. `null` — его нет в справочнике.
   ///

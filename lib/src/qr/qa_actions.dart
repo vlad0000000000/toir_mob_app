@@ -53,7 +53,7 @@ class _QRActionsState extends State<QRActions> {
     // главной.
     GlobalState.dataProvider.accessProfile.addListener(_onAccessChanged);
     if (GlobalState.isAuthorized) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
         NotificationsService.instance.bootstrap();
         // Страховка: после свежей установки логин мог не дотянуть до
         // запуска foreground-сервиса (race с навигацией и т. п.). Поднимаем
@@ -61,8 +61,21 @@ class _QRActionsState extends State<QRActions> {
         // отсюда не показывается: его задают только вход и настройки
         // уведомлений, а здесь без разрешения сервис просто не стартует.
         PushNotificationsController.instance.ensureRunning();
-        // Отказ мог прийти, пока приложение было закрыто или обходчик был в
-        // другом разделе: очередь сохранила причину в Hive.
+        // Сначала показываем предупреждение о потере записей очереди (если
+        // было), и только после его закрытия — разбор конфликта осмотра,
+        // чтобы два окна не открылись друг поверх друга.
+        final recoveryNotice =
+            GlobalState.dataProvider.consumeStorageRecoveryNotice();
+        if (recoveryNotice != null && mounted) {
+          await showInfoDialog(
+            context,
+            icon: Icons.warning_amber_rounded,
+            tone: DialogTone.warning,
+            title: 'Хранилище очередей восстановлено',
+            body: recoveryNotice,
+          );
+        }
+        if (!mounted) return;
         _openConflict();
       });
       _refreshPpr();

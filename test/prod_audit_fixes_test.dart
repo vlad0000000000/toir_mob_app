@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -45,6 +46,76 @@ class _PartialItemAdapter extends TypeAdapter<_PartialItem> {
   @override
   void write(BinaryWriter writer, _PartialItem obj) =>
       writer.writeString(obj.name);
+}
+
+class _FailRestoreOpenHive implements HiveInterface {
+  @override
+  Future<Box<E>> openBox<E>(
+    String name, {
+    HiveCipher? encryptionCipher,
+    KeyComparator? keyComparator,
+    CompactionStrategy? compactionStrategy,
+    bool crashRecovery = true,
+    String? path,
+    Uint8List? bytes,
+    String? collection,
+    @Deprecated('Use encryptionCipher instead') List<int>? encryptionKey,
+  }) {
+    if (name.endsWith('__restore')) {
+      throw const FileSystemException('No space left on device');
+    }
+    return Hive.openBox<E>(
+      name,
+      path: path,
+      crashRecovery: crashRecovery,
+      bytes: bytes,
+    );
+  }
+
+  @override
+  Future<LazyBox<E>> openLazyBox<E>(
+    String name, {
+    HiveCipher? encryptionCipher,
+    KeyComparator? keyComparator,
+    CompactionStrategy? compactionStrategy,
+    bool crashRecovery = true,
+    String? path,
+    String? collection,
+    @Deprecated('Use encryptionCipher instead') List<int>? encryptionKey,
+  }) =>
+      compactionStrategy == null
+          ? Hive.openLazyBox<E>(
+              name,
+              path: path,
+              crashRecovery: crashRecovery,
+            )
+          : Hive.openLazyBox<E>(
+              name,
+              path: path,
+              crashRecovery: crashRecovery,
+              compactionStrategy: compactionStrategy,
+            );
+
+  @override
+  bool isBoxOpen(String name) => Hive.isBoxOpen(name);
+
+  @override
+  Box<E> box<E>(String name) => Hive.box<E>(name);
+
+  @override
+  LazyBox<E> lazyBox<E>(String name) => Hive.lazyBox<E>(name);
+
+  @override
+  Future<bool> boxExists(String name, {String? path}) =>
+      Hive.boxExists(name, path: path);
+
+  @override
+  Future<void> deleteBoxFromDisk(String name, {String? path}) =>
+      Hive.deleteBoxFromDisk(name, path: path);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
 }
 
 Future<T> _ignoringOrphanedHiveErrors<T>(Future<T> Function() body) {
@@ -117,28 +188,229 @@ void main() {
       return provider;
     }
 
-    test('openGlobalBox спасает читаемые записи и не роняет старт на битом боксе',
-        () async {
+    test(
+        'openGlobalBox сохраняет и ротирует бэкапы при реальной потере, '
+        'убирает бэкап и не тревожит при обрыве хвоста (dropped == 0), и '
+        'запрещает тихий inMemory при allowInMemory: false', () async {
+      // 1. Реальная потеря записи (dropped == 1): бэкап сохраняется,
+      // hasConfirmedLoss == true.
       final raw = await Hive.openBox<_PartialItem>('partial_global');
       await raw.put('good', const _PartialItem('ok'));
       await raw.put('bad', const _PartialItem('broken-entry'));
       await raw.close();
 
       final result = await _ignoringOrphanedHiveErrors(
-        () => openGlobalBox<_PartialItem>('partial_global'),
+        () => openGlobalBox<_PartialItem>(
+          'partial_global',
+          backupDir: dir.path,
+          allowInMemory: false,
+        ),
       );
       expect(result.repaired, isTrue);
+      expect(result.hasConfirmedLoss, isTrue);
+      expect(result.inMemory, isFalse);
       expect(result.droppedRecords, 1);
       expect(result.box.get('good')?.name, 'ok');
       expect(result.box.containsKey('bad'), isFalse);
+      expect(result.backupPath, isNotNull);
+      expect(File(result.backupPath!).existsSync(), isTrue);
 
-      // Полностью повреждённый файл тоже открывается без исключения.
-      final corruptFile = File('${dir.path}/corrupt_global.hive');
-      await corruptFile.writeAsBytes(List<int>.filled(64, 0xFF));
-      final recovered = await openGlobalBox<String>('corrupt_global');
+      // 2. Ротация бэкапов: при 3+ реальных поломках на диске остаётся <= 2
+      // резервных копий на один бокс.
+      await result.box.close();
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final b = await Hive.openBox<_PartialItem>('partial_global');
+        await b.put('bad-$attempt', const _PartialItem('broken-entry'));
+        await b.close();
+        final r = await _ignoringOrphanedHiveErrors(
+          () => openGlobalBox<_PartialItem>(
+            'partial_global',
+            backupDir: dir.path,
+            allowInMemory: false,
+          ),
+        );
+        expect(r.hasConfirmedLoss, isTrue);
+        await r.box.close();
+      }
+      final partialBackups = dir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.contains('partial_global.corrupt_'))
+          .toList();
+      expect(partialBackups.length, lessThanOrEqualTo(2));
+
+      // 3. Обычный обрыв хвоста (процесс убит посреди записи 5-го элемента):
+      // уцелели 4 из 5, dropped == 0, truncatedLoss == false,
+      // hasConfirmedLoss == false (ложной тревоги нет), НО резервная копия
+      // сохраняется (с ротацией до 2 штук), чтобы ни одна обрезка не теряла
+      // исходные байты.
+      final tailed = await Hive.openBox<String>('truncated_tail');
+      for (var i = 1; i <= 5; i++) {
+        await tailed.put('k$i', 'value-$i-payload');
+      }
+      await tailed.close();
+      final tailFile = File('${dir.path}/truncated_tail.hive');
+      final tailBytes = await tailFile.readAsBytes();
+      final truncatedTailBytes = tailBytes.sublist(0, tailBytes.length - 5);
+      // Отрезаем последние 5 байт недописанной 5-й записи.
+      await tailFile.writeAsBytes(truncatedTailBytes, flush: true);
+
+      final recovered = await _ignoringOrphanedHiveErrors(
+        () => openGlobalBox<String>(
+          'truncated_tail',
+          backupDir: dir.path,
+          allowInMemory: false,
+        ),
+      );
       expect(recovered.box.isOpen, isTrue);
-      await recovered.box.put('k', 'v');
-      expect(recovered.box.get('k'), 'v');
+      expect(recovered.repaired, isTrue);
+      expect(recovered.droppedRecords, 0);
+      expect(recovered.recreated, isFalse);
+      expect(recovered.truncatedLoss, isFalse);
+      expect(recovered.hasConfirmedLoss, isFalse);
+      expect(recovered.backupPath, isNotNull);
+      expect(File(recovered.backupPath!).existsSync(), isTrue);
+      expect(File(recovered.backupPath!).readAsBytesSync(), truncatedTailBytes);
+      expect(recovered.box.length, 4);
+
+      // 3б. Порча байта типа ключа (5-й байт кадра != 0 и != 1) вместе с
+      // правдоподобной большой длиной: классификатор ловит это как повреждение
+      // (truncatedLoss == true), и бэкап сохранён.
+      final badKeyTypeBox = await Hive.openBox<String>('bad_key_type');
+      for (var i = 1; i <= 5; i++) {
+        await badKeyTypeBox.put('k$i', 'value-$i-payload');
+      }
+      await badKeyTypeBox.close();
+      final badKeyFile = File('${dir.path}/bad_key_type.hive');
+      final badKeyBytes = Uint8List.fromList(await badKeyFile.readAsBytes());
+      final badKeyFirstLen =
+          ByteData.sublistView(badKeyBytes, 0, 4).getUint32(0, Endian.little);
+      // Ставим правдоподобную длину (например, 4096 > остатка) и битый keyType (0x7F).
+      ByteData.sublistView(badKeyBytes, badKeyFirstLen, badKeyFirstLen + 4)
+          .setUint32(0, 4096, Endian.little);
+      badKeyBytes[badKeyFirstLen + 4] = 0x7F;
+      await badKeyFile.writeAsBytes(badKeyBytes, flush: true);
+
+      final badKeyRecovered = await _ignoringOrphanedHiveErrors(
+        () => openGlobalBox<String>(
+          'bad_key_type',
+          backupDir: dir.path,
+          allowInMemory: false,
+        ),
+      );
+      expect(badKeyRecovered.box.length, 1);
+      expect(badKeyRecovered.truncatedLoss, isTrue);
+      expect(badKeyRecovered.hasConfirmedLoss, isTrue);
+      expect(badKeyRecovered.backupPath, isNotNull);
+      expect(File(badKeyRecovered.backupPath!).existsSync(), isTrue);
+
+      // 3в. Хвост из одних нулей (типично для ext4/f2fs после сбоя питания):
+      // все 5 записей целы, ложной тревоги нет (hasConfirmedLoss == false),
+      // копия при этом сохраняется.
+      final zeroTailBox = await Hive.openBox<String>('zero_tail');
+      for (var i = 1; i <= 5; i++) {
+        await zeroTailBox.put('k$i', 'value-$i-payload');
+      }
+      await zeroTailBox.close();
+      final zeroTailFile = File('${dir.path}/zero_tail.hive');
+      final zeroTailBytes = await zeroTailFile.readAsBytes();
+      await zeroTailFile.writeAsBytes(
+        [...zeroTailBytes, ...List<int>.filled(64, 0)],
+        flush: true,
+      );
+
+      final zeroTailRecovered = await _ignoringOrphanedHiveErrors(
+        () => openGlobalBox<String>(
+          'zero_tail',
+          backupDir: dir.path,
+          allowInMemory: false,
+        ),
+      );
+      expect(zeroTailRecovered.box.length, 5);
+      expect(zeroTailRecovered.truncatedLoss, isFalse);
+      expect(zeroTailRecovered.hasConfirmedLoss, isFalse);
+      expect(zeroTailRecovered.backupPath, isNotNull);
+      expect(File(zeroTailRecovered.backupPath!).existsSync(), isTrue);
+
+      // 4. Повреждение байта в середине файла (5 записей, побит байт во 2-й):
+      // Hive обрезает файл на 2-й записи, уцелела 1 из 5, dropped == 0,
+      // НО truncatedLoss == true -> hasConfirmedLoss == true, бэкап сохранён!
+      final midBox = await Hive.openBox<String>('mid_corrupt');
+      for (var i = 1; i <= 5; i++) {
+        await midBox.put('k$i', 'value-$i-payload');
+      }
+      await midBox.close();
+      final midFile = File('${dir.path}/mid_corrupt.hive');
+      final midBytes = Uint8List.fromList(await midFile.readAsBytes());
+      // Вычисляем конец 1-го кадра по его 4-байтной длине little-endian.
+      final firstFrameLen =
+          ByteData.sublistView(midBytes, 0, 4).getUint32(0, Endian.little);
+      // Портим байт тела 2-го кадра (после его 4-байтной длины): CRC упадёт,
+      // хотя весь кадр целиком помещается до конца файла.
+      midBytes[firstFrameLen + 6] ^= 0xFF;
+      await midFile.writeAsBytes(midBytes, flush: true);
+
+      final midRecovered = await _ignoringOrphanedHiveErrors(
+        () => openGlobalBox<String>(
+          'mid_corrupt',
+          backupDir: dir.path,
+          allowInMemory: false,
+        ),
+      );
+      expect(midRecovered.box.isOpen, isTrue);
+      expect(midRecovered.box.length, 1);
+      expect(midRecovered.truncatedLoss, isTrue);
+      expect(midRecovered.hasConfirmedLoss, isTrue);
+      expect(midRecovered.backupPath, isNotNull);
+      expect(File(midRecovered.backupPath!).existsSync(), isTrue);
+      expect(File(midRecovered.backupPath!).readAsBytesSync(), midBytes);
+
+      // 5. Повреждение старшего байта поля длины 2-го кадра (> 32 МБ):
+      // не принимается за обрыв хвоста — truncatedLoss == true, бэкап сохранён.
+      final lenBox = await Hive.openBox<String>('mid_corrupt_len');
+      for (var i = 1; i <= 5; i++) {
+        await lenBox.put('k$i', 'value-$i-payload');
+      }
+      await lenBox.close();
+      final lenFile = File('${dir.path}/mid_corrupt_len.hive');
+      final lenBytes = Uint8List.fromList(await lenFile.readAsBytes());
+      final lenFirstFrame =
+          ByteData.sublistView(lenBytes, 0, 4).getUint32(0, Endian.little);
+      // Портим старший байт длины 2-го кадра (offset + 3) -> > 128 МБ.
+      lenBytes[lenFirstFrame + 3] = 0x10;
+      await lenFile.writeAsBytes(lenBytes, flush: true);
+
+      final lenRecovered = await _ignoringOrphanedHiveErrors(
+        () => openGlobalBox<String>(
+          'mid_corrupt_len',
+          backupDir: dir.path,
+          allowInMemory: false,
+        ),
+      );
+      expect(lenRecovered.box.length, 1);
+      expect(lenRecovered.truncatedLoss, isTrue);
+      expect(lenRecovered.hasConfirmedLoss, isTrue);
+      expect(lenRecovered.backupPath, isNotNull);
+      expect(File(lenRecovered.backupPath!).existsSync(), isTrue);
+
+      // 6. Если переписать очередь на диск не вышло, при allowInMemory: false
+      // openGlobalBox бросает StateError вместо тихой работы в памяти.
+      final diskFullBox = await Hive.openBox<_PartialItem>('disk_full_queue');
+      await diskFullBox.put('good', const _PartialItem('ok'));
+      await diskFullBox.put('bad', const _PartialItem('broken-entry'));
+      await diskFullBox.close();
+
+      await expectLater(
+        _ignoringOrphanedHiveErrors(
+          () => openGlobalBox<_PartialItem>(
+            'disk_full_queue',
+            hive: _FailRestoreOpenHive(),
+            backupDir: dir.path,
+            allowInMemory: false,
+          ),
+        ),
+        throwsA(isA<StateError>()),
+      );
     });
 
     test('isProblemReportRejected считает FormatException отказом', () {

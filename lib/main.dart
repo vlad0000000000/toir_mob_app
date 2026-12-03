@@ -131,34 +131,79 @@ Future<void> main() async {
   await _bootstrapAndRun();
 }
 
+bool _bootstrapping = false;
+bool _pushPortInitialized = false;
+bool _pushControllerInitialized = false;
+bool _pushRouterInitialized = false;
+bool _hiveInitialized = false;
+String? _resolvedHiveDir;
+bool _debugLoopStarted = false;
+
 Future<void> _bootstrapAndRun() async {
+  if (_bootstrapping) return;
+  _bootstrapping = true;
   try {
-    // Push/foreground-service использует dart:isolate и недоступен в Web.
+    // Пошаговая одноразовая инициализация push/foreground-service: если упадёт
+    // один из шагов, «Повторить запуск» продолжит со следующего без дублей.
     if (!kIsWeb) {
-      FlutterForegroundTask.initCommunicationPort();
-      PushNotificationsController.instance.init();
-      await PushNotificationRouter.init();
+      if (!_pushPortInitialized) {
+        FlutterForegroundTask.initCommunicationPort();
+        _pushPortInitialized = true;
+      }
+      if (!_pushControllerInitialized) {
+        PushNotificationsController.instance.init();
+        _pushControllerInitialized = true;
+      }
+      if (!_pushRouterInitialized) {
+        await PushNotificationRouter.init();
+        _pushRouterInitialized = true;
+      }
     }
 
-    await dotenv.load(fileName: ".env");
-
-    PackageInfo packageInfo = await PackageInfo.fromPlatform();
-    if (kIsWeb) {
-      await Hive.initFlutter();
-    } else {
-      // Путь не зависит от версии приложения: иначе обновление открывало бы
-      // пустую базу и теряло неотправленные осмотры. Подробности и перенос
-      // данных прошлой версии — в HiveStorageLocation.
-      await Hive.initFlutter(await HiveStorageLocation.resolve(packageInfo));
+    if (!dotenv.isInitialized) {
+      await dotenv.load(fileName: ".env");
     }
+
+    if (!_hiveInitialized) {
+      PackageInfo packageInfo = await PackageInfo.fromPlatform();
+      if (kIsWeb) {
+        await Hive.initFlutter();
+      } else {
+        // Путь не зависит от версии приложения: иначе обновление открывало бы
+        // пустую базу и теряло неотправленные осмотры. Подробности и перенос
+        // данных прошлой версии — в HiveStorageLocation.
+        _resolvedHiveDir = await HiveStorageLocation.resolve(packageInfo);
+        await Hive.initFlutter(_resolvedHiveDir);
+      }
+      _hiveInitialized = true;
+    }
+    final hiveDir = _resolvedHiveDir;
 
     _registerHiveAdapters();
+
+    final recoveredQueues = <String>{};
+    Future<Box<T>> openQueueOrGlobalBox<T>(
+      String name, {
+      String? queueLabel,
+    }) async {
+      final result = await openGlobalBox<T>(
+        name,
+        backupDir: hiveDir,
+        allowInMemory: false,
+      );
+      if (result.hasConfirmedLoss && queueLabel != null) {
+        recoveredQueues.add(queueLabel);
+      }
+      return result.box;
+    }
 
     // Справочники и задачи — свои у каждой учётки (решение 30.11.2026,
     // [AccountDataStore]). Сначала общие настройки: по их отметкам видно, чьи
     // данные открывать.
-    final stringBoxResult = await openGlobalBox<String>('strings');
-    final stringBox = stringBoxResult.box;
+    final stringBox = await openQueueOrGlobalBox<String>(
+      'strings',
+      queueLabel: 'служебные настройки и журнал отправки',
+    );
     final accountStore = AccountDataStore.besides(stringBox);
     // Общие справочники прошлой версии — в папку учётки, чьи они были, до
     // открытия: обновление не должно стоить обходчику ни синхронизации, ни
@@ -178,22 +223,41 @@ Future<void> _bootstrapAndRun() async {
     final accountScope = AccountDataStore.storedScope(stringBox, API.baseUrl);
     final account = await accountStore.open(accountScope);
 
-    final userBox = (await openGlobalBox<User>('users')).box;
-    final scanBox = (await openGlobalBox<Scan>('scans')).box;
-    final scanUsageBox = (await openGlobalBox<UsageUpdate>('usage_scans')).box;
-    final scanPendingBox = (await openGlobalBox<Scan>('pending_scans')).box;
-    final scanUsagePendingBox =
-        (await openGlobalBox<UsageUpdate>('pending_usage_scans')).box;
-    final pendingRepairBox =
-        (await openGlobalBox<PendingRepair>('pending_repairs')).box;
+    final userBox = await openQueueOrGlobalBox<User>('users');
+    final scanBox = await openQueueOrGlobalBox<Scan>(
+      'scans',
+      queueLabel: 'осмотры',
+    );
+    final scanUsageBox = await openQueueOrGlobalBox<UsageUpdate>(
+      'usage_scans',
+      queueLabel: 'показания наработки',
+    );
+    final scanPendingBox = await openQueueOrGlobalBox<Scan>(
+      'pending_scans',
+      queueLabel: 'осмотры',
+    );
+    final scanUsagePendingBox = await openQueueOrGlobalBox<UsageUpdate>(
+      'pending_usage_scans',
+      queueLabel: 'показания наработки',
+    );
+    final pendingRepairBox = await openQueueOrGlobalBox<PendingRepair>(
+      'pending_repairs',
+      queueLabel: 'черновики ремонтов',
+    );
     final pendingRepairUpdateBox =
-        (await openGlobalBox<PendingRepairUpdate>('pending_repair_updates'))
-            .box;
-    final periodicTaskBox =
-        (await openGlobalBox<PeriodicTaskRequest>('periodic_tasks')).box;
+        await openQueueOrGlobalBox<PendingRepairUpdate>(
+      'pending_repair_updates',
+      queueLabel: 'правки ремонтов',
+    );
+    final periodicTaskBox = await openQueueOrGlobalBox<PeriodicTaskRequest>(
+      'periodic_tasks',
+      queueLabel: 'заявки о проблеме',
+    );
     final periodicTaskPendingBox =
-        (await openGlobalBox<PeriodicTaskRequest>('pending_periodic_tasks'))
-            .box;
+        await openQueueOrGlobalBox<PeriodicTaskRequest>(
+      'pending_periodic_tasks',
+      queueLabel: 'заявки о проблеме',
+    );
 
     var dataProvider = DataProvider(
         api: API(),
@@ -222,6 +286,15 @@ Future<void> _bootstrapAndRun() async {
         periodicTaskPendingBox: periodicTaskPendingBox,
         activeAccountScope: accountScope,
         accountStore: accountStore);
+
+    if (recoveredQueues.isNotEmpty) {
+      dataProvider.pendingStorageRecoveryNotice =
+          'На устройстве обнаружено повреждение локального хранилища '
+          '(${recoveredQueues.join(', ')}). Читаемые записи восстановлены, '
+          'а резервная копия повреждённого файла сохранена на устройстве. '
+          'Проверьте неотправленные данные и при необходимости внесите их '
+          'повторно.';
+    }
 
   // Справочникам, из которых при открытии выброшены нечитаемые записи, —
   // полный проход при следующей синхронизации: дельта «что изменилось с тех
@@ -450,24 +523,6 @@ Future<void> _bootstrapAndRun() async {
   dataProvider.authExpired.addListener(signOutIfSessionExpired);
   dataProvider.sessionSignOutHolds.addListener(signOutIfSessionExpired);
 
-  dataProvider.startSyncing();
-  dataProvider.startScanSyncing();
-
-  // Отладочная строка внизу экрана обновляется только в отладочной сборке.
-  //
-  // Внутри `updateDebug` сидит проверка связи, то есть HTTP-запрос к серверу.
-  // Раньше цикл крутился всегда — каждые 15 секунд, всё время жизни
-  // приложения, включая фон. У обходчика в цеху это лишний трафик и расход
-  // батареи ради строки, которой в релизе всё равно не видно.
-  if (kDebugMode) {
-    Future.sync(() async {
-      while (true) {
-        await GlobalState.updateDebug();
-        await Future.delayed(Duration(seconds: 15));
-      }
-    });
-  }
-
     // Если пользователь не вошёл или фоновые уведомления выключены, гасим
     // оставшийся от прошлой сессии/обновления foreground-сервис при старте.
     if (!kIsWeb && (!GlobalState.isAuthorized || !Settings.pushEnabled)) {
@@ -479,9 +534,26 @@ Future<void> _bootstrapAndRun() async {
         dataProvider: dataProvider,
       ),
     );
+
+    // Фоновые циклы запускаем строго после успешного `runApp`, чтобы при
+    // ошибке старта и нажатии «Повторить запуск» они никогда не задвоились.
+    dataProvider.startSyncing();
+    dataProvider.startScanSyncing();
+
+    if (kDebugMode && !_debugLoopStarted) {
+      _debugLoopStarted = true;
+      Future.sync(() async {
+        while (true) {
+          await GlobalState.updateDebug();
+          await Future.delayed(Duration(seconds: 15));
+        }
+      });
+    }
   } catch (error, stackTrace) {
     debugPrint('[Startup] критическая ошибка запуска: $error\n$stackTrace');
     runApp(_StartupErrorApp(error: error, onRetry: _bootstrapAndRun));
+  } finally {
+    _bootstrapping = false;
   }
 }
 
