@@ -1,5 +1,6 @@
 import '../../strings.dart';
 import '../exceptions/app_exceptions.dart';
+import '../qr/scan_error_messages.dart';
 import '../utils/offline_error.dart';
 
 /// Снимки заявки «Другое» не загрузились — повторить позже или бросить.
@@ -37,6 +38,12 @@ bool isRetryableProblemPhotoError(Object error) {
 /// 404 сюда не входит — см. [isProblemReportRejected]. Прочие отказы
 /// по-прежнему повторяются фоном: бросать запись по отказу, который может
 /// пройти, нельзя.
+/// Создание отклонено по компоненту (бэкенд `c5d685d`): `409
+/// inactive_component`, `422 invalid_component`. Не «урегулировано» (409
+/// там — повтор по ключу) и не выбрасывается: ждёт решения обходчика.
+bool isProblemReportComponentRefusal(Object error) =>
+    error is ServerFailureException && isComponentRefusalCode(error.errorCode);
+
 bool isProblemReportSettled(Object error) =>
     error is ServerFailureException &&
     (error.statusCode == 410 || error.statusCode == 409);
@@ -95,6 +102,12 @@ String problemReportStoredReason(String? stored) {
 /// Осмотр «Другое» во всех случаях уже на сервере: текст говорит, что не
 /// создана только задача для администратора.
 String problemReportRejectionReason(Object error) {
+  // Отказ по компоненту (бэкенд `c5d685d`) — своей причиной: по ней лист
+  // предлагает создать заявку на всё оборудование.
+  if (error is ServerFailureException) {
+    final reason = componentRefusalReason(error.errorCode);
+    if (reason != null) return reason;
+  }
   final status = error is ServerFailureException ? error.statusCode : null;
   return switch (status) {
     404 => ProblemReportStrings.rejectedNotFound,

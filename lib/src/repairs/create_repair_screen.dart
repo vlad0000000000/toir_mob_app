@@ -74,6 +74,7 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
   @override
   void initState() {
     super.initState();
+    GlobalState.dataProvider.inventoryRevision.addListener(_onInventoryChanged);
     _loadUnfinished();
     _loadComponents();
   }
@@ -82,75 +83,184 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
   /// не затёр более свежий.
   int _componentsSeq = 0;
 
+  /// Сырой JSON структуры именно этого оборудования, уже применённый к форме.
+  /// Нужен, чтобы чужие обновления `inventoryRevision` (другие станки, пустая
+  /// дельта или эхо собственной записи в кэш) не инкрементировали
+  /// [_componentsSeq] и не отменяли идущий фоновый `include=structure`.
+  String? _lastCachedStructureRaw;
+
+  /// Коды компонентов, полученные этим экраном от `include=structure`:
+  /// сохраняются при обновлении из кэша и при офлайн-откате «Обновить».
+  final Map<String, String> _knownCodes = {};
+
+  /// Кэш структуры обновился (синхронизация или запись этого же экрана):
+  /// показанное дерево перечитывается из него. Только из состояния `ready`
+  /// с найденной структурой — отказ 403, ошибку и идущую загрузку решает
+  /// сетевой ответ, а не кэш.
+  void _onInventoryChanged() {
+    if (!mounted) return;
+    final current = _componentsLoad.value;
+    if (current.status != EquipmentComponentsLoadStatus.ready ||
+        !current.found) {
+      return;
+    }
+    final raw = GlobalState.dataProvider
+        .cachedEquipmentComponentsRaw(widget.equipment.uuid);
+    if (raw == null || raw == _lastCachedStructureRaw) return;
+    _lastCachedStructureRaw = raw;
+    // Ответ, ушедший до этого обновления, не должен вернуть прежнее дерево.
+    _componentsSeq++;
+    final active = _withKnownCodes(
+      activeEquipmentComponents(decodeEquipmentComponents(raw)),
+      _knownCodes,
+    );
+    _componentsLoad.value = EquipmentComponentsLoadState.ready(
+      active,
+      found: true,
+    );
+    _reconcileSelectedComponent(active, showUnavailableSnack: true);
+  }
+
+  /// В кэше синхронизации кодов компонентов нет (`EquipmentComponentSyncRow`),
+  /// их приносит только `include=structure` этого экрана — переносим уже
+  /// показанные коды, чтобы они не пропадали из шторки при обновлении кэша
+  /// и при офлайн-откате кнопки «Обновить».
+  static List<EquipmentComponentItem> _withKnownCodes(
+    List<EquipmentComponentItem> items,
+    Map<String, String> codes,
+  ) {
+    if (codes.isEmpty) return items;
+    return [
+      for (final item in items)
+        if (item.code == null && codes[item.uuid] != null)
+          EquipmentComponentItem(
+            uuid: item.uuid,
+            parentUuid: item.parentUuid,
+            kind: item.kind,
+            name: item.name,
+            code: codes[item.uuid],
+            position: item.position,
+            isActive: item.isActive,
+            path: item.path,
+          )
+        else
+          item,
+    ];
+  }
+
+  void _rememberCodes(List<EquipmentComponentItem> components) {
+    for (final item in components) {
+      final code = item.code;
+      if (code != null) {
+        _knownCodes[item.uuid] = code;
+      } else {
+        _knownCodes.remove(item.uuid);
+      }
+    }
+  }
+
+  void _reconcileSelectedComponent(
+    List<EquipmentComponentItem> freshComponents, {
+    required bool showUnavailableSnack,
+  }) {
+    final selected = _component;
+    if (selected == null) return;
+    EquipmentComponentItem? fresh;
+    for (final item in freshComponents) {
+      if (item.uuid == selected.uuid) {
+        fresh = item;
+        break;
+      }
+    }
+    if (fresh == null) {
+      setState(() => _setComponent(null));
+      if (showUnavailableSnack) {
+        final cs = Theme.of(context).colorScheme;
+        final messenger = ScaffoldMessenger.of(context);
+        messenger.clearSnackBars();
+        messenger.showSnackBar(SnackBar(
+          content: Text(
+            RepairStrings.componentUnavailableReset,
+            style: Theme.of(context)
+                .textTheme
+                .bodyMedium
+                ?.copyWith(color: cs.onError),
+          ),
+          backgroundColor: cs.error,
+          behavior: SnackBarBehavior.floating,
+        ));
+      }
+    } else if (fresh.name != selected.name ||
+        fresh.pathLabel != selected.pathLabel ||
+        fresh.kind != selected.kind) {
+      setState(() => _setComponent(fresh));
+    }
+  }
+
   Future<void> _loadComponents({
     bool userRetry = false,
     bool showUnavailableSnack = true,
   }) async {
     final seq = ++_componentsSeq;
-    // Структура — из кэша учётки (бэкенд `c5d685d`): выбор компонента у
-    // станка работает и без связи. Онлайн — только по «Повторить» или когда
-    // структуры этой карточки в кэше нет.
-    final cached = GlobalState.dataProvider
-        .cachedEquipmentComponents(widget.equipment.uuid);
-    if (cached != null && !userRetry) {
+    final provider = GlobalState.dataProvider;
+    final generation = provider.cacheGeneration;
+    // Структура — сначала из кэша учётки (выбор у станка работает мгновенно и
+    // без связи), а при наличии связи тихо обновляется с сервера и ложится в
+    // кэш, чтобы не держать устаревшее дерево до следующего `mainSync`.
+    final cachedRaw =
+        provider.cachedEquipmentComponentsRaw(widget.equipment.uuid);
+    final cached =
+        cachedRaw == null ? null : decodeEquipmentComponents(cachedRaw);
+    final silentRefresh = cached != null && !userRetry;
+    if (silentRefresh) {
+      _lastCachedStructureRaw = cachedRaw;
       _componentsLoad.value = EquipmentComponentsLoadState.ready(
-        activeEquipmentComponents(cached),
+        _withKnownCodes(activeEquipmentComponents(cached), _knownCodes),
         found: true,
       );
-      return;
+      if (API.isServerKnownUnreachable) return;
     }
     if (userRetry) {
-      // Ручной «Повторить» обязан пробовать сеть честно, минуя 30-секундное
-      // окно недоступности.
+      // Ручной «Повторить» / «Обновить» обязан пробовать сеть честно, минуя
+      // 30-секундное окно недоступности.
       API.retryConnectionNow();
     }
-    _componentsLoad.value = const EquipmentComponentsLoadState.loading();
+    if (!silentRefresh) {
+      _componentsLoad.value = const EquipmentComponentsLoadState.loading();
+    }
     try {
       final result =
           await API().getEquipmentComponents(widget.equipment.uuid);
       if (!mounted || seq != _componentsSeq) return;
+      if (!result.found && silentRefresh) return;
+      if (result.found) {
+        _rememberCodes(result.components);
+        if (result.rawJson != null) {
+          _lastCachedStructureRaw = result.rawJson;
+        }
+      }
       _componentsLoad.value = EquipmentComponentsLoadState.ready(
         result.components,
         found: result.found,
       );
-      final selected = _component;
-      if (result.found && selected != null) {
-        EquipmentComponentItem? fresh;
-        for (final item in result.components) {
-          if (item.uuid == selected.uuid) {
-            fresh = item;
-            break;
-          }
+      if (result.found) {
+        if (result.rawJson != null) {
+          unawaited(provider.cacheEquipmentComponentsRaw(
+            widget.equipment.uuid,
+            result.rawJson!,
+            generation: generation,
+          ));
         }
-        if (fresh == null) {
-          setState(() => _setComponent(null));
-          if (showUnavailableSnack) {
-            final cs = Theme.of(context).colorScheme;
-            final messenger = ScaffoldMessenger.of(context);
-            messenger.clearSnackBars();
-            messenger.showSnackBar(SnackBar(
-              content: Text(
-                RepairStrings.componentUnavailableReset,
-                style: Theme.of(context)
-                    .textTheme
-                    .bodyMedium
-                    ?.copyWith(color: cs.onError),
-              ),
-              backgroundColor: cs.error,
-              behavior: SnackBarBehavior.floating,
-            ));
-          }
-        } else if (fresh.name != selected.name ||
-            fresh.pathLabel != selected.pathLabel ||
-            fresh.kind != selected.kind) {
-          setState(() => _setComponent(fresh));
-        }
+        _reconcileSelectedComponent(
+          result.components,
+          showUnavailableSnack: showUnavailableSnack,
+        );
       }
     } on AccessDeniedException {
-      if (!mounted || seq != _componentsSeq) return;
+      if (!mounted || seq != _componentsSeq || silentRefresh) return;
       _componentsLoad.value = const EquipmentComponentsLoadState.denied();
     } on ServerFailureException catch (e) {
-      if (!mounted || seq != _componentsSeq) return;
+      if (!mounted || seq != _componentsSeq || silentRefresh) return;
       if (e.statusCode == 403) {
         _componentsLoad.value = const EquipmentComponentsLoadState.denied();
       } else {
@@ -159,11 +269,13 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
         );
       }
     } catch (e) {
-      if (!mounted || seq != _componentsSeq) return;
-      // Связи нет, а структура в кэше есть — берём её.
+      if (!mounted || seq != _componentsSeq || silentRefresh) return;
+      // Связи нет, а структура в кэше есть — берём её и сохраняем уже
+      // загруженные ранее коды компонентов.
       if (cached != null && isOfflineError(e)) {
+        _lastCachedStructureRaw = cachedRaw;
         _componentsLoad.value = EquipmentComponentsLoadState.ready(
-          activeEquipmentComponents(cached),
+          _withKnownCodes(activeEquipmentComponents(cached), _knownCodes),
           found: true,
         );
         return;
@@ -212,6 +324,8 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
 
   @override
   void dispose() {
+    GlobalState.dataProvider.inventoryRevision
+        .removeListener(_onInventoryChanged);
     _startPassed?.cancel();
     _selectedComponentUuid.dispose();
     _componentsLoad.dispose();
@@ -301,6 +415,7 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       context,
       loadState: _componentsLoad,
       selectedUuidListenable: _selectedComponentUuid,
+      showRefreshAction: true,
       onRetry: () => _loadComponents(
         userRetry: true,
         showUnavailableSnack: false,
@@ -427,10 +542,10 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       if (!mounted) return;
       setState(() => _isSaving = false);
       if (isComponentUnavailableError(e)) {
-        // Обновляем список активных компонентов: `_loadComponents` тихо
-        // сбросит выбор на «Всё оборудование», не затирая точный снекбар
-        // отказа ниже.
-        _loadComponents(showUnavailableSnack: false);
+        // Обновляем список активных компонентов с сервера (минуя кэш):
+        // `_loadComponents` тихо сбросит выбор на «Всё оборудование», не
+        // затирая точный снекбар отказа ниже.
+        _loadComponents(userRetry: true, showUnavailableSnack: false);
       }
       _showErrorSnack(_messageOf(e));
       return;

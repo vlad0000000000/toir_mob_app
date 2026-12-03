@@ -1753,3 +1753,31 @@ class AnnouncementStrings {
   static String visibleFrom(String date) => 'Показывается с $date';
   static String visibleUntil(String date) => 'Показывается до $date';
 }
+
+/// Компонент осмотра (бэкенд `c5d685d`): уточнение внутри цели задачи или
+/// выбор компонента у прямого осмотра, и отказы по нему в очереди.
+class InspectionComponentStrings {
+  InspectionComponentStrings._();
+
+  static const String title = 'Компонент';
+  static const String wholeEquipment = 'Всё оборудование';
+  static const String taskTarget = 'Цель задачи';
+
+  /// Причины отказа по компоненту — сами не уйдут, решает обходчик.
+  static const String inactive =
+      'Компонент отключили, пока осмотр ждал отправки.';
+  static const String invalid =
+      'Компонента больше нет в структуре оборудования.';
+  static const String outsideTaskTarget =
+      'Компонент вне цели задачи — цель задачи изменили.';
+
+  /// Кнопка в разборе отказа (решение 02.12.2026, вариант А).
+  static const String sendWithoutComponent = 'Отправить на всё оборудование';
+  static const String sendToTaskTarget = 'Отправить на цель задачи';
+  static const String createWithoutComponent = 'Создать на всё оборудование';
+
+  /// Подсказка в разборе отклонённого осмотра.
+  static const String refusedHint =
+      'Отправьте осмотр без компонента или удалите его. Повтор с тем же '
+      'компонентом сервер не примет.';
+}

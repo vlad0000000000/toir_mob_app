@@ -1,10 +1,24 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/design/app_theme.dart';
+import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/model/component_target.dart';
+import 'package:qr_scan_industry/src/model/inventory_record.dart';
+import 'package:qr_scan_industry/src/model/user.dart';
+import 'package:qr_scan_industry/src/repairs/create_repair_screen.dart';
 import 'package:qr_scan_industry/src/repairs/equipment_component_picker.dart';
 import 'package:qr_scan_industry/strings.dart';
+
+import 'support/test_data_provider.dart';
 
 const _blockDrive = EquipmentComponentItem(
   uuid: 'b-drive',
@@ -275,5 +289,242 @@ void main() {
       await tester.pump();
       expect(find.byIcon(Icons.check_rounded), findsOneWidget);
     });
+
+    testWidgets(
+      'поддерживает кастомную подпись пункта сброса и кнопку обновления в ready',
+      (tester) async {
+        final state = ValueNotifier<EquipmentComponentsLoadState>(
+          const EquipmentComponentsLoadState.ready([_blockDrive, _nodeDrum]),
+        );
+        addTearDown(state.dispose);
+        var refreshCalls = 0;
+
+        await tester.pumpWidget(_wrap(
+          EquipmentComponentPickerSheet(
+            loadState: state,
+            resetOptionLabel: 'Цель задачи',
+            showRefreshAction: true,
+            onRetry: () => refreshCalls++,
+          ),
+        ));
+
+        expect(find.text('Цель задачи'), findsOneWidget);
+        expect(
+          find.text(RepairStrings.componentAllEquipmentOption),
+          findsNothing,
+        );
+
+        await tester.tap(find.byIcon(Icons.refresh_rounded));
+        expect(refreshCalls, 1);
+      },
+    );
+  });
+
+  group('CreateRepairScreen — фоновое обновление и сохранение кодов', () {
+    late Directory dir;
+    late HttpServer server;
+    late String previousBaseUrl;
+
+    late Completer<void> gate;
+    late Completer<void> structureRequested;
+
+    setUp(() async {
+      gate = Completer<void>();
+      structureRequested = Completer<void>();
+      dir = await Directory.systemTemp.createTemp('create_repair_components');
+      Hive.init(dir.path);
+      Hive.registerAdapter(UserAdapter(), override: true);
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        await req.drain<void>();
+        req.response.persistentConnection = false;
+        req.response.headers.contentType = ContentType.json;
+        if (req.uri.path == '/v1/company/equipment/' &&
+            req.uri.queryParameters['include'] == 'structure' &&
+            req.uri.queryParameters['equipment_uuids'] == 'eq-1') {
+          if (!structureRequested.isCompleted) {
+            structureRequested.complete();
+          }
+          await gate.future;
+          req.response.write(jsonEncode([
+            {
+              'id': 1,
+              'uuid': 'eq-1',
+              'name': 'Станок 1',
+              'components': [
+                {
+                  'uuid': 'b-1',
+                  'parent_uuid': null,
+                  'kind': 'block',
+                  'name': 'Привод',
+                  'code': 'K-B1',
+                  'position': 0,
+                  'is_active': true,
+                  'path': ['Привод'],
+                },
+                {
+                  'uuid': 'n-1',
+                  'parent_uuid': 'b-1',
+                  'kind': 'node',
+                  'name': 'Новый узел',
+                  'code': 'K-N1',
+                  'position': 0,
+                  'is_active': true,
+                  'path': ['Привод', 'Новый узел'],
+                },
+              ],
+            },
+          ]));
+        } else {
+          req.response.write('[]');
+        }
+        await req.response.close();
+      });
+      dotenv.testLoad(
+        fileInput: 'API_ENDPOINT=http://127.0.0.1:${server.port}',
+      );
+      previousBaseUrl = API.baseUrl;
+      API.baseUrl = 'http://127.0.0.1:${server.port}';
+      API.retryConnectionNow();
+      // Открываем бокс структуры в памяти: в `testWidgets` запись в файловый
+      // бокс Hive из зоны `FakeAsync` может задерживать `Hive.close()`.
+      await Hive.openBox<String>('equipment_components', bytes: Uint8List(0));
+      final p = await testDataProvider();
+      GlobalState.dataProvider = p;
+      final user = User(username: 'walker1', role: 'walker')
+        ..uuid = 'user-1'
+        ..JWTToken = 'jwt-token-1';
+      GlobalState.authUser = user;
+      await p.userBox.put('auth_user', user);
+      await p.equipmentComponentBox!.put(
+        'eq-1',
+        jsonEncode([
+          {
+            'uuid': 'b-1',
+            'parent_uuid': null,
+            'kind': 'block',
+            'name': 'Привод',
+            'position': 0,
+            'is_active': true,
+            'path': ['Привод'],
+          },
+        ]),
+      );
+      // Инициализируем ленивый `API._client` в корневой зоне до входа в
+      // `FakeAsync` виджет-теста, чтобы `HttpClient` не привязывался к ней.
+      final previousOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      try {
+        await API().getEquipmentComponents('__warmup__');
+      } finally {
+        HttpOverrides.global = previousOverrides;
+      }
+      API.retryConnectionNow();
+    });
+
+    tearDown(() async {
+      if (!gate.isCompleted) gate.complete();
+      await server.close(force: true);
+      API.baseUrl = previousBaseUrl;
+      API.retryConnectionNow();
+      GlobalState.authUser = null;
+      await GlobalState.dataProvider.userBox.flush();
+      await Hive.close();
+      await dir.delete(recursive: true);
+    });
+
+    testWidgets(
+      'чужой inventoryRevision не отменяет silentRefresh, а офлайн-откат '
+      'кнопки «Обновить» сохраняет загруженные коды компонентов',
+      (tester) async {
+        // TestWidgetsFlutterBinding ставит свой HttpOverrides после setUp —
+        // сбрасываем его внутри тела testWidgets.
+        final previousOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = previousOverrides);
+
+        final provider = GlobalState.dataProvider;
+
+        const equipment = InventoryRecord(
+          id: 1,
+          uuid: 'eq-1',
+          name: 'Станок 1',
+          typeModel: 'M1',
+          serialNumber: 'S1',
+        );
+
+        await tester.pumpWidget(MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const CreateRepairScreen(equipment: equipment),
+        ));
+
+        // В testWidgets `IOClient.send` чередует реальный ввод-вывод с
+        // микрозадачами зоны `FakeAsync`, поэтому дожидаемся запроса короткими
+        // шагами `runAsync` + `pump`.
+        for (var i = 0; i < 40 && !structureRequested.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        expect(structureRequested.isCompleted, isTrue);
+
+        // Пока летит `silentRefresh`, приходит чужое событие `inventoryRevision`
+        // (структура `eq-1` в кэше не менялась).
+        provider.inventoryRevision.value++;
+        await tester.pump();
+
+        // Отпускаем ответ сервера: он НЕ должен быть отброшен.
+        gate.complete();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+          if (provider.cachedEquipmentComponentsRaw('eq-1')?.contains('n-1') ==
+              true) {
+            break;
+          }
+        }
+        expect(
+          provider.cachedEquipmentComponentsRaw('eq-1'),
+          contains('n-1'),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Открываем шторку выбора компонента: видны новый узел и коды.
+        await tester.ensureVisible(find.byType(EquipmentComponentField));
+        await tester.pump();
+        await tester.tap(find.byType(EquipmentComponentField));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+
+        expect(find.byType(EquipmentComponentPickerSheet), findsOneWidget);
+        expect(find.textContaining('Новый узел'), findsOneWidget);
+        expect(find.textContaining('K-B1'), findsOneWidget);
+        expect(find.textContaining('K-N1'), findsOneWidget);
+
+        // Имитируем пропажу сети и жмём «Обновить» внутри шторки:
+        // откат к кэшу обязан сохранить показанные коды.
+        API.simulateOffline = true;
+        addTearDown(() => API.simulateOffline = false);
+        await tester.tap(find.byIcon(Icons.refresh_rounded));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.textContaining('Новый узел'), findsOneWidget);
+        expect(find.textContaining('K-B1'), findsOneWidget);
+        expect(find.textContaining('K-N1'), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+        // Даём асинхронной записи `equipmentComponentBox.put` из зоны
+        // `FakeAsync` освободить файловый замок Hive до `tearDown`.
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      },
+    );
   });
 }

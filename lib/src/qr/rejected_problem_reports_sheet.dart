@@ -6,6 +6,7 @@ import '../data/problem_report_photos.dart';
 import '../design/app_constants.dart';
 import '../model/periodic_task_request.dart';
 import '../repairs/repair_delete_dialog.dart';
+import 'scan_error_messages.dart';
 
 /// Лист разбора отклонённых заявок «Проблема» — по полосе на главной.
 ///
@@ -36,6 +37,17 @@ class RejectedProblemReportsSheet extends StatelessWidget {
     // Отправку не ждём: очередь подхватит заявку своим проходом, а лист
     // должен закрыться сразу, если разбирать больше нечего.
     await GlobalState.dataProvider.retryRejectedProblemReport(task.key());
+    if (context.mounted) _closeIfEmpty(context);
+  }
+
+  /// Отказ по компоненту — заявку создаём на всё оборудование (решение
+  /// 02.12.2026, вариант А); повтор как есть сервер не принял бы.
+  Future<void> _recreateWithoutComponent(
+    BuildContext context,
+    PeriodicTaskRequest task,
+  ) async {
+    await GlobalState.dataProvider
+        .recreateProblemReportWithoutComponent(task.key());
     if (context.mounted) _closeIfEmpty(context);
   }
 
@@ -115,6 +127,15 @@ class RejectedProblemReportsSheet extends StatelessWidget {
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
                       ),
+                      // Компонент заявки (бэкенд `c5d685d`) — по нему и отказ.
+                      if ((task.componentPath ?? '').trim().isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          task.componentPath!.trim(),
+                          style: tt.bodySmall
+                              ?.copyWith(color: cs.onSurfaceVariant),
+                        ),
+                      ],
                       const SizedBox(height: AppConstants.spacingSM),
                       Text(
                         problemReportStoredReason(task.rejectedReason),
@@ -124,10 +145,22 @@ class RejectedProblemReportsSheet extends StatelessWidget {
                       Row(
                         children: [
                           Expanded(
-                            child: OutlinedButton(
-                              onPressed: () => _retry(context, task),
-                              child: const Text(ProblemReportStrings.retry),
-                            ),
+                            child: task.componentUuid != null &&
+                                    isComponentRefusalReason(
+                                        task.rejectedReason)
+                                ? OutlinedButton(
+                                    onPressed: () => _recreateWithoutComponent(
+                                        context, task),
+                                    child: const Text(
+                                      InspectionComponentStrings
+                                          .createWithoutComponent,
+                                    ),
+                                  )
+                                : OutlinedButton(
+                                    onPressed: () => _retry(context, task),
+                                    child:
+                                        const Text(ProblemReportStrings.retry),
+                                  ),
                           ),
                           const SizedBox(width: AppConstants.spacingSM),
                           Expanded(

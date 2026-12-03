@@ -237,6 +237,18 @@ const String inactiveComponentCode = 'inactive_component';
 /// 422: выбранный компонент не найден или не принадлежит этому оборудованию.
 const String invalidComponentCode = 'invalid_component';
 
+/// 422: компонент вне цели задачи, выданной экземпляру (бэкенд `c5d685d`,
+/// `resolve_target`). Цель задачи могли сменить, пока осмотр ждал связи.
+const String componentOutsideTaskTargetCode = 'component_outside_task_target';
+
+/// Отказ по компоненту осмотра или заявки — сам не уйдёт: компонент
+/// отключили, удалили или он вне цели задачи. Решает обходчик (решение
+/// 02.12.2026, вариант А): отправить на всё оборудование или удалить.
+bool isComponentRefusalCode(String? code) =>
+    code == inactiveComponentCode ||
+    code == invalidComponentCode ||
+    code == componentOutsideTaskTargetCode;
+
 /// 409 на результат по экземпляру задачи, который сервер снял как
 /// пропущенный, выдав по расписанию следующий (бэкенд `811c4dc`). Приходит
 /// только на заголовок `X-Inspection-Conflict-Format: 2`; без него и для

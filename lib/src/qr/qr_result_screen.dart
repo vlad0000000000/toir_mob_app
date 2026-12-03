@@ -20,6 +20,7 @@ import '../../src/widgets/controller_listener_mixin.dart';
 import '../../src/widgets/select_image_button.dart';
 import '../../src/widgets/spare_part_consumption.dart';
 import '../../strings.dart';
+import '../model/component_target.dart';
 import '../model/repair.dart';
 import '../model/typical_problem.dart';
 import '../model/usage_update.dart';
@@ -33,6 +34,7 @@ import '../widgets/session_sign_out_hold.dart';
 import '../../src/onboarding/demo_equipment.dart';
 import '../repairs/repair_unfinished.dart';
 import '../tasks/removed_equipment_banner.dart';
+import 'inspection_component_scope.dart';
 import 'result_controls.dart';
 
 /// Код состояния «В ремонте» на сервере (`EquipmentState.IN_REPAIR`).
@@ -69,6 +71,10 @@ class _QRResultScreenState extends State<QRResultScreen>
   final imageData3Controller = SelectImageButtonController();
   final priorityController = AnyController<Priority>();
   final problemController = AnyController<TypicalProblem>();
+
+  /// Компонент осмотра на весь пакет (бэкенд `c5d685d`). `null` — всё
+  /// оборудование или цель задачи без уточнения.
+  final componentController = AnyController<EquipmentComponentItem>();
   final equipmentController = EquipmentDetailController();
   final usageController = AnyController<List<UsageUpdate>>();
   final consumptionController = AnyController<List<ConsumptionLine>>();
@@ -568,6 +574,15 @@ class _QRResultScreenState extends State<QRResultScreen>
           returned.returned) {
         final carriesUsage = maintenanceUsage != null &&
             GlobalState.dataProvider.isMaintenanceTask(task);
+        final resetsRefinedComponent = shouldResetReworkComponent(
+          cached: GlobalState.dataProvider
+              .cachedEquipmentComponents(widget.machine.uuid),
+          allowComponentPicker: !widget.removedEquipment,
+          selectedTaskCount: equipmentController.value.length,
+          issuedTargetComponentUuid: task.issuedTargetComponentUuid,
+          targetComponentUuid: task.targetComponentUuid,
+          selectedComponent: componentController.value,
+        );
         result.add(Scan(
             taskUuid: task.uuid,
             resultStatus: 'closed',
@@ -589,7 +604,8 @@ class _QRResultScreenState extends State<QRResultScreen>
             periodicTaskUuid: task.periodicTask?.uuid ?? '',
             eventId: Scan.newEventId(),
             usageUpdates: carriesUsage ? maintenanceUsage : null,
-            reviewRevision: returned.reviewRevision));
+            reviewRevision: returned.reviewRevision,
+            resetComponent: resetsRefinedComponent));
         hasTasks = true;
       }
       if (task.resultStatus == 'open') {
@@ -749,7 +765,13 @@ class _QRResultScreenState extends State<QRResultScreen>
       await provider.addUsageScan(usageParameter, stamp: stamp);
     }
 
+    // Компонент — один на весь пакет: осмотры и заявка «Проблема» ложатся
+    // на него (бэкенд `c5d685d`).
+    final component = componentController.value;
     for (var scan in scans) {
+      if (component != null) {
+        scan = scan.withComponent(component.uuid, component.pathLabel);
+      }
       if (scan.resultStatus == 'open') {
         scan.resultStatus = 'closed';
         var periodicTask = PeriodicTaskRequest(
@@ -768,6 +790,8 @@ class _QRResultScreenState extends State<QRResultScreen>
           },
           // Ключ события — один на все повторы отправки этой заявки.
           eventId: Scan.newEventId(),
+          componentUuid: component?.uuid,
+          componentPath: component?.pathLabel,
         );
         await provider.addPeriodicTask(periodicTask, stamp: stamp);
       }
@@ -824,6 +848,7 @@ class _QRResultScreenState extends State<QRResultScreen>
               imageData3Controller: imageData3Controller,
               priorityController: priorityController,
               problemController: problemController,
+              componentController: componentController,
               equipmentDetailController: equipmentController,
               usageController: usageController,
               consumptionController: consumptionController,

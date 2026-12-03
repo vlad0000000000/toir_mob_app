@@ -1228,8 +1228,15 @@ extension DataProviderOutbox on DataProvider {
   Future<int> retryRejectedProblemReports() async {
     var cleared = 0;
     for (final entry in periodicTaskBox.toMap().entries) {
-      if (!entry.value.isRejected || !isMine(entry.value)) continue;
-      await periodicTaskBox.put(entry.key, entry.value.withRejection(null));
+      final task = entry.value;
+      if (!task.isRejected || !isMine(task)) continue;
+      // Отказ по компоненту (отключили/удалили) сам не пройдёт: ждёт выбора
+      // обходчика («Создать на всё оборудование» или «Удалить»).
+      if (task.componentUuid != null &&
+          isComponentRefusalReason(task.rejectedReason)) {
+        continue;
+      }
+      await periodicTaskBox.put(entry.key, task.withRejection(null));
       cleared++;
     }
     if (cleared > 0) refreshRejectedProblemReportsCount();
@@ -2517,6 +2524,49 @@ extension DataProviderOutbox on DataProvider {
     await syncScansFresh();
   }
 
+
+  /// Отправляет отклонённый по компоненту осмотр без компонента (решение
+  /// 02.12.2026, вариант А): компонент отключили, удалили или он вне цели
+  /// задачи, пока осмотр ждал связи. Прямой осмотр уходит на всё
+  /// оборудование, осмотр по задаче — на цель задачи. Флаг
+  /// `reset_component=true` уходит только на доработке ([Scan.isRework]): там
+  /// на сервере сохранено прежнее уточнение, и без сброса оно останется. У
+  /// первой сдачи сохранённого уточнения нет, а сброс заставил бы сервер
+  /// заново проверить цель выдачи: отключённый блок задачи дал бы второй
+  /// 409 `inactive_component`, и осмотр осталось бы только удалить. Ключ
+  /// события тот же: после отказа сервер принимает его с исправленной формой.
+  /// Запись — под тем же ключом бокса.
+  Future<void> resendScanWithoutComponent(String key) async {
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null ||
+          !scan.isRejected ||
+          !DataProvider._ownedBy(scan, stamp)) {
+        return false;
+      }
+      final resetsTarget = (scan.taskUuid ?? '').isNotEmpty && scan.isRework;
+      final canReset = scan.componentUuid != null ||
+          (resetsTarget &&
+              !scan.resetComponent &&
+              isComponentRefusalReason(scan.lastError));
+      if (!canReset) return false;
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      final next = scan.withComponent(null, null, resetComponent: resetsTarget)
+        ..lastError = null
+        ..lastShortages = null;
+      await scanBox.put(key, next);
+      return true;
+    });
+    if (!updated) return;
+    refreshRejectedScansCount();
+    invalidateScanTaskCache();
+    await syncScansFresh();
+  }
   /// Отправляет отклонённый осмотр заново с исправленным расходом ЗИП.
   ///
   /// Единственный случай, когда расход уже поставленного в очередь осмотра
@@ -2768,6 +2818,19 @@ extension DataProviderOutbox on DataProvider {
         if (switched()) {
           await periodicTaskPendingBox.put(task.key(), current);
           await stringBox.put(timestampKey, now.toString());
+          continue;
+        }
+        // Отказ по компоненту (бэкенд `c5d685d`): 409 здесь не повтор по ключу,
+        // а отключённый компонент — заявку не выбрасываем, ждёт решения
+        // обходчика: создать на всё оборудование или удалить (вариант А).
+        if (!created && isProblemReportComponentRefusal(e)) {
+          await periodicTaskBox.put(task.key(),
+              current.withRejection(problemReportRejectionReason(e)));
+          await periodicTaskPendingBox.delete(task.key());
+          await stringBox.delete(timestampKey);
+          refreshRejectedProblemReportsCount();
+          _outboxLog.warning(
+              'заявка ${task.key()} отклонена по компоненту: $e');
           continue;
         }
         // Заявка доставлена, а снимки сервер не примет уже никогда (задачу

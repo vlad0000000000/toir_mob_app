@@ -12,6 +12,7 @@ import 'package:qr_scan_industry/src/model/periodic_task_request.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
 import 'package:qr_scan_industry/src/model/user.dart';
+import 'package:qr_scan_industry/strings.dart';
 
 import 'support/test_data_provider.dart';
 
@@ -591,6 +592,194 @@ void main() {
       final stored = provider.scanBox.get(legacy.key()) ??
           provider.scanPendingBox.get(legacy.key());
       expect(stored?.eventId, keys.single);
+    },
+  );
+
+  test(
+    'отказ по компоненту: осмотр ждёт решения, «на цель задачи» уходит без '
+    'component_uuid (решение 02.12.2026, вариант А)',
+    () async {
+      final bodies = <String>[];
+      server.listen((req) async {
+        final body = await utf8.decodeStream(req);
+        bodies.add(body);
+        req.response.headers.contentType = ContentType.json;
+        if (bodies.length == 1) {
+          req.response
+            ..statusCode = 409
+            ..write(jsonEncode({
+              'detail': {
+                'code': 'inactive_component',
+                'field': 'component_uuid',
+              },
+            }));
+        } else {
+          req.response
+            ..statusCode = 200
+            ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+        }
+        await req.response.close();
+      });
+      final scan = _scan(taskUuid: 'task-cmp').withComponent('n-1', 'Привод');
+      await provider.scanBox.put(scan.key(), scan);
+
+      await provider.syncScans();
+
+      final rejected = provider.scanBox.get(scan.key())!;
+      expect(rejected.lastError, InspectionComponentStrings.inactive);
+      expect(bodies.single, contains('component_uuid'));
+
+      await provider.resendScanWithoutComponent(scan.key());
+
+      expect(bodies, hasLength(2));
+      expect(bodies.last, isNot(contains('component_uuid')));
+      // Первая сдача: уточнения на сервере нет, сброс не нужен — он заставил
+      // бы сервер проверить цель выдачи, которую могли отключить.
+      expect(bodies.last, isNot(contains('reset_component')));
+      expect(provider.scanBox.isEmpty, isTrue);
+      expect(provider.scanPendingBox.isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'доработка без нового component_uuid после 409 inactive_component '
+    'разблокируется через resendScanWithoutComponent с reset_component=true',
+    () async {
+      final bodies = <String>[];
+      server.listen((req) async {
+        final body = await utf8.decoder.bind(req).join();
+        bodies.add(body);
+        req.response.headers.contentType = ContentType.json;
+        if (!body.contains('reset_component')) {
+          req.response
+            ..statusCode = 409
+            ..write(jsonEncode({
+              'detail': {
+                'code': 'inactive_component',
+                'field': 'component_uuid',
+              },
+            }));
+        } else {
+          req.response
+            ..statusCode = 200
+            ..write(jsonEncode({'uuid': 'srv-rework', 'status': 'closed'}));
+        }
+        await req.response.close();
+      });
+      final scan = Scan(
+        files: const [],
+        equipmentUuid: 'eq-1',
+        resultStatus: 'closed',
+        taskUuid: 'task-rework',
+        comment: 'Исправлено',
+        eventId: 'evt-rework',
+        reviewRevision: 1,
+        ownerUuid: 'user-1',
+        ownerServer: API.baseUrl,
+      );
+      await provider.scanBox.put(scan.key(), scan);
+
+      await provider.syncScans();
+      expect(
+        provider.scanBox.get(scan.key())?.lastError,
+        InspectionComponentStrings.inactive,
+      );
+
+      await provider.resendScanWithoutComponent(scan.key());
+
+      expect(bodies, hasLength(2));
+      expect(bodies.last, contains('reset_component'));
+      expect(provider.scanBox.isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'retryRejectedProblemReports не снимает отказ по компоненту, но снимает '
+    'обычные отказы',
+    () async {
+      final componentRefused = PeriodicTaskRequest(
+        equipmentUuid: 'eq-1',
+        title: 'Проблема',
+        description: 'По узлу',
+        periodicityRule: 'once',
+        nextDueAt: '2026-12-02T10:00:00Z',
+        params: const {'target_type': 'ad_hoc', 'priority': 'high'},
+        photos: const [],
+        eventId: 'evt-cmp',
+        ownerUuid: 'user-1',
+        ownerServer: API.baseUrl,
+        componentUuid: 'b-1',
+        componentPath: 'Привод',
+      ).withRejection(InspectionComponentStrings.inactive);
+      final accessRefused = PeriodicTaskRequest(
+        equipmentUuid: 'eq-2',
+        title: 'Проблема',
+        description: 'Нет доступа',
+        periodicityRule: 'once',
+        nextDueAt: '2026-12-02T10:00:00Z',
+        params: const {'target_type': 'ad_hoc', 'priority': 'high'},
+        photos: const [],
+        eventId: 'evt-acc',
+        ownerUuid: 'user-1',
+        ownerServer: API.baseUrl,
+      ).withRejection('Оборудование недоступно');
+      await provider.periodicTaskBox.put(componentRefused.key(), componentRefused);
+      await provider.periodicTaskBox.put(accessRefused.key(), accessRefused);
+
+      final cleared = await provider.retryRejectedProblemReports();
+
+      expect(cleared, 1);
+      expect(
+        provider.periodicTaskBox.get(componentRefused.key())?.isRejected,
+        isTrue,
+      );
+      expect(
+        provider.periodicTaskBox.get(accessRefused.key())?.isRejected,
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'заявка «Проблема», отклонённая по компоненту, не выбрасывается, а ждёт '
+    'решения обходчика',
+    () async {
+      server.listen((req) async {
+        await req.drain<void>();
+        req.response
+          ..statusCode = 409
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({
+            'detail': {'code': 'inactive_component', 'field': 'component_uuid'},
+          }));
+        await req.response.close();
+      });
+      final report = PeriodicTaskRequest(
+        equipmentUuid: 'eq-1',
+        title: 'Проблема',
+        periodicityRule: 'once',
+        nextDueAt: '2026-12-02T10:00:00Z',
+        params: const {'target_type': 'ad_hoc', 'priority': 'high'},
+        photos: const [],
+        eventId: 'evt-r',
+        ownerUuid: 'user-1',
+        ownerServer: API.baseUrl,
+        componentUuid: 'b-1',
+        componentPath: 'Привод',
+      );
+      await provider.periodicTaskBox.put(report.key(), report);
+
+      await provider.syncPeriodicTasks();
+
+      final stored = provider.periodicTaskBox.get(report.key());
+      expect(stored, isNotNull);
+      expect(stored!.rejectedReason, InspectionComponentStrings.inactive);
+
+      await provider.recreateProblemReportWithoutComponent(report.key());
+      final recreated = provider.periodicTaskBox.get(report.key())!;
+      expect(recreated.componentUuid, isNull);
+      expect(recreated.isRejected, isFalse);
+      expect(recreated.createIdempotencyKey, isNot('evt-r'));
     },
   );
 }

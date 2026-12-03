@@ -35,6 +35,13 @@ String scanErrorMessage(Object error) {
   if (error is ServerFailureException && error.isIdempotencyConflict) {
     return ScanQueueStrings.errorKeyConflict;
   }
+  // Отказ по компоненту (бэкенд `c5d685d`) — по коду, своими словами: по
+  // этой строке экран разбора узнаёт его и предлагает отправить без
+  // компонента ([isComponentRefusalReason]).
+  if (error is ServerFailureException) {
+    final reason = componentRefusalReason(error.errorCode);
+    if (reason != null) return reason;
+  }
   final raw = _stripExceptionPrefix(error.toString()).trim();
   for (final entry in _translations.entries) {
     if (raw == entry.key || raw.contains(entry.key)) {
@@ -148,6 +155,22 @@ bool isNoRightsReason(String? stored) =>
 bool isEquipmentNotFoundReason(String? stored) =>
     stored != null &&
     scanStoredReason(stored) == ScanQueueStrings.errorEquipmentNotFound;
+
+/// Причина отказа по компоненту по машинному коду; `null` — код не про
+/// компонент.
+String? componentRefusalReason(String? code) => switch (code) {
+      inactiveComponentCode => InspectionComponentStrings.inactive,
+      invalidComponentCode => InspectionComponentStrings.invalid,
+      componentOutsideTaskTargetCode =>
+        InspectionComponentStrings.outsideTaskTarget,
+      _ => null,
+    };
+
+/// Сохранённая причина — отказ по компоненту.
+bool isComponentRefusalReason(String? stored) =>
+    stored == InspectionComponentStrings.inactive ||
+    stored == InspectionComponentStrings.invalid ||
+    stored == InspectionComponentStrings.outsideTaskTarget;
 
 /// Отказ, который сам рассосётся: связи нет или сервер временно недоступен.
 ///

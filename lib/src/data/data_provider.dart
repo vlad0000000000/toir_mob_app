@@ -1488,6 +1488,8 @@ class DataProvider {
     _repairsCursor = null;
     equipmentSyncFailed = false;
     tasksSyncFailed = false;
+    equipmentComponentsUnsupported = false;
+    _sessionEquipmentComponentsLoaded = false;
     _fullResyncBases.clear();
     _memoryOnlyBases.clear();
     _sessionEtags.clear();
@@ -2024,17 +2026,51 @@ class DataProvider {
   /// вернётся.
   Future<void> retryRejectedProblemReport(String key) async {
     final task = periodicTaskBox.get(key);
-    if (task == null || !task.isRejected) return;
+    if (task == null || !task.isRejected || !isMine(task)) return;
+    final pending = periodicTaskPendingBox.get(key);
+    if (pending != null && isMine(pending)) {
+      await periodicTaskPendingBox.delete(key);
+      await stringBox.delete('periodic_task_pending_$key');
+    }
     await periodicTaskBox.put(key, task.withRejection(null));
+    refreshRejectedProblemReportsCount();
+  }
+
+  /// Заявку, отклонённую по компоненту (отключили, удалили), — на всё
+  /// оборудование (решение 02.12.2026, вариант А). Ключ события новый: тело
+  /// другое ([PeriodicTaskRequest.withoutComponent]). Ключ бокса прежний —
+  /// компонент в него не входит.
+  Future<void> recreateProblemReportWithoutComponent(String key) async {
+    final task = periodicTaskBox.get(key);
+    if (task == null ||
+        !task.isRejected ||
+        task.componentUuid == null ||
+        !isMine(task)) {
+      return;
+    }
+    final pending = periodicTaskPendingBox.get(key);
+    if (pending != null && isMine(pending)) {
+      await periodicTaskPendingBox.delete(key);
+      await stringBox.delete('periodic_task_pending_$key');
+    }
+    await periodicTaskBox.put(key, task.withoutComponent(Scan.newEventId()));
     refreshRejectedProblemReportsCount();
   }
 
   /// Выбрасывает отклонённую заявку. Осмотр «Другое» с тем же комментарием
   /// и фото уже на сервере — пропадает только отдельная задача «Проблема».
   Future<void> deleteRejectedProblemReport(String key) async {
+    final task = periodicTaskBox.get(key);
+    if (task != null && !isMine(task)) return;
+    // Сначала убираем копию из pending и её таймстамп, и только затем
+    // отклонённую запись из основного бокса: обрыв между шагами не вернёт
+    // копию без отказа в активную очередь при холодном старте.
+    final pending = periodicTaskPendingBox.get(key);
+    if (pending != null && isMine(pending)) {
+      await periodicTaskPendingBox.delete(key);
+      await stringBox.delete('periodic_task_pending_$key');
+    }
     await periodicTaskBox.delete(key);
-    await periodicTaskPendingBox.delete(key);
-    await stringBox.delete('periodic_task_pending_$key');
     refreshRejectedProblemReportsCount();
   }
 
@@ -3291,8 +3327,13 @@ class DataProvider {
       _writeCursor(_equipmentCursorKey, value);
 
   /// Сервер не знает `include=components` (до бэкенда `c5d685d`) — до конца
-  /// сеанса оборудование синхронизируется без структуры.
+  /// сеанса текущей учётки/сервера оборудование синхронизируется без структуры.
   bool equipmentComponentsUnsupported = false;
+
+  /// Структура оборудования загружена полным проходом в текущем сеансе —
+  /// используется, когда `equipment_components` открыт в памяти
+  /// ([_memoryOnlyBases]) и дисковую отметку ставить нельзя.
+  bool _sessionEquipmentComponentsLoaded = false;
 
   /// Структура оборудования ни разу не легла в кэш этой учётки целиком
   /// (учётка заведена до `c5d685d` или кэш был без бокса): следующий проход
@@ -3301,15 +3342,30 @@ class DataProvider {
   bool get equipmentComponentsMissing =>
       !equipmentComponentsUnsupported &&
       equipmentComponentBox != null &&
-      !accountStateBox.containsKey(_equipmentComponentsKey);
+      (_memoryOnlyBases.contains(AccountDataStore.equipmentComponentsBox)
+          ? !_sessionEquipmentComponentsLoaded
+          : !accountStateBox.containsKey(_equipmentComponentsKey));
 
   /// Отметка «структура оборудования загружена полным проходом».
   static const String _equipmentComponentsKey = 'equipment_components_at';
 
-  Future<void> markEquipmentComponentsLoaded() => accountStateBox.put(
+  Future<void> markEquipmentComponentsLoaded() async {
+    _sessionEquipmentComponentsLoaded = true;
+    // Бокс в памяти: на диске структура неполна — отметку туда не пишем,
+    // чтобы следующий запуск обязательно сделал полный проход.
+    if (!_memoryOnlyBases.contains(AccountDataStore.equipmentComponentsBox)) {
+      await accountStateBox.put(
         _equipmentComponentsKey,
         DateTime.now().toUtc().toIso8601String(),
       );
+    }
+    _fullResyncBases.remove(AccountDataStore.equipmentComponentsBox);
+  }
+
+  /// Сырой JSON структуры оборудования [equipmentUuid] из кэша
+  /// `equipment_components` (как строка синхронизации `include=components`).
+  String? cachedEquipmentComponentsRaw(String equipmentUuid) =>
+      equipmentComponentBox?.get(equipmentUuid);
 
   /// Компоненты оборудования [equipmentUuid] из кэша структуры — все, и
   /// отключённые (для подписей старых задач). `null` — структуры этой
@@ -3317,16 +3373,37 @@ class DataProvider {
   List<EquipmentComponentItem>? cachedEquipmentComponents(
     String equipmentUuid,
   ) {
-    final raw = equipmentComponentBox?.get(equipmentUuid);
+    final raw = cachedEquipmentComponentsRaw(equipmentUuid);
     if (raw == null) return null;
     return decodeEquipmentComponents(raw);
+  }
+
+  /// Кладёт в кэш свежую структуру одного оборудования, полученную с сервера
+  /// (например, экраном создания ремонта через `include=structure`), чтобы
+  /// следующие открытия и форма осмотра сразу видели актуальное дерево.
+  Future<void> cacheEquipmentComponentsRaw(
+    String equipmentUuid,
+    String rawJson, {
+    required int generation,
+  }) async {
+    if (equipmentUuid.isEmpty || equipmentComponentBox == null) return;
+    await _commit(generation, 'Структура оборудования', () async {
+      final structure = equipmentComponentBox;
+      if (structure == null) return;
+      if (structure.get(equipmentUuid) == rawJson) return;
+      await structure.put(equipmentUuid, rawJson);
+      inventoryRevision.value++;
+    });
   }
 
   bool get isEquipmentWriteIncomplete =>
       _fullResyncBases.contains(AccountDataStore.inventoryBox) ||
       // Структуру приносит тот же проход: потерянную вернёт полный.
       _fullResyncBases.contains(AccountDataStore.equipmentComponentsBox) ||
+      (_memoryOnlyBases.contains(AccountDataStore.equipmentComponentsBox) &&
+          !_sessionEquipmentComponentsLoaded) ||
       (!_memoryOnlyBases.contains(AccountDataStore.inventoryBox) &&
+          !_memoryOnlyBases.contains(AccountDataStore.equipmentComponentsBox) &&
           accountStateBox.get(_equipmentWriteKey) == '1');
 
   Future<void> markEquipmentWriteStarted() =>
@@ -3334,10 +3411,14 @@ class DataProvider {
 
   Future<void> markEquipmentWriteFinished() async {
     // Бокс в памяти: на диске он неполный — отметка остаётся до запуска.
-    if (!_memoryOnlyBases.contains(AccountDataStore.inventoryBox)) {
+    if (!_memoryOnlyBases.contains(AccountDataStore.inventoryBox) &&
+        !_memoryOnlyBases.contains(AccountDataStore.equipmentComponentsBox)) {
       await accountStateBox.delete(_equipmentWriteKey);
     }
     _fullResyncBases.remove(AccountDataStore.inventoryBox);
+    if (equipmentComponentsUnsupported || equipmentComponentBox == null) {
+      _fullResyncBases.remove(AccountDataStore.equipmentComponentsBox);
+    }
   }
 
   DateTime? getTypicalProblemsCursor() =>

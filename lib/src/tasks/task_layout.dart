@@ -279,7 +279,7 @@ TaskLayout buildTaskLayout(
       if (known.length == 1) {
         levelKeys.add('uuid:${known.single}');
       } else {
-        if (known.length > 1 && !isLeaf) ambiguousAncestor = true;
+        if (known.length > 1) ambiguousAncestor = true;
         levelKeys.add(prefixKey);
       }
     }

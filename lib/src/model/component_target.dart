@@ -112,10 +112,11 @@ class ComponentTarget {
 }
 
 /// Компонент структуры оборудования (`ComponentRow` из
-/// `GET /v1/company/equipment/?uuids={uuid}&include=structure`).
+/// `GET /v1/company/equipment/?include=components` / `include=structure`).
 ///
-/// В Hive не хранится: нужен только для выбора блока/узла при создании
-/// ремонта на телефоне.
+/// Хранится в поаккаунтном боксе `equipment_components` (сырым JSON-массивом
+/// на оборудование) и используется для выбора блока/узла в ремонтах и осмотрах
+/// — в том числе без связи.
 class EquipmentComponentItem {
   final String uuid;
   final String? parentUuid;

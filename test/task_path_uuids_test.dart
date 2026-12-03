@@ -248,5 +248,37 @@ void main() {
         ['t-block', 't-node'],
       );
     });
+
+    test(
+      'одноуровневая старая задача без uuid при двух одноимённых блоках — '
+      'изолированная секция, не смешивается с блоками по uuid',
+      () {
+        final layout = _layout([
+          _task('t-1', ['Привод', 'Узел 1'], 'n-1', chain: ['b-1', 'n-1']),
+          _task('t-2', ['Привод', 'Узел 2'], 'n-2', chain: ['b-2', 'n-2']),
+          Task(
+            uuid: 't-legacy',
+            comment: null,
+            resultStatus: 'scheduled',
+            targetType: 'periodic',
+            periodicTask: null,
+            equipmentUuid: 'eq-1',
+            photos: const [],
+            roles: const [],
+            targetPath: 'Привод',
+            targetPathSegments: const ['Привод'],
+          ),
+        ]);
+        expect(layout.components, hasLength(3));
+        expect(
+          layout.components.map((c) => c.key).toSet(),
+          hasLength(3),
+        );
+        expect(
+          layout.components.where((c) => c.key.contains('#full#')),
+          hasLength(1),
+        );
+      },
+    );
   });
 }

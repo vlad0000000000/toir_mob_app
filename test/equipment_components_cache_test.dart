@@ -5,6 +5,7 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:qr_scan_industry/global_state.dart';
+import 'package:qr_scan_industry/src/data/account_data_store.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/model/component_target.dart';
@@ -69,12 +70,14 @@ void main() {
     late String previousBaseUrl;
     final includes = <String?>[];
     var unsupported = false;
+    var otherValidationError = false;
     var items = <Map<String, dynamic>>[];
     var deleted = <String>[];
 
     setUp(() async {
       includes.clear();
       unsupported = false;
+      otherValidationError = false;
       dir = await Directory.systemTemp.createTemp('equipment_components');
       Hive.init(dir.path);
       Hive.registerAdapter(UserAdapter(), override: true);
@@ -95,10 +98,42 @@ void main() {
         if (req.uri.path == '/v1/company/equipment/' &&
             params['archived'] != 'true') {
           includes.add(params['include']);
-          if (params['include'] == 'components' && unsupported) {
+          if (params['include'] == 'structure') {
+            // Данные редактора: строка синхронизации плюс код, права и
+            // счётчики (`ComponentRow`).
+            req.response.write(jsonEncode([
+              {
+                ...items.first,
+                'components': [
+                  for (final part in items.first['components'] as List)
+                    {
+                      ...part as Map<String, dynamic>,
+                      'code': 'K-${part['uuid']}',
+                      'description': null,
+                      'can_delete': false,
+                      'can_deactivate': false,
+                      'delete_blocked_reason': 'no_permission',
+                      'deactivate_blocked_reason': 'no_permission',
+                      'direct_task_count': 0,
+                    },
+                ],
+              },
+            ]));
+          } else if (params['include'] == 'components' && unsupported) {
             req.response
               ..statusCode = 422
               ..write(jsonEncode({'detail': 'include'}));
+          } else if (otherValidationError) {
+            req.response
+              ..statusCode = 422
+              ..write(jsonEncode({
+                'detail': [
+                  {
+                    'loc': ['query', 'updated_since'],
+                    'msg': 'invalid datetime',
+                  }
+                ],
+              }));
           } else {
             req.response.write(jsonEncode({
               'items': [
@@ -232,6 +267,85 @@ void main() {
         // Полный проход заменил справочник целиком.
         expect(provider.inventoryRecords.map((r) => r.uuid), ['eq-1']);
         expect(provider.equipmentComponentsMissing, isFalse);
+      },
+    );
+
+    test(
+      '422 по другому параметру не отключает include=components',
+      () async {
+        otherValidationError = true;
+        await provider.syncInventory();
+        expect(provider.equipmentComponentsUnsupported, isFalse);
+      },
+    );
+
+    test(
+      'equipment_components в памяти не пишет дисковую отметку, но завершает '
+      'полный проход в текущем сеансе',
+      () async {
+        await provider.resyncRecoveredCacheBoxes(
+          const [],
+          inMemory: const [AccountDataStore.equipmentComponentsBox],
+        );
+        expect(provider.isEquipmentWriteIncomplete, isTrue);
+        expect(provider.equipmentComponentsMissing, isTrue);
+
+        items = [
+          _equipment('eq-1', [_part('b-1', 'Привод')]),
+        ];
+        deleted = [];
+        await provider.syncInventory();
+
+        // В текущем сеансе структура загружена и не гоняет повторный полный проход.
+        expect(provider.equipmentComponentsMissing, isFalse);
+        expect(provider.isEquipmentWriteIncomplete, isFalse);
+        // На диске отметки готовности нет, а незавершённая запись сохранена
+        // до следующего холодного старта.
+        expect(provider.accountStateBox.containsKey('equipment_components_at'),
+            isFalse);
+        expect(provider.accountStateBox.get('equipment_write_in_progress'), '1');
+      },
+    );
+
+    test(
+      'cacheEquipmentComponentsRaw обновляет кэш и двигает inventoryRevision',
+      () async {
+        final before = provider.inventoryRevision.value;
+        await provider.cacheEquipmentComponentsRaw(
+          'eq-1',
+          jsonEncode([_part('b-1', 'Привод')]),
+          generation: provider.cacheGeneration,
+        );
+        expect(
+          provider.cachedEquipmentComponents('eq-1')?.map((p) => p.uuid),
+          ['b-1'],
+        );
+        expect(provider.inventoryRevision.value, before + 1);
+      },
+    );
+
+    test(
+      'структура формы ремонта: коды — в ответе, в кэш — ровно строка '
+      'синхронизации, повторная запись не двигает inventoryRevision',
+      () async {
+        items = [
+          _equipment('eq-1', [_part('b-1', 'Привод')]),
+        ];
+        deleted = [];
+        await provider.syncInventory();
+        final synced = provider.equipmentComponentBox!.get('eq-1');
+
+        final result = await API().getEquipmentComponents('eq-1');
+
+        expect(result.components.single.code, 'K-b-1');
+        expect(result.rawJson, synced);
+        final before = provider.inventoryRevision.value;
+        await provider.cacheEquipmentComponentsRaw(
+          'eq-1',
+          result.rawJson!,
+          generation: provider.cacheGeneration,
+        );
+        expect(provider.inventoryRevision.value, before);
       },
     );
   });

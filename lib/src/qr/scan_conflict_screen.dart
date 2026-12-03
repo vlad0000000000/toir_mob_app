@@ -137,6 +137,29 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// Повтор ничего не даст — кнопки повтора нет, остаётся удалить.
   bool get _isFinal => _isClosedByOther || _isMissed;
 
+  /// Отказ по компоненту (бэкенд `c5d685d`): повтор как есть даст тот же
+  /// ответ — вместо него «Отправить на всё оборудование» или «на цель
+  /// задачи» (решение 02.12.2026, вариант А). Для доработки по задаче без
+  /// нового `component_uuid` (старое отключённое уточнение на сервере) сброс
+  /// к цели задачи (`reset_component=true`) доступен, пока он ещё не
+  /// применялся — то же условие, что в `resendScanWithoutComponent`.
+  bool get _isComponentRefused =>
+      isComponentRefusalReason(_scan.lastError) &&
+      (_scan.componentUuid != null ||
+          ((_scan.taskUuid ?? '').isNotEmpty &&
+              _scan.isRework &&
+              !_scan.resetComponent));
+
+  Future<void> _resendWithoutComponent() async {
+    if (_isBusy) return;
+    setState(() => _isBusy = true);
+    await GlobalState.dataProvider.resendScanWithoutComponent(
+      widget.scan.key(),
+    );
+    if (!mounted) return;
+    _closeIfSettled();
+  }
+
   /// Снимки осмотра. Лежат в записи строками base64 — разбираем один раз на
   /// экран, а не на каждый кадр. Битый кадр пропускаем: экран должен
   /// остаться рабочим, а отправка о нём и так скажет.
@@ -722,7 +745,10 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                                   ? ScanConflictStrings.withdrawnHint
                                   : _isMissed
                                       ? ScanConflictStrings.missedHint
-                                      : ScanConflictStrings.genericHint,
+                                      : _isComponentRefused
+                                          ? InspectionComponentStrings
+                                              .refusedHint
+                                          : ScanConflictStrings.genericHint,
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
           ],
@@ -752,6 +778,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                   _Label(ScanConflictStrings.taskLabel),
                   const SizedBox(height: AppConstants.spacingXS),
                   Text(_scan.taskTitle!.trim(), style: tt.bodyMedium),
+                ],
+                // Компонент осмотра (бэкенд `c5d685d`) — по нему и отказ.
+                if ((_scan.componentPath ?? '').trim().isNotEmpty) ...[
+                  const SizedBox(height: AppConstants.spacingMD),
+                  _Label(InspectionComponentStrings.title.toUpperCase()),
+                  const SizedBox(height: AppConstants.spacingXS),
+                  Text(_scan.componentPath!.trim(), style: tt.bodyMedium),
                 ],
                 const SizedBox(height: AppConstants.spacingMD),
                 _Label(ScanConflictStrings.commentLabel),
@@ -873,7 +906,22 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
             children: [
               // Задачу закрыл другой или её пропустили — повтор даст тот же
               // отказ, кнопки нет: остаётся только удалить.
-              if (!_isFinal) ...[
+              if (_isComponentRefused) ...[
+                SizedBox(
+                  height: 52,
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    onPressed: _isBusy ? null : _resendWithoutComponent,
+                    icon: const Icon(Icons.account_tree_outlined),
+                    label: Text(
+                      (_scan.taskUuid ?? '').isNotEmpty
+                          ? InspectionComponentStrings.sendToTaskTarget
+                          : InspectionComponentStrings.sendWithoutComponent,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+              ] else if (!_isFinal) ...[
                 SizedBox(
                   height: 52,
                   width: double.infinity,

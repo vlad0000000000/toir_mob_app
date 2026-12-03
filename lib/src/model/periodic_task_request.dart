@@ -46,6 +46,14 @@ class PeriodicTaskRequest implements QueueOwned {
   @override
   String? ownerServer;
 
+  /// Компонент, на который создаётся задача «Проблема» (бэкенд `c5d685d`,
+  /// поле `component_uuid` создания). `null` — всё оборудование. Входит в
+  /// тело и в ключ создания, но не в [key] бокса.
+  final String? componentUuid;
+
+  /// Путь компонента [componentUuid] для показа.
+  final String? componentPath;
+
   bool get isRejected => rejectedReason != null;
 
   /// Ключ создания задачи. Сервер сверяет с ним и само тело запроса, поэтому
@@ -109,6 +117,8 @@ class PeriodicTaskRequest implements QueueOwned {
     this.rejectedReason,
     this.ownerUuid,
     this.ownerServer,
+    this.componentUuid,
+    this.componentPath,
   });
 
   /// Та же заявка, уже созданная на сервере под [uuid].
@@ -127,6 +137,8 @@ class PeriodicTaskRequest implements QueueOwned {
         rejectedReason: rejectedReason,
         ownerUuid: ownerUuid,
         ownerServer: ownerServer,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
       );
 
   /// Та же заявка с пометкой отказа [reason]; `null` — пометка снята.
@@ -143,6 +155,29 @@ class PeriodicTaskRequest implements QueueOwned {
         eventId: eventId,
         serverUuid: serverUuid,
         rejectedReason: reason,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+      );
+
+  /// Та же заявка без компонента — на всё оборудование: компонент отключили
+  /// или удалили, пока она ждала связи, и обходчик выбрал «Создать на всё
+  /// оборудование» (ревью и решение 02.12.2026, вариант А). Ключ события —
+  /// новый [eventId]: тело другое, а сервер сверяет ключ с телом. Пометка
+  /// отказа снята.
+  PeriodicTaskRequest withoutComponent(String eventId) => PeriodicTaskRequest(
+        equipmentUuid: equipmentUuid,
+        node: node,
+        title: title,
+        description: description,
+        periodicityRule: periodicityRule,
+        customRoleIds: customRoleIds,
+        nextDueAt: nextDueAt,
+        params: params,
+        photos: photos,
+        eventId: eventId,
+        serverUuid: serverUuid,
         ownerUuid: ownerUuid,
         ownerServer: ownerServer,
       );
@@ -168,7 +203,8 @@ class PeriodicTaskRequest implements QueueOwned {
       // if (customRoleIds != null && customRoleIds!.isNotEmpty)
       //   'custom_role_ids': customRoleIds,
       // 'next_due_at': nextDueAt,
-      'params': params
+      'params': params,
+      if (componentUuid != null) 'component_uuid': componentUuid,
     };
   }
 }
@@ -197,6 +233,10 @@ class PeriodicTaskRequestAdapter extends TypeAdapter<PeriodicTaskRequest> {
           reader.availableBytes > 0 ? reader.read() as String? : null,
       ownerUuid: reader.availableBytes > 0 ? reader.read() as String? : null,
       ownerServer: reader.availableBytes > 0 ? reader.read() as String? : null,
+      componentUuid:
+          reader.availableBytes > 0 ? reader.read() as String? : null,
+      componentPath:
+          reader.availableBytes > 0 ? reader.read() as String? : null,
     );
   }
 
@@ -216,5 +256,7 @@ class PeriodicTaskRequestAdapter extends TypeAdapter<PeriodicTaskRequest> {
     writer.write(obj.rejectedReason);
     writer.write(obj.ownerUuid);
     writer.write(obj.ownerServer);
+    writer.write(obj.componentUuid);
+    writer.write(obj.componentPath);
   }
 }

@@ -126,7 +126,8 @@ extension ScanApi on API {
       final code = serverErrorCode(responseBody);
       if (code == inspectionMissedCode ||
           code == idempotencyKeyInProgressCode ||
-          code == idempotencyKeyConflictCode) {
+          code == idempotencyKeyConflictCode ||
+          isComponentRefusalCode(code)) {
         throw ServerFailureException(
           response.statusCode,
           _detailFromBody(responseBody, 'Не удалось отправить осмотр'),

@@ -8,6 +8,42 @@ typedef EquipmentWithComponents = ({
   String? components,
 });
 
+/// `422` именно из-за неподдерживаемого значения `include=components`
+/// (старый сервер до `c5d685d`), а не из-за другого query-параметра.
+bool _isIncludeComponents422(List<int> bodyBytes) {
+  try {
+    const utf8Decoder = Utf8Decoder(allowMalformed: true);
+    final decoded = jsonDecode(utf8Decoder.convert(bodyBytes));
+    if (decoded is! Map) return false;
+    final detail = decoded['detail'];
+    if (detail is String) {
+      return detail.toLowerCase().contains('include');
+    }
+    if (detail is List) {
+      for (final item in detail) {
+        if (item is Map) {
+          final loc = item['loc'];
+          if (loc is List && loc.any((segment) => segment == 'include')) {
+            return true;
+          }
+          final msg = item['msg'];
+          if (msg is String && msg.toLowerCase().contains('include')) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    if (detail is Map) {
+      final field = detail['field'];
+      final message = detail['message'];
+      return field == 'include' ||
+          (message is String && message.toLowerCase().contains('include'));
+    }
+  } catch (_) {}
+  return false;
+}
+
 /// Собирает uuid со всех страниц [loadPage] (страница — сырой JSON-список,
 /// аргумент — смещение). Короткая страница — последняя. [maxPages] —
 /// предохранитель от бесконечного цикла, если сервер не уважает `skip`.
@@ -71,7 +107,7 @@ extension EquipmentApi on API {
   /// версии без `include=structure` отдаст запись без поля `components` или
   /// 422, а оборудование вне списочной области — пустой список: тогда
   /// `found == false`, и о наличии компонентов судить нельзя.
-  Future<({List<EquipmentComponentItem> components, bool found})>
+  Future<({List<EquipmentComponentItem> components, bool found, String? rawJson})>
       getEquipmentComponents(
     String equipmentUuid,
   ) async {
@@ -95,7 +131,11 @@ extension EquipmentApi on API {
     ).timeout(API._readTimeout);
 
     if (response.statusCode == 404 || response.statusCode == 422) {
-      return (components: const <EquipmentComponentItem>[], found: false);
+      return (
+        components: const <EquipmentComponentItem>[],
+        found: false,
+        rawJson: null,
+      );
     }
     if (response.statusCode != 200) {
       _throwServerError(response, 'Не удалось загрузить структуру оборудования');
@@ -103,17 +143,52 @@ extension EquipmentApi on API {
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     final decoded = jsonDecode(utf8Decoder.convert(response.bodyBytes));
     if (decoded is! List || decoded.isEmpty) {
-      return (components: const <EquipmentComponentItem>[], found: false);
+      return (
+        components: const <EquipmentComponentItem>[],
+        found: false,
+        rawJson: null,
+      );
     }
     final first = decoded.first;
     if (first is! Map || first['components'] is! List) {
-      return (components: const <EquipmentComponentItem>[], found: false);
+      return (
+        components: const <EquipmentComponentItem>[],
+        found: false,
+        rawJson: null,
+      );
     }
+    final rawComponents = first['components'] as List<dynamic>;
     final parsed = <EquipmentComponentItem>[
-      for (final raw in first['components'] as List<dynamic>)
+      for (final raw in rawComponents)
         if (EquipmentComponentItem.fromJson(raw) case final item?) item,
     ];
-    return (components: activeEquipmentComponents(parsed), found: true);
+    // В кэш `equipment_components` — только поля строки синхронизации
+    // (`include=components`, `EquipmentComponentSyncRow`) в её порядке.
+    // `include=structure` добавляет данные редактора (код, счётчики, права):
+    // в кэше они то появлялись бы, то пропадали после `mainSync`, а каждая
+    // такая смена перезаписывала бы запись и дёргала `inventoryRevision`.
+    // Коды форма берёт из этого же ответа ([components]).
+    const syncFields = [
+      'uuid',
+      'parent_uuid',
+      'kind',
+      'name',
+      'position',
+      'is_active',
+      'path',
+    ];
+    return (
+      components: activeEquipmentComponents(parsed),
+      found: true,
+      rawJson: jsonEncode([
+        for (final raw in rawComponents)
+          if (raw is Map)
+            {
+              for (final field in syncFields)
+                if (raw.containsKey(field)) field: raw[field],
+            },
+      ]),
+    );
   }
 
   Future<List<InventoryRecord>> getEquipment({limit = 10, offset = 0}) async {
@@ -178,7 +253,13 @@ extension EquipmentApi on API {
       throw const SyncCursorRejected();
     }
     if (response.statusCode != 200 && response.statusCode != 201) {
-      throw Exception('Failed to load inventory: ${response.statusCode}');
+      // Как у [getEquipmentWithComponentsPage]: тот же проход синхронизации
+      // разбирает отказы одинаково на обоих путях (401, ограничение версии,
+      // отказ доступа с кодом).
+      _throwServerError(
+        response,
+        'Failed to load inventory: ${response.statusCode}',
+      );
     }
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     return parseSyncPage(
@@ -234,11 +315,15 @@ extension EquipmentApi on API {
     if (response.statusCode == 422 && cursor != null) {
       throw const SyncCursorRejected();
     }
-    if (response.statusCode == 422) {
+    if (response.statusCode == 422 &&
+        _isIncludeComponents422(response.bodyBytes)) {
       throw const IncludeComponentsUnsupported();
     }
     if (response.statusCode != 200 && response.statusCode != 201) {
-      throw Exception('Failed to load inventory: ${response.statusCode}');
+      _throwServerError(
+        response,
+        'Failed to load inventory: ${response.statusCode}',
+      );
     }
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     return parseSyncPage(

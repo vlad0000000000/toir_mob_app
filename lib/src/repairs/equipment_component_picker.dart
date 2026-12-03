@@ -227,6 +227,8 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
   String? selectedUuid,
   ValueListenable<String?>? selectedUuidListenable,
   required VoidCallback onRetry,
+  String? resetOptionLabel,
+  bool showRefreshAction = false,
 }) {
   return showModalBottomSheet<EquipmentComponentChoice>(
     context: context,
@@ -237,6 +239,8 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
       selectedUuid: selectedUuid,
       selectedUuidListenable: selectedUuidListenable,
       onRetry: onRetry,
+      resetOptionLabel: resetOptionLabel,
+      showRefreshAction: showRefreshAction,
     ),
   );
 }
@@ -244,7 +248,8 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
 /// Шторка выбора компонента структуры оборудования — по образцу
 /// `EquipmentComponentPicker` из веб-админки:
 /// * поиск по наименованию и коду;
-/// * пункт «Всё оборудование (без компонента)» с иконкой куба;
+/// * пункт сброса («Всё оборудование (без компонента)» или «Цель задачи»)
+///   с иконкой куба;
 /// * сворачиваемое дерево с вертикальными направляющими, квадратами у блоков,
 ///   кругами у узлов и моноширинными кодами справа от наименования.
 class EquipmentComponentPickerSheet extends StatefulWidget {
@@ -253,9 +258,18 @@ class EquipmentComponentPickerSheet extends StatefulWidget {
 
   /// Реактивный источник выбранного компонента: если при «Повторить» внутри
   /// открытой шторки компонент оказался недоступен и сбросился, подсветка
-  /// сразу переходит на «Всё оборудование».
+  /// сразу переходит на пункт сброса.
   final ValueListenable<String?>? selectedUuidListenable;
   final VoidCallback onRetry;
+
+  /// Подпись верхнего пункта сброса (выбирает `null`). По умолчанию —
+  /// «Всё оборудование (без компонента)»; для осмотра по задаче передаётся
+  /// «Цель задачи».
+  final String? resetOptionLabel;
+
+  /// Показывать кнопку обновления структуры в заголовке шторки, чтобы можно
+  /// было перечитать дерево с сервера и из состояния `ready`.
+  final bool showRefreshAction;
 
   const EquipmentComponentPickerSheet({
     super.key,
@@ -263,6 +277,8 @@ class EquipmentComponentPickerSheet extends StatefulWidget {
     this.selectedUuid,
     this.selectedUuidListenable,
     required this.onRetry,
+    this.resetOptionLabel,
+    this.showRefreshAction = false,
   });
 
   @override
@@ -358,11 +374,45 @@ class _EquipmentComponentPickerSheetState
               padding: const EdgeInsets.symmetric(
                 horizontal: AppConstants.spacingMD,
               ),
-              child: Text(
-                RepairStrings.componentSheetTitle,
-                style: tt.titleLarge,
-                textAlign: TextAlign.center,
-              ),
+              child: widget.showRefreshAction
+                  ? ValueListenableBuilder<EquipmentComponentsLoadState>(
+                      valueListenable: widget.loadState,
+                      builder: (context, load, _) {
+                        final loading =
+                            load.status == EquipmentComponentsLoadStatus.loading;
+                        return Row(
+                          children: [
+                            const SizedBox(width: 40),
+                            Expanded(
+                              child: Text(
+                                RepairStrings.componentSheetTitle,
+                                style: tt.titleLarge,
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                            SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: IconButton(
+                                tooltip: RepairStrings.componentRetry,
+                                onPressed: loading ? null : widget.onRetry,
+                                icon: Icon(
+                                  Icons.refresh_rounded,
+                                  color: loading
+                                      ? cs.onSurfaceVariant.withValues(alpha: 0.4)
+                                      : cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    )
+                  : Text(
+                      RepairStrings.componentSheetTitle,
+                      style: tt.titleLarge,
+                      textAlign: TextAlign.center,
+                    ),
             ),
             const SizedBox(height: AppConstants.spacingMD),
             Padding(
@@ -418,6 +468,8 @@ class _EquipmentComponentPickerSheetState
                     ),
                     children: [
                       _WholeEquipmentRow(
+                        label: widget.resetOptionLabel ??
+                            RepairStrings.componentAllEquipmentOption,
                         selected: _currentSelectedUuid == null,
                         onTap: () => _pick(null),
                       ),
@@ -558,10 +610,12 @@ class _VisibleTreeRow {
 }
 
 class _WholeEquipmentRow extends StatelessWidget {
+  final String label;
   final bool selected;
   final VoidCallback onTap;
 
   const _WholeEquipmentRow({
+    required this.label,
     required this.selected,
     required this.onTap,
   });
@@ -590,7 +644,7 @@ class _WholeEquipmentRow extends StatelessWidget {
               const SizedBox(width: AppConstants.spacingSM),
               Expanded(
                 child: Text(
-                  RepairStrings.componentAllEquipmentOption,
+                  label,
                   style: tt.bodyMedium?.copyWith(
                     fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                     color: cs.onSurface,

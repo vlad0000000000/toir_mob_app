@@ -81,6 +81,15 @@ class Task {
   /// сервер их не прислал или запись кэша прошлой версии: тогда по именам.
   final List<String>? targetPathUuids;
 
+  /// Цель задачи при выдаче (`issued_target`, бэкенд `c5d685d`) — границы
+  /// уточнения компонента в осмотре: на всё оборудование — любой компонент,
+  /// на блок — он и его потомки, на узел — только он. Значения — как у
+  /// [targetComponentUuid]: uuid, `''` — всё оборудование, `null` — цель
+  /// неизвестна (старый сервер или кэш прошлой версии): уточнять нельзя,
+  /// сервер ответил бы `component_outside_task_target`. Без `issued_target`
+  /// — текущая цель экземпляра: до уточнения она и есть выданная.
+  final String? issuedTargetComponentUuid;
+
   Task({
     required this.uuid,
     required this.resultStatus,
@@ -101,6 +110,7 @@ class Task {
     this.targetPathSegments,
     this.targetPathCodes,
     this.targetPathUuids,
+    this.issuedTargetComponentUuid,
   });
 
   /// Цель задачи из ответа сервера: снимок экземпляра важнее шаблона, как и
@@ -249,6 +259,13 @@ class Task {
         _effectiveTargetOf(target, json['periodic_task']),
       ),
       targetPathUuids: _targetPathUuidsOf(target, json['periodic_task']),
+      // Цель задачи при выдаче — только из снимков самого экземпляра
+      // (`issued_target`, без него — `target`). Сервер (`set_inspection_component`)
+      // к `periodic_task.target` не откатывается: у старых текстовых задач без
+      // снимков экземпляра уточнение компонента запрещено (422).
+      issuedTargetComponentUuid: _targetComponentUuidOf(
+        ComponentTarget.fromJson(json['issued_target']) ?? target,
+      ),
     );
   }
 
@@ -366,6 +383,13 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       targetPathUuids = null;
     }
+    // Цель при выдаче — ещё дальше в конец, по тому же правилу.
+    String? issuedTargetComponentUuid;
+    try {
+      issuedTargetComponentUuid = reader.read() as String?;
+    } catch (_) {
+      issuedTargetComponentUuid = null;
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -386,6 +410,7 @@ class TaskAdapter extends TypeAdapter<Task> {
       targetPathSegments: targetPathSegments,
       targetPathCodes: targetPathCodes,
       targetPathUuids: targetPathUuids,
+      issuedTargetComponentUuid: issuedTargetComponentUuid,
     );
   }
 
@@ -425,5 +450,6 @@ class TaskAdapter extends TypeAdapter<Task> {
     writer.write(obj.targetPathSegments);
     writer.write(obj.targetPathCodes);
     writer.write(obj.targetPathUuids);
+    writer.write(obj.issuedTargetComponentUuid);
   }
 }

@@ -165,6 +165,23 @@ class Scan implements QueueOwned {
   /// `final`: ставится при постановке в очередь. В [key] не входит.
   bool? waitsForUsage;
 
+  /// Компонент, на котором сделан осмотр (бэкенд `c5d685d`): uuid уходит полем
+  /// формы `component_uuid` и в прямом осмотре (`POST`), и в закрытии задачи
+  /// (`PATCH`, уточнение внутри цели задачи). `null` — всё оборудование или
+  /// цель задачи без уточнения. В [key] не входит: ключ записи в боксе не
+  /// меняется.
+  final String? componentUuid;
+
+  /// Путь компонента [componentUuid] для показа (`Блок › Узел`).
+  final String? componentPath;
+
+  /// Сбросить ранее уточнённый компонент осмотра обратно к цели задачи
+  /// (`reset_component=true` в `PATCH /v1/company/fault_inspections/{uuid}`,
+  /// бэкенд `c5d685d`). Без этого флага пустой `component_uuid` на доработке
+  /// оставляет прежний `target_snapshot` — и, если тот компонент уже отключён,
+  /// сервер отвечает `409 inactive_component`. В [key] не входит.
+  final bool resetComponent;
+
   /// Повторная сдача возвращённого результата ([reviewRevision]).
   bool get isRework => reviewRevision != null;
 
@@ -224,6 +241,9 @@ class Scan implements QueueOwned {
       taskTitle: taskTitle,
       equipmentName: equipmentName,
       waitsForUsage: waitsForUsage,
+      componentUuid: componentUuid,
+      componentPath: componentPath,
+      resetComponent: resetComponent,
     );
   }
 
@@ -260,6 +280,52 @@ class Scan implements QueueOwned {
         taskTitle: taskTitle,
         equipmentName: equipmentName,
         waitsForUsage: waitsForUsage,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        resetComponent: resetComponent,
+      );
+
+  /// Копия с компонентом [uuid] (путь [path]); `null` — без компонента.
+  /// Форма осмотра ставит выбранный компонент на весь пакет, отказ по
+  /// компоненту (бэкенд `c5d685d`: `inactive_component`,
+  /// `invalid_component`, `component_outside_task_target`) — снимает его,
+  /// когда обходчик выбрал «Отправить на всё оборудование» (у осмотра по
+  /// задаче — на цель задачи с `resetComponent: true`). Отметки отказа
+  /// переносятся как есть, снимает их вызывающий. Ключ события тот же: после
+  /// отказа сервер принимает его с исправленной формой.
+  Scan withComponent(
+    String? uuid,
+    String? path, {
+    bool resetComponent = false,
+  }) =>
+      Scan(
+        files: files,
+        periodicTaskUuid: periodicTaskUuid,
+        equipmentUuid: equipmentUuid,
+        resultStatus: resultStatus,
+        comment: comment,
+        faultUuid: faultUuid,
+        isOtherFault: isOtherFault,
+        taskUuid: taskUuid,
+        priority: priority,
+        createdAt: createdAt,
+        closedAt: closedAt,
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+        lastError: lastError,
+        lastShortages: lastShortages,
+        eventId: eventId,
+        usageKeys: usageKeys,
+        usageUpdates: usageUpdates,
+        reviewRevision: reviewRevision,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        taskTitle: taskTitle,
+        equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
+        componentUuid: uuid,
+        componentPath: path,
+        resetComponent: uuid == null && resetComponent,
       );
 
   /// Копия с ключом события [id] — для записи прошлой версии без [eventId]
@@ -291,6 +357,9 @@ class Scan implements QueueOwned {
         taskTitle: taskTitle,
         equipmentName: equipmentName,
         waitsForUsage: waitsForUsage,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        resetComponent: resetComponent,
       );
 
   /// Ключ, под которым запись лежала до привязки очередей к аккаунту, — без
@@ -352,7 +421,10 @@ class Scan implements QueueOwned {
       this.ownerServer,
       this.taskTitle,
       this.equipmentName,
-      this.waitsForUsage});
+      this.waitsForUsage,
+      this.componentUuid,
+      this.componentPath,
+      this.resetComponent = false});
 
   Map<String, dynamic> toJson() {
     var result = <String, dynamic>{
@@ -374,6 +446,14 @@ class Scan implements QueueOwned {
       'usage_updates': usageUpdates,
       // Поля формы — строки: `sendScan` отсеивает всё, что не строка.
       if (reviewRevision != null) 'review_revision': '$reviewRevision',
+      // Компонент — только если выбран: без поля сервер оставляет цель задачи
+      // (или всё оборудование у прямого осмотра). На доработке явный сброс
+      // к цели задачи уходит флагом `reset_component=true`.
+      if (componentUuid != null) 'component_uuid': componentUuid,
+      if (resetComponent &&
+          componentUuid == null &&
+          (taskUuid ?? '').isNotEmpty)
+        'reset_component': 'true',
     };
     if (isOtherFault == true) {
       result['is_other_fault'] = 'true';
@@ -483,6 +563,22 @@ class ScanAdapter extends TypeAdapter<Scan> {
     } catch (_) {
       waitsForUsage = null; // записи до признака ожидания — по общей отметке
     }
+    String? componentUuid;
+    String? componentPath;
+    try {
+      componentUuid = reader.read() as String?;
+      componentPath = reader.read() as String?;
+    } catch (_) {
+      // Записи до компонента в осмотре — на всё оборудование или цель задачи.
+      componentUuid = null;
+      componentPath = null;
+    }
+    var resetComponent = false;
+    try {
+      resetComponent = reader.read() == true;
+    } catch (_) {
+      resetComponent = false; // записи до явного сброса компонента на доработке
+    }
     return Scan(
       files: files,
       periodicTaskUuid: periodicTaskUuid,
@@ -508,6 +604,9 @@ class ScanAdapter extends TypeAdapter<Scan> {
       taskTitle: taskTitle,
       equipmentName: equipmentName,
       waitsForUsage: waitsForUsage,
+      componentUuid: componentUuid,
+      componentPath: componentPath,
+      resetComponent: resetComponent,
     );
   }
 
@@ -538,5 +637,8 @@ class ScanAdapter extends TypeAdapter<Scan> {
     writer.write(obj.taskTitle);
     writer.write(obj.equipmentName);
     writer.write(obj.waitsForUsage);
+    writer.write(obj.componentUuid);
+    writer.write(obj.componentPath);
+    writer.write(obj.resetComponent);
   }
 }

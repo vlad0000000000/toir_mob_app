@@ -14,15 +14,18 @@ import '../../src/widgets/select_task_button.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
+import '../model/component_target.dart';
 import '../model/spare_part_usage.dart';
 import '../model/task.dart';
 import '../model/typical_problem.dart';
 import '../model/usage_update.dart';
+import '../repairs/equipment_component_picker.dart';
 import '../repairs/spare_part_picker_sheet.dart';
 import '../utils/any_controller.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/no_access.dart';
 import '../widgets/spare_part_consumption.dart';
+import 'inspection_component_scope.dart';
 
 /// Задача, по которой сервер ждёт фактический расход ЗИП.
 ///
@@ -88,6 +91,11 @@ class ResultControls extends StatefulWidget {
   /// проблема создала бы заявку на оборудование, которого больше нет.
   final bool allowProblem;
 
+  /// Компонент осмотра (бэкенд `c5d685d`). `null` в значении — всё
+  /// оборудование, у осмотра по задаче — цель задачи без уточнения. Без
+  /// контроллера строки «Компонент» нет.
+  final AnyController<EquipmentComponentItem>? componentController;
+
   const ResultControls({
     super.key,
     required this.descController,
@@ -103,6 +111,7 @@ class ResultControls extends StatefulWidget {
     this.highlightDescError = false,
     this.highlightPriorityError = false,
     this.allowProblem = true,
+    this.componentController,
   });
 
   @override
@@ -129,7 +138,77 @@ class _ResultControlsState extends State<ResultControls> {
         widget.consumptionController.value = const [];
       }
     }
+    _syncSelectedComponentWithAllowed();
     setState(() {});
+  }
+
+  void _onInventoryChanged() {
+    _syncSelectedComponentWithAllowed();
+    if (mounted) setState(() {});
+  }
+
+  /// Сигнатура выбранных задач, для которых уже проверяли предзаполнение
+  /// компонента на доработке (чтобы не перетирать ручной сброс обходчика).
+  String _lastComponentTasksSignature = '';
+
+  void _syncSelectedComponentWithAllowed() {
+    final componentController = widget.componentController;
+    if (componentController == null) return;
+    final selectedTasks = widget.equipmentDetailController.selectedTasks;
+    final signature = selectedTasks.map((t) => t.uuid).join('|');
+    final tasksChanged = signature != _lastComponentTasksSignature;
+    final allowed = _allowedComponents;
+    // Пока структура не загружена в кэш (`allowed == null`), сигнатуру задач
+    // не фиксируем: когда `mainSync` допишет `equipment_components` и поднимет
+    // `inventoryRevision`, предзаполнение активного уточнения доработки
+    // отработает честно.
+    if (tasksChanged && allowed != null) {
+      _lastComponentTasksSignature = signature;
+      // На доработке с сохранённым уточнением показываем реальный компонент
+      // (если он всё ещё активен), а не ложную подпись «Цель задачи».
+      if (selectedTasks.length == 1) {
+        final task = selectedTasks.single;
+        final currentUuid = task.targetComponentUuid;
+        if (task.isReturnedForRework &&
+            task.issuedTargetComponentUuid != null &&
+            currentUuid != null &&
+            currentUuid.isNotEmpty &&
+            currentUuid != task.issuedTargetComponentUuid) {
+          EquipmentComponentItem? refined;
+          for (final item in allowed) {
+            if (item.uuid == currentUuid) {
+              refined = item;
+              break;
+            }
+          }
+          if (refined != null) {
+            componentController.value = refined;
+            return;
+          }
+        }
+      }
+    }
+
+    // Выбранный компонент мог выйти за цель новых задач или отключиться после
+    // фоновой синхронизации — сбрасываем, иначе сервер ответит отказом.
+    final component = componentController.value;
+    if (component != null) {
+      final list = allowed ?? const <EquipmentComponentItem>[];
+      EquipmentComponentItem? fresh;
+      for (final item in list) {
+        if (item.uuid == component.uuid) {
+          fresh = item;
+          break;
+        }
+      }
+      if (fresh == null) {
+        componentController.value = null;
+      } else if (fresh.name != component.name ||
+          fresh.pathLabel != component.pathLabel ||
+          fresh.kind != component.kind) {
+        componentController.value = fresh;
+      }
+    }
   }
 
   /// Задача, под которую собран текущий расход.
@@ -142,6 +221,7 @@ class _ResultControlsState extends State<ResultControls> {
     widget.priorityController.valueNotifier.addListener(_onValueChanged);
     widget.equipmentDetailController.valueNotifier.addListener(_onTaskChanged);
     widget.consumptionController.valueNotifier.addListener(_onValueChanged);
+    widget.componentController?.valueNotifier.addListener(_onValueChanged);
     // Каталог ЗИП грузится на входе в экран и не мгновенно. Пока он не приехал,
     // `_unitOf` и остатки отдают пустоту: строки расхода стоят без единиц
     // измерения, а предупреждения о нехватке на складе не показываются вовсе.
@@ -149,6 +229,11 @@ class _ResultControlsState extends State<ResultControls> {
     // перерисовывает, провайдер не реактивный, — и так и оставался до
     // переоткрытия. Подписываемся на ревизию каталога.
     GlobalState.dataProvider.sparePartsRevision.addListener(_onValueChanged);
+    // Структура оборудования тоже приезжает в `mainSync`: без подписки строка
+    // «Компонент» не появится после первичного входа, а отключённый в фоне
+    // узел не сбросится из контроллера.
+    GlobalState.dataProvider.inventoryRevision.addListener(_onInventoryChanged);
+    _syncSelectedComponentWithAllowed();
   }
 
   @override
@@ -158,8 +243,49 @@ class _ResultControlsState extends State<ResultControls> {
     widget.equipmentDetailController.valueNotifier
         .removeListener(_onTaskChanged);
     widget.consumptionController.valueNotifier.removeListener(_onValueChanged);
+    widget.componentController?.valueNotifier.removeListener(_onValueChanged);
     GlobalState.dataProvider.sparePartsRevision.removeListener(_onValueChanged);
+    GlobalState.dataProvider.inventoryRevision
+        .removeListener(_onInventoryChanged);
     super.dispose();
+  }
+
+  // ── Компонент осмотра ──────────────────────────────────────────────
+
+  /// Компоненты, на которые можно уточнить осмотр с выбранными задачами
+  /// ([allowedInspectionComponents]). `null` — структуры этой карточки в
+  /// кэше нет (не синхронизировалась или сервер до `c5d685d`): строки нет.
+  List<EquipmentComponentItem>? get _allowedComponents {
+    final cached =
+        GlobalState.dataProvider.cachedEquipmentComponents(widget.machine.uuid);
+    if (cached == null) return null;
+    return allowedInspectionComponents(
+      active: activeEquipmentComponents(cached),
+      taskScopes: [
+        for (final task in widget.equipmentDetailController.selectedTasks)
+          task.issuedTargetComponentUuid,
+      ],
+    );
+  }
+
+  Future<void> _pickComponent(List<EquipmentComponentItem> allowed) async {
+    final controller = widget.componentController;
+    if (controller == null) return;
+    final loadState = ValueNotifier(
+      EquipmentComponentsLoadState.ready(allowed, found: true),
+    );
+    final hasTasks = widget.equipmentDetailController.selectedTasks.isNotEmpty;
+    final choice = await showEquipmentComponentPicker(
+      context,
+      loadState: loadState,
+      selectedUuid: controller.value?.uuid,
+      onRetry: () {},
+      resetOptionLabel:
+          hasTasks ? InspectionComponentStrings.taskTarget : null,
+    );
+    loadState.dispose();
+    if (choice == null || !mounted) return;
+    controller.value = choice.component;
   }
 
   // ── Фактический расход ЗИП ────────────────────────────────────────────
@@ -440,6 +566,30 @@ class _ResultControlsState extends State<ResultControls> {
     final fieldsLocked = allowMultiSelect && selectedTasks.length >= 2;
     // Что запрещено ролью — показывается с замком (`SectionAccess`).
     final access = GlobalState.dataProvider.sectionAccess;
+    // Компонент осмотра — только при структуре в кэше, не у удалённого
+    // оборудования и только когда есть куда уточнять (или нужно сбросить
+    // прежнее уточнение на доработке).
+    final componentController = widget.componentController;
+    final allowedComponents =
+        componentController == null || !widget.allowProblem
+            ? null
+            : _allowedComponents;
+    final taskScopes = [
+      for (final task in selectedTasks) task.issuedTargetComponentUuid,
+    ];
+    final hasRefinedRework = selectedTasks.any(
+      (task) =>
+          task.isReturnedForRework &&
+          task.issuedTargetComponentUuid != null &&
+          task.targetComponentUuid != task.issuedTargetComponentUuid,
+    );
+    final showComponentPicker = allowedComponents != null &&
+        canRefineInspectionComponent(
+          allowed: allowedComponents,
+          taskScopes: taskScopes,
+          hasRefinedRework: hasRefinedRework,
+        );
+    final component = componentController?.value;
 
     String taskValue;
     Color? taskAccent;
@@ -512,6 +662,17 @@ class _ResultControlsState extends State<ResultControls> {
                       ? 'Укажите приоритет'
                       : null,
                   onTap: _pickPriority,
+                ),
+              if (showComponentPicker)
+                _ActionRow(
+                  icon: Icons.account_tree_outlined,
+                  title: InspectionComponentStrings.title,
+                  value: component?.pathLabel ??
+                      (selectedTasks.isEmpty
+                          ? InspectionComponentStrings.wholeEquipment
+                          : InspectionComponentStrings.taskTarget),
+                  valueColor: component == null ? null : cs.primary,
+                  onTap: () => _pickComponent(allowedComponents),
                 ),
             ],
           ),
