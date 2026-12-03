@@ -33,7 +33,8 @@ extension AuthApi on API {
       const utf8Decoder = Utf8Decoder(allowMalformed: true);
       final decodedBytes = utf8Decoder.convert(response.bodyBytes);
       final Map<String, dynamic> data = jsonDecode(decodedBytes);
-      User user = User(role: '', username: '');
+      final serverUsername = (data['username'] as String? ?? '').trim();
+      User user = User(role: '', username: serverUsername);
       // Профиль — только от сервера с ролями доступа: у него в ответе есть
       // `access_scope`. Сервер прошлой версии этих полей не знает, и разбор
       // такого ответа дал бы «нет компании, нет роли» — обходчика не пустили

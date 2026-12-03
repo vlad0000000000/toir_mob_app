@@ -59,29 +59,31 @@ class Settings {
   }
 
   static set onboardingCompleted(bool value) {
-    dataProvider.stringBox.put('onboardingCompleted', value ? "1" : "0");
+    dataProvider.accountStateBox
+        .put('onboardingCompleted', value ? "1" : "0");
   }
 
   static bool get onboardingCompleted {
-    var v = dataProvider.stringBox.get('onboardingCompleted');
-    return v != null && v == "1";
+    final scoped = dataProvider.accountStateBox.get('onboardingCompleted');
+    return scoped != null && scoped == "1";
   }
 
   static set onboardingInProgress(bool value) {
-    dataProvider.stringBox.put('onboardingInProgress', value ? "1" : "0");
+    dataProvider.accountStateBox
+        .put('onboardingInProgress', value ? "1" : "0");
   }
 
   static bool get onboardingInProgress {
-    var v = dataProvider.stringBox.get('onboardingInProgress');
+    final v = dataProvider.accountStateBox.get('onboardingInProgress');
     return v != null && v == "1";
   }
 
   static set onboardingStep(int value) {
-    dataProvider.stringBox.put('onboardingStep', value.toString());
+    dataProvider.accountStateBox.put('onboardingStep', value.toString());
   }
 
   static int get onboardingStep {
-    var v = dataProvider.stringBox.get('onboardingStep');
+    final v = dataProvider.accountStateBox.get('onboardingStep');
     return v != null ? int.tryParse(v) ?? 0 : 0;
   }
 

@@ -1,9 +1,11 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../src/widgets/square_button.dart';
 import '../../strings.dart';
+import '../utils/photo_validation.dart';
 import 'controller_listener_mixin.dart';
 
 class SelectImageButtonController {
@@ -54,10 +56,30 @@ class _SelectImageButton extends State<SelectImageButton>
   @override
   Widget build(BuildContext context) {
     if (imageData.length > 0) {
+      Uint8List? decoded;
+      try {
+        decoded = base64Decode(
+          imageData.contains(',') ? imageData.split(',').last : imageData,
+        );
+      } catch (_) {}
       var stack = Stack(
         alignment: Alignment.center,
         children: [
-          Image.memory(base64Decode(imageData)),
+          if (decoded != null && decoded.isNotEmpty)
+            Image.memory(
+              decoded,
+              errorBuilder: (_, __, ___) => Icon(
+                Icons.broken_image_outlined,
+                color: Theme.of(context).colorScheme.onInverseSurface,
+                size: 32,
+              ),
+            )
+          else
+            Icon(
+              Icons.broken_image_outlined,
+              color: Theme.of(context).colorScheme.onInverseSurface,
+              size: 32,
+            ),
           Center(
             child: Icon(
               Icons.close,
@@ -98,21 +120,53 @@ class _SelectImageButton extends State<SelectImageButton>
               ),
               onPressed: () async {
                 final ImagePicker picker = ImagePicker();
-
-                final XFile? image = await picker.pickImage(
-                  source: ImageSource.camera,
-                  maxWidth: 1024,
-                  maxHeight: 1024,
-                  imageQuality: 100
-                );
-
-                if (image != null) {
-                  // GallerySaver.saveImage(image.path);
-                  String imageData1 = base64Encode(await image.readAsBytes());
-                  widget.controller.value = imageData1;
-                  // setState(() {
-                  //   imageData = imageData1;
-                  // });
+                try {
+                  final XFile? image = await picker.pickImage(
+                    source: ImageSource.camera,
+                    maxWidth: 1024,
+                    maxHeight: 1024,
+                    imageQuality: 100,
+                  );
+                  if (image == null) return;
+                  final bytes = await image.readAsBytes();
+                  final error = validatePhotoBytes(bytes);
+                  if (error != null) {
+                    if (context.mounted) {
+                      final cs = Theme.of(context).colorScheme;
+                      ScaffoldMessenger.of(context)
+                        ..clearSnackBars()
+                        ..showSnackBar(SnackBar(
+                          content: Text(
+                            error,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(color: cs.onError),
+                          ),
+                          backgroundColor: cs.error,
+                          behavior: SnackBarBehavior.floating,
+                        ));
+                    }
+                    return;
+                  }
+                  widget.controller.value = base64Encode(bytes);
+                } catch (_) {
+                  if (context.mounted) {
+                    final cs = Theme.of(context).colorScheme;
+                    ScaffoldMessenger.of(context)
+                      ..clearSnackBars()
+                      ..showSnackBar(SnackBar(
+                        content: Text(
+                          'Не удалось получить фото — проверьте доступ к камере и попробуйте снова.',
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodyMedium
+                              ?.copyWith(color: cs.onError),
+                        ),
+                        backgroundColor: cs.error,
+                        behavior: SnackBarBehavior.floating,
+                      ));
+                  }
                 }
               }));
     }

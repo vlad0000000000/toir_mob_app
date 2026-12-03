@@ -719,9 +719,14 @@ class AppTheme {
       isDense: false,
       hintStyle: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
       labelStyle: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-      floatingLabelStyle: tt.bodySmall?.copyWith(color: cs.primary),
+      floatingLabelStyle: WidgetStateTextStyle.resolveWith((states) {
+        final color =
+            states.contains(WidgetState.error) ? cs.error : cs.primary;
+        return (tt.bodySmall ?? const TextStyle()).copyWith(color: color);
+      }),
       helperStyle: tt.bodySmall,
       errorStyle: tt.bodySmall?.copyWith(color: cs.error),
+      errorMaxLines: 3,
       border: border(),
       enabledBorder: border(color: cs.outlineVariant),
       focusedBorder: border(color: cs.primary, width: 2),

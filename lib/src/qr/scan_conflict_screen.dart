@@ -405,7 +405,15 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         backgroundColor: Colors.transparent,
         insetPadding: const EdgeInsets.all(AppConstants.spacingMD),
         child: InteractiveViewer(
-          child: Image.memory(bytes, fit: BoxFit.contain),
+          child: Image.memory(
+            bytes,
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => const Icon(
+              Icons.broken_image_outlined,
+              color: Colors.white70,
+              size: 48,
+            ),
+          ),
         ),
       ),
     );
@@ -527,11 +535,12 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     final kept = _lines.where((line) => line.quantity > 0).toList();
     await GlobalState.dataProvider.retryRejectedScanWithConsumption(
       widget.scan.key(),
-      // Пустой список нельзя отправлять строкой: сервер разбирает поле как
-      // JSON и на пустом значении списание не выполнит, а прежние позиции
-      // сотрёт. `null` означает «поля в запросе нет».
+      // При первичном закрытии пустой расход не отправляем (`null` — списания
+      // не будет). На доработке (`isRework`) отсутствие поля оставило бы на
+      // сервере расход прошлой ревизии, поэтому полное удаление позиций
+      // передаём явно как `'[]'`, чтобы сервер очистил расход и вернул ЗИП.
       actualConsumptions: kept.isEmpty
-          ? null
+          ? (_scan.isRework ? '[]' : null)
           : jsonEncode([
               for (final line in kept)
                 {

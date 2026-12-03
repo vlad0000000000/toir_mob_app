@@ -445,6 +445,10 @@ class UsageParameter {
   final double? nextMaintenanceValue;
   final MaintenanceRole? maintenanceRole;
 
+  /// Максимальное допустимое показание счётчика — совпадает с колонкой БД
+  /// `Numeric(15, 2)` (`backend/schemas/numeric.py`).
+  static const double maxUsageValue = 9999999999999.99;
+
   String? validate(value, {allowCurrentValue = false}) {
     if (value == null || value.isEmpty) {
       return 'Значение не может быть пустым';
@@ -453,25 +457,39 @@ class UsageParameter {
     // запятой (`formatQuantity`), и вводят его так же — отвечать на это
     // «значение должно быть числом» нельзя.
     final parsed = parseQuantity(value);
-    if (parsed == null) {
+    if (parsed == null || !parsed.isFinite) {
       return 'Значение должно быть числом';
+    }
+    if (parsed < 0) {
+      return 'Значение не может быть отрицательным';
+    }
+    if (parsed > maxUsageValue) {
+      return 'Значение слишком большое';
     }
     // Сервер хранит наработку с точностью до сотых. Лишний знак в составе
     // осмотра он отклоняет вместе с осмотром — лучше сказать сразу, чем
     // потом разбирать отказ на главной.
-    final fraction = value.trim().replaceAll(',', '.').split('.');
+    final normalized = value.trim().replaceAll(',', '.');
+    if (normalized.contains('e') || normalized.contains('E')) {
+      return 'Значение должно быть обычным числом';
+    }
+    final fraction = normalized.split('.');
     if (fraction.length > 1 && fraction.last.length > 2) {
       return 'Не больше двух знаков после запятой';
     }
     final double v = parsed;
-    if (allowCurrentValue) {
-      if (v < currentValue) {
-        return 'Значение должно быть больше текущего';
+    if (prohibitDecrease) {
+      if (allowCurrentValue) {
+        if (v < currentValue) {
+          return 'Значение должно быть больше текущего';
+        }
+      } else {
+        if (v <= currentValue) {
+          return 'Значение должно быть больше текущего';
+        }
       }
-    } else {
-      if (v <= currentValue) {
-        return 'Значение должно быть больше текущего';
-      }
+    } else if (!allowCurrentValue && v == currentValue) {
+      return 'Новое значение должно отличаться от текущего';
     }
     return null;
   }

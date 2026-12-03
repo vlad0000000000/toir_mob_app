@@ -350,12 +350,74 @@ class AccountDataStore {
         prefixes: accountKeyPrefixes,
       );
     }
+    if (stringBox.get(onboardingMigrationKey) != '1') {
+      await _migrateOnboardingKeys(
+        stringBox: stringBox,
+        serverFallback: serverFallback,
+      );
+    }
   }
 
   /// Отметка переноса ключей учётки с переменной частью (`closed_task_<uuid>`,
   /// ревью 01.12.2026) — отдельная: на телефонах, где первый перенос уже
   /// прошёл, эти ключи ещё лежат в общем `stringBox`.
   static const String prefixMigrationKey = 'account_storage_marks_v1';
+
+  /// Отметка однократного переноса ключей онбординга из общего `stringBox`
+  /// в `accountStateBox` владельца прежней сессии, чтобы новые обходчики на
+  /// обновлённом устройстве не пропускали обучение.
+  static const String onboardingMigrationKey = 'account_storage_onboarding_v1';
+
+  /// Ключи состояния обучения (онбординга) — свои у каждой учётки.
+  static const List<String> onboardingKeys = [
+    'onboardingCompleted',
+    'onboardingInProgress',
+    'onboardingStep',
+  ];
+
+  /// Однократно переносит устаревшие ключи онбординга из общего `stringBox`
+  /// в `accountStateBox` прежней учётки и удаляет их из `stringBox`.
+  Future<void> _migrateOnboardingKeys({
+    required Box<String> stringBox,
+    required String serverFallback,
+  }) async {
+    final present = [
+      for (final key in onboardingKeys)
+        if (stringBox.containsKey(key)) key,
+    ];
+    if (present.isNotEmpty) {
+      final pinned = (stringBox.get(migrationTargetKey) ?? '').trim();
+      final scope =
+          pinned.isNotEmpty ? pinned : storedScope(stringBox, serverFallback);
+      if (scope != noAccountScope) {
+        final boxName = boxNameOf(stateBox, scope);
+        final alreadyOpen = _hive.isBoxOpen(boxName);
+        final Box<String> state;
+        if (alreadyOpen) {
+          state = _hive.box<String>(boxName);
+        } else {
+          final folder = folderOf(scope);
+          await Directory(folder).create(recursive: true);
+          state = await _hive.openBox<String>(boxName, path: folder);
+        }
+        try {
+          final toPut = <String, String>{
+            for (final key in present)
+              if (!state.containsKey(key)) key: stringBox.get(key)!,
+          };
+          if (toPut.isNotEmpty) {
+            await state.putAll(toPut);
+          }
+        } finally {
+          if (!alreadyOpen) {
+            await state.close();
+          }
+        }
+      }
+      await stringBox.deleteAll(present);
+    }
+    await stringBox.put(onboardingMigrationKey, '1');
+  }
 
   /// Переносит ключи `stringBox` с префиксами [prefixes] в бокс отметок
   /// учётки, чьи данные открыты ([storedScope]).
@@ -457,9 +519,49 @@ class AccountDataStore {
         'боксов $moved, отметок ${present.length}');
   }
 
+  /// Читает ключи с заданными префиксами из бокса отметок учётки [scope]
+  /// (например, чтобы перенести локальные `closed_task_*` из временной папки
+  /// офлайн-входа `login:<name>` в постоянную папку `<uuid>`).
+  Future<Map<String, String>> readPrefixedStateKeys({
+    required String scope,
+    required List<String> prefixes,
+  }) =>
+      _exclusive(() async {
+        if (prefixes.isEmpty) return const {};
+        final boxName = boxNameOf(stateBox, scope);
+        if (_hive.isBoxOpen(boxName)) {
+          final opened = _hive.box<String>(boxName);
+          return {
+            for (final entry in opened.toMap().entries)
+              if (entry.key is String &&
+                  prefixes.any((p) => (entry.key as String).startsWith(p)))
+                entry.key as String: entry.value,
+          };
+        }
+        final folder = folderOf(scope);
+        final stateFile = File(
+          '$folder${Platform.pathSeparator}$boxName.hive',
+        );
+        if (!await stateFile.exists()) return const {};
+        final box = await _hive.openBox<String>(
+          boxName,
+          path: folder,
+        );
+        try {
+          return {
+            for (final entry in box.toMap().entries)
+              if (entry.key is String &&
+                  prefixes.any((p) => (entry.key as String).startsWith(p)))
+                entry.key as String: entry.value,
+          };
+        } finally {
+          await box.close();
+        }
+      });
+
   /// Удаляет данные учёток, в которые не входили дольше [maxAge] (решение
-  /// 30.11.2026 — 30 дней). Учётку [activeScope] не трогает никогда; очереди
-  /// отправки лежат в общих боксах и здесь не участвуют вовсе.
+  /// 30.11.2026 — 30 дней). Учётку [activeScope] и учётки из [protectedScopes]
+  /// (у которых есть неотправленные записи в очередях) не трогает никогда.
   ///
   /// Учётке без отметки входа (папка появилась до отметок) отметка ставится
   /// сейчас — отсчёт начинается с этого запуска. Возвращает удалённые ключи.
@@ -468,12 +570,14 @@ class AccountDataStore {
     required String activeScope,
     required DateTime now,
     Duration maxAge = const Duration(days: 30),
+    Set<String> protectedScopes = const {},
   }) =>
       _exclusive(() => _purgeStaleNow(
             stringBox: stringBox,
             activeScope: activeScope,
             now: now,
             maxAge: maxAge,
+            protectedScopes: protectedScopes,
           ));
 
   Future<List<String>> _purgeStaleNow({
@@ -481,6 +585,7 @@ class AccountDataStore {
     required String activeScope,
     required DateTime now,
     required Duration maxAge,
+    required Set<String> protectedScopes,
   }) async {
     final root = Directory(_accountsPath);
     if (!await root.exists()) return const [];
@@ -489,9 +594,13 @@ class AccountDataStore {
       if (entity is! Directory) continue;
       final scope =
           entity.uri.pathSegments.where((segment) => segment.isNotEmpty).last;
-      // Текущую и любую открытую за сессию учётку не трогаем: её файлы
-      // открыты, и удаление на Android прошло бы и при открытых файлах.
-      if (scope == activeScope || _opened.contains(scope)) continue;
+      // Текущую, любую открытую за сессию и любую учётку с неотправленными
+      // записями в очередях не трогаем.
+      if (scope == activeScope ||
+          _opened.contains(scope) ||
+          protectedScopes.contains(scope)) {
+        continue;
+      }
       final seenKey = accountSeenKey(scope);
       final seen = DateTime.tryParse(stringBox.get(seenKey) ?? '');
       if (seen == null) {

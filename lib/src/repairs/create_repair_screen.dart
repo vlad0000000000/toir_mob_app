@@ -233,7 +233,6 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       final result =
           await API().getEquipmentComponents(widget.equipment.uuid);
       if (!mounted || seq != _componentsSeq) return;
-      if (!result.found && silentRefresh) return;
       if (result.found) {
         _rememberCodes(result.components);
         var componentsToShow = result.components;
@@ -272,10 +271,25 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
           showUnavailableSnack: showUnavailableSnack,
         );
       } else {
-        _componentsLoad.value = EquipmentComponentsLoadState.ready(
-          result.components,
-          found: false,
+        // Сервер подтвердил 404 (оборудование удалено/недоступно) — сбрасываем
+        // устаревшую структуру из кэша и снимаем выбранный узел.
+        final removed = await provider.removeCachedEquipmentComponents(
+          widget.equipment.uuid,
+          generation: generation,
+          requestSeq: structureSeq,
         );
+        if (!mounted || seq != _componentsSeq) return;
+        if (removed) {
+          _lastCachedStructureRaw = null;
+          _componentsLoad.value = EquipmentComponentsLoadState.ready(
+            result.components,
+            found: false,
+          );
+          _reconcileSelectedComponent(
+            const [],
+            showUnavailableSnack: showUnavailableSnack,
+          );
+        }
       }
     } on AccessDeniedException {
       if (!mounted || seq != _componentsSeq || silentRefresh) return;

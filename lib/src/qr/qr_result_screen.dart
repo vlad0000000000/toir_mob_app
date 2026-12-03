@@ -29,6 +29,7 @@ import '../model/periodic_task_request.dart';
 import '../update_manager.dart';
 import '../utils/any_controller.dart';
 import '../utils/offline_error.dart';
+import '../utils/photo_validation.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/no_access.dart';
 import '../widgets/session_sign_out_hold.dart';
@@ -78,10 +79,12 @@ class _QRResultScreenState extends State<QRResultScreen>
   final componentController = AnyController<EquipmentComponentItem>();
   final equipmentController = EquipmentDetailController();
   final usageController = AnyController<List<UsageUpdate>>();
+  final usageCommitter = UsageDraftCommitter();
   final consumptionController = AnyController<List<ConsumptionLine>>();
   final stateController = AnyController<String>();
   String? _previousState;
   bool _highlightDescError = false;
+  String? _descErrorText;
   bool _highlightPriorityError = false;
 
   void _showStateSnack({required String message, required bool ok}) {
@@ -502,7 +505,8 @@ class _QRResultScreenState extends State<QRResultScreen>
           ].where((v) {
             return v.length > 0;
           }).toList();
-    var taskComment = tasksLocked ? '' : descController.text;
+    final trimmedDesc = descController.text.trim();
+    var taskComment = tasksLocked ? '' : trimmedDesc;
 
     var faultUUID =
         problemController.value != null && problemController.value!.id != 0
@@ -514,7 +518,7 @@ class _QRResultScreenState extends State<QRResultScreen>
     if (problemController.value != null && priority == null) {
       priority = (problemController.value!).defaultPriority;
     }
-    var hasDesc = descController.text.length > 0;
+    var hasDesc = trimmedDesc.isNotEmpty;
     var hasPriority = priority != null;
     var hasOtherProblem = (problemController.value == TypicalProblem.other);
     var hasTypicalProblem = (problemController.value != null &&
@@ -647,8 +651,9 @@ class _QRResultScreenState extends State<QRResultScreen>
     }
 
     if (hasOtherProblem) {
+      final tooLong = trimmedDesc.length > problemDescriptionLimit;
       var returnEmpty = false;
-      if (!hasDesc) {
+      if (!hasDesc || tooLong) {
         returnEmpty = true;
       }
       if (!hasPriority) {
@@ -657,7 +662,10 @@ class _QRResultScreenState extends State<QRResultScreen>
       if (returnEmpty) {
         if (mounted) {
           setState(() {
-            _highlightDescError = !hasDesc;
+            _highlightDescError = !hasDesc || tooLong;
+            _descErrorText = tooLong
+                ? 'Описание проблемы — не больше $problemDescriptionLimit символов (сейчас ${trimmedDesc.length})'
+                : null;
             _highlightPriorityError = !hasPriority;
           });
         }
@@ -668,24 +676,28 @@ class _QRResultScreenState extends State<QRResultScreen>
     if (mounted) {
       setState(() {
         _highlightDescError = false;
+        _descErrorText = null;
         _highlightPriorityError = false;
       });
     }
 
-    if ((hasDesc && hasOtherProblem && hasPriority) ||
-        (hasTypicalProblem) ||
-        (hasDesc &&
-            !hasOtherProblem &&
-            !hasPriority &&
-            !hasTypicalProblem &&
-            !hasTasks)) {
+    final canCreateDirectInspection =
+        GlobalState.dataProvider.sectionAccess.inspection;
+    if (canCreateDirectInspection &&
+        ((hasDesc && hasOtherProblem && hasPriority) ||
+            (hasTypicalProblem) ||
+            (hasDesc &&
+                !hasOtherProblem &&
+                !hasPriority &&
+                !hasTypicalProblem &&
+                !hasTasks))) {
       result.add(Scan(
           taskUuid: '',
           equipmentName: widget.machine.name,
           resultStatus:
               (hasOtherProblem && faultUUID.length == 0) ? 'open' : 'closed',
           files: images,
-          comment: descController.text,
+          comment: trimmedDesc,
           priority: priority,
           equipmentUuid: widget.machine.uuid,
           closedAt: GlobalState.nowUTCDate,
@@ -804,12 +816,12 @@ class _QRResultScreenState extends State<QRResultScreen>
       }
       if (scan.resultStatus == 'open') {
         scan.resultStatus = 'closed';
+        final trimmedDesc = descController.text.trim();
         periodicTasks.add(PeriodicTaskRequest(
           equipmentUuid: widget.machine.uuid,
           node: null,
           title: 'Проблема',
-          description:
-              descController.text.isNotEmpty ? descController.text : null,
+          description: trimmedDesc.isNotEmpty ? trimmedDesc : null,
           periodicityRule: 'once',
           customRoleIds: null,
           nextDueAt: GlobalState.nowUTCDate,
@@ -939,7 +951,9 @@ class _QRResultScreenState extends State<QRResultScreen>
               usageController: usageController,
               consumptionController: consumptionController,
               highlightDescError: _highlightDescError,
+              descErrorText: _descErrorText,
               highlightPriorityError: _highlightPriorityError,
+              usageCommitter: usageCommitter,
               // Проблема по удалённому оборудованию создала бы заявку.
               allowProblem: !widget.removedEquipment,
             ),
@@ -1055,6 +1069,57 @@ class _QRResultScreenState extends State<QRResultScreen>
       );
       return;
     }
+    // Принимаем и проверяем несохранённый ввод в раскрытых полях наработки:
+    // ошибка валидации останавливает отправку с подсветкой поля, а корректное
+    // число не теряется, если обходчик не нажал галочку внутри строки.
+    final usageError = usageCommitter.commitPending();
+    if (usageError != null) {
+      showInfoDialog(
+        context,
+        icon: Icons.speed_rounded,
+        tone: DialogTone.warning,
+        title: 'Проверьте показания счётчиков',
+        body: usageError,
+      );
+      return;
+    }
+    // Проверяем все прикреплённые снимки до постановки в очередь, чтобы пустой,
+    // битый или > 10 МБ кадр не попал в кэш и не завис отклонённым.
+    final tasksLocked = equipmentController.allowMultiSelect &&
+        equipmentController.value.length >= 2;
+    final attachedImages = tasksLocked
+        ? const <String>[]
+        : [
+            imageData1Controller.value,
+            imageData2Controller.value,
+            imageData3Controller.value,
+          ].where((v) => v.isNotEmpty).toList();
+    final photoError = validateBase64Photos(attachedImages);
+    if (photoError != null) {
+      showInfoDialog(
+        context,
+        icon: Icons.broken_image_outlined,
+        tone: DialogTone.warning,
+        title: 'Проверьте фотографии',
+        body: photoError,
+      );
+      return;
+    }
+    // Прямой осмотр (без выбранной задачи) требует права `inspection.create`:
+    // без него сервер ответит 403, и запись застрянет в очереди. Предупреждаем
+    // сразу на форме; чистый ввод наработки при наличии `access.usage` уходит
+    // отдельным PATCH без прямого осмотра.
+    final access = dataProvider.sectionAccess;
+    final hasSelectedTasks = equipmentController.selectedTasks.isNotEmpty;
+    final trimmedDesc = descController.text.trim();
+    final wantsDirectInspection = !hasSelectedTasks &&
+        (trimmedDesc.isNotEmpty ||
+            attachedImages.isNotEmpty ||
+            problemController.value != null);
+    if (wantsDirectInspection && !access.inspection) {
+      showNoAccessDialog(context, AccessStrings.inspection);
+      return;
+    }
     // Фиксируем выбранный компонент вместе с данными формы до окна
     // подтверждения: если фоновая синхронизация отключит узел, пока открыт
     // диалог, осмотр не уйдёт молча на всё оборудование.
@@ -1063,12 +1128,10 @@ class _QRResultScreenState extends State<QRResultScreen>
     final usagePayload = usageUpdatesPayload(usageScans);
     final scans = createScans(maintenanceUsage: usagePayload);
     if (scans == null) return;
-    // Внесли только наработку — осмотр всё равно создаём. Иначе на сервер
-    // уходил один PATCH параметра: значение в админке менялось, а в истории
-    // осмотров не появлялось ничего, будто к оборудованию не подходили. И
-    // снимки, приложенные к одной наработке, молча терялись — они живут
-    // только внутри осмотра.
-    if (scans.isEmpty && usagePayload != null) {
+    // Внесли только наработку — осмотр всё равно создаём, если у роли есть право
+    // `inspection.create`. Без этого права показания уйдут отдельным PATCH
+    // параметра, не застревая с 403 в очереди осмотров.
+    if (scans.isEmpty && usagePayload != null && access.inspection) {
       scans.add(_usageOnlyInspection(usageScans, usagePayload));
     }
     // Наработка, уехавшая внутри осмотра (ТО или «только наработка»),
@@ -1206,9 +1269,12 @@ class _QRResultScreenState extends State<QRResultScreen>
   }
 
   void _clearValidationHighlights() {
-    if (_highlightDescError || _highlightPriorityError) {
+    if (_highlightDescError ||
+        _highlightPriorityError ||
+        _descErrorText != null) {
       setState(() {
         _highlightDescError = false;
+        _descErrorText = null;
         _highlightPriorityError = false;
       });
     }
@@ -1331,7 +1397,7 @@ class _QRResultScreenState extends State<QRResultScreen>
 
   @override
   void dispose() {
-    // stateController.valueNotifier.removeListener(_onStateChanged);
+    stateController.valueNotifier.removeListener(_onStateChanged);
     GlobalState.dataProvider.equipmentEvents.removeListener(_onEquipmentEvent);
     descController.removeListener(_clearValidationHighlights);
     priorityController.valueNotifier.removeListener(_clearValidationHighlights);
@@ -1657,8 +1723,12 @@ class _StateChipState extends State<_StateChip> with ControllerListenerMixin {
   @override
   void initState() {
     super.initState();
+    // Контроллер уже инициализируется родителем (в том числе значением
+    // `in_repair` при наличии офлайн-черновика ремонта). Перезаписывать его
+    // из `initialValue` во время первого build нельзя — это синхронно вызовет
+    // слушатель `_onStateChanged` и `showDialog` посреди сборки дерева.
     final iv = widget.initialValue;
-    if (iv != null && iv.isNotEmpty) {
+    if (widget.controller.value == null && iv != null && iv.isNotEmpty) {
       widget.controller.value = iv;
     }
   }

@@ -25,6 +25,7 @@ import '../model/repair.dart';
 import '../model/repair_conflict.dart';
 import '../utils/go_router_ext.dart';
 import '../utils/idempotency_key.dart';
+import '../utils/photo_validation.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/info_dialog.dart';
 import '../widgets/no_access.dart';
@@ -660,7 +661,42 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     await _send(submitForReview: false);
   }
 
+  /// Проверяет локальные снимки черновика/правки перед отправкой ремонта на
+  /// рассмотрение, чтобы битый или потерянный файл не попал в очередь с отказом.
+  Future<String?> _validatePendingPhotosBeforeSubmit() async {
+    final draft = _draft;
+    final pending = draft == null ? _pendingUpdate : null;
+    final photoErrors = draft?.photoErrors ?? pending?.photoErrors ?? const {};
+    if (photoErrors.isNotEmpty) {
+      return 'Удалите или переснимите проблемные фото перед отправкой: '
+          '${photoErrors.values.first}';
+    }
+    final photoPaths = draft?.photoPaths ?? pending?.photoPaths ?? const [];
+    for (var i = 0; i < photoPaths.length; i++) {
+      final read = await RepairPhotoFiles.readForUpload(photoPaths[i]);
+      if (read.status == PhotoReadStatus.missing) {
+        return 'Один из прикреплённых снимков не найден на устройстве — '
+            'удалите его или снимите заново.';
+      }
+      if (read.status == PhotoReadStatus.ioError || read.bytes == null) {
+        return 'Не удалось прочитать прикреплённый снимок ${i + 1} — '
+            'попробуйте ещё раз или переснимите его.';
+      }
+      final err = validatePhotoBytes(read.bytes!);
+      if (err != null) {
+        return 'Снимок ${i + 1}: $err';
+      }
+    }
+    return null;
+  }
+
   Future<void> _submit() async {
+    final photoError = await _validatePendingPhotosBeforeSubmit();
+    if (!mounted) return;
+    if (photoError != null) {
+      _showSnack(message: photoError, ok: false);
+      return;
+    }
     final confirmed = await _confirmSubmit();
     if (confirmed != true) return;
     await _send(submitForReview: true);
@@ -704,7 +740,12 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // прав», блок «Не отправлено» её покажет, а уйдёт она сама, когда
     // доступ вернут ([SectionAccess.consumptionsBlocked]).
     final provider = GlobalState.dataProvider;
-    if (provider.sectionAccess.consumptionsBlocked(_consumptions)) {
+    // Блокируем только локально изменённый расход без права ЗИП: если расход
+    // уже лежал на сервере и пользователь его не трогал (менял только
+    // комментарий), `PATCH` уйдёт без поля `actual_consumptions`, не затрагивая
+    // серверный расход.
+    if (provider.sectionAccess.consumptionsBlocked(_consumptions) &&
+        !Repair.sameConsumptions(_consumptions, repair.actualConsumptions)) {
       await _queueUpdate(
           submitForReview: submitForReview, clearRejection: true);
       await provider.syncPendingRepairUpdates();
@@ -1191,6 +1232,14 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // должны положить кадр в чужую очередь или отправить его чужой сессией.
     final stamp = GlobalState.dataProvider.queueStamp();
     if (repair == null || _isPhotoBusy || !_editable) return;
+    if (_photoViews.length >= maxRepairPhotos) {
+      _showSnack(
+        message:
+            'К ремонту можно прикрепить не более $maxRepairPhotos фотографий',
+        ok: false,
+      );
+      return;
+    }
     final source = await showModalBottomSheet<ImageSource>(
       context: context,
       showDragHandle: true,
@@ -1214,16 +1263,35 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     );
     if (source == null || !mounted) return;
 
-    final picked = await ImagePicker().pickImage(
-      source: source,
-      // Сжимаем: снимок нужен для фотофиксации, а не для печати. Серверный
-      // предел размера файла не должен быть целевым размером.
-      maxWidth: 1600,
-      maxHeight: 1600,
-      imageQuality: 80,
-    );
+    final XFile? picked;
+    try {
+      picked = await ImagePicker().pickImage(
+        source: source,
+        // Сжимаем: снимок нужен для фотофиксации, а не для печати. Серверный
+        // предел размера файла не должен быть целевым размером.
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 80,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      _showSnack(
+        message:
+            'Не удалось получить фото — проверьте доступ к камере и галерее.',
+        ok: false,
+      );
+      return;
+    }
     if (picked == null || !mounted) return;
     if (_isPhotoBusy || !_stillEditable()) return;
+    if (_photoViews.length >= maxRepairPhotos) {
+      _showSnack(
+        message:
+            'К ремонту можно прикрепить не более $maxRepairPhotos фотографий',
+        ok: false,
+      );
+      return;
+    }
 
     setState(() => _isPhotoBusy = true);
     // У черновика отправлять снимок некуда — ремонта на сервере ещё нет
@@ -1236,6 +1304,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       String? savedPath;
       try {
         final bytes = await picked.readAsBytes();
+        final photoError = validatePhotoBytes(bytes);
+        if (photoError != null) {
+          if (!mounted) return;
+          setState(() => _isPhotoBusy = false);
+          _showSnack(message: photoError, ok: false);
+          return;
+        }
         savedPath = await RepairPhotoFiles.save(bytes);
         final provider = GlobalState.dataProvider;
         final result = await provider.attachPhotoToPendingRepair(
@@ -1294,6 +1369,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final String path;
     try {
       bytes = await picked.readAsBytes();
+      final photoError = validatePhotoBytes(bytes);
+      if (photoError != null) {
+        if (!mounted) return;
+        setState(() => _isPhotoBusy = false);
+        _showSnack(message: photoError, ok: false);
+        return;
+      }
       path = await RepairPhotoFiles.save(bytes);
       await _queuePhotoChange(addPath: path, stamp: stamp);
     } catch (e) {
@@ -2158,13 +2240,67 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Отправляет неотправленное прямо сейчас, не дожидаясь прохода очереди.
   Future<void> _retryUnsent(
       PendingRepair? draft, PendingRepairUpdate? update) async {
+    final wantsSubmit =
+        draft?.submitForReview ?? update?.submitForReview ?? false;
+    if (wantsSubmit) {
+      final photoError = await _validatePendingPhotosBeforeSubmit();
+      if (!mounted) return;
+      if (photoError != null) {
+        _showSnack(message: photoError, ok: false);
+        return;
+      }
+    }
     setState(() => _isUnsentBusy = true);
     // «Повторить» нажали руками — идём в сеть честно, даже если минуту назад
     // сервер не отвечал.
     API.retryConnectionNow();
     final provider = GlobalState.dataProvider;
     if (draft != null) {
-      await provider.retryPendingRepair(draft.localId);
+      var targetDraftId = draft.localId;
+      if (_editable) {
+        final formComment = _commentController.text.trim();
+        final formConsumptions = List<RepairConsumption>.from(_consumptions);
+        final formChanged = formComment != draft.comment.trim() ||
+            !Repair.sameConsumptions(formConsumptions, draft.consumptions);
+        if (formChanged) {
+          try {
+            final saved = await provider.saveDraftOrQueueServerUpdate(
+              localId: draft.localId,
+              comment: formComment,
+              consumptions: formConsumptions,
+              submitForReview: draft.submitForReview,
+            );
+            if (!mounted) return;
+            if (saved.outcome == DraftSaveOutcome.draftRemoved) {
+              setState(() => _isUnsentBusy = false);
+              GoRouter.of(context).backOr('/repairs');
+              return;
+            }
+            if (saved.outcome == DraftSaveOutcome.queuedForServerRepair) {
+              final serverUuid = saved.serverUuid!;
+              await provider.syncPendingRepairUpdates();
+              if (!mounted) return;
+              final created = provider.repairBox.get(serverUuid);
+              GoRouter.of(context).pushReplacement(
+                '/repairs/$serverUuid',
+                extra: created,
+              );
+              return;
+            }
+            if (saved.draftLocalId != null &&
+                saved.draftLocalId != _draftLocalId) {
+              _draftLocalId = saved.draftLocalId;
+              targetDraftId = saved.draftLocalId!;
+            }
+          } catch (e) {
+            if (!mounted) return;
+            setState(() => _isUnsentBusy = false);
+            _showSnack(message: _messageOf(e), ok: false);
+            return;
+          }
+        }
+      }
+      await provider.retryPendingRepair(targetDraftId);
       if (!mounted) return;
       final left = _draft;
       if (left == null) {
@@ -2179,9 +2315,35 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       setState(() => _isUnsentBusy = false);
       return;
     }
+    if (update != null && !update.photosOnly && _editable) {
+      final formComment = _commentController.text.trim();
+      final formConsumptions = List<RepairConsumption>.from(_consumptions);
+      final formChanged = formComment != update.comment.trim() ||
+          !Repair.sameConsumptions(formConsumptions, update.consumptions);
+      if (formChanged) {
+        try {
+          await _queueUpdate(
+            submitForReview: update.submitForReview,
+            clearRejection: false,
+          );
+        } catch (e) {
+          if (!mounted) return;
+          setState(() => _isUnsentBusy = false);
+          _showSnack(message: _messageOf(e), ok: false);
+          return;
+        }
+        if (!mounted) return;
+      }
+    }
     await provider.retryPendingRepairUpdate(widget.repairUuid);
     if (!mounted) return;
-    setState(() => _isUnsentBusy = false);
+    final delivered = _pendingUpdate == null;
+    setState(() {
+      _isUnsentBusy = false;
+      // Правка доставлена на сервер: сбрасываем признак несохранённых правок,
+      // чтобы `_load()` перечитал актуальный ETag карточки.
+      if (delivered) _userEdited = false;
+    });
     await _load();
   }
 
@@ -2224,12 +2386,45 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
 
   /// «Отправить мою правку» — поверх того, что на сервере сейчас.
   Future<void> _resendMine() async {
+    final existing = _pendingUpdate;
+    if (existing?.submitForReview == true) {
+      final photoError = await _validatePendingPhotosBeforeSubmit();
+      if (!mounted) return;
+      if (photoError != null) {
+        _showSnack(message: photoError, ok: false);
+        return;
+      }
+    }
     setState(() => _isUnsentBusy = true);
     API.retryConnectionNow();
+    if (existing != null && !existing.photosOnly && _editable) {
+      final formComment = _commentController.text.trim();
+      final formConsumptions = List<RepairConsumption>.from(_consumptions);
+      final formChanged = formComment != existing.comment.trim() ||
+          !Repair.sameConsumptions(formConsumptions, existing.consumptions);
+      if (formChanged) {
+        try {
+          await _queueUpdate(
+            submitForReview: existing.submitForReview,
+            clearRejection: false,
+          );
+        } catch (e) {
+          if (!mounted) return;
+          setState(() => _isUnsentBusy = false);
+          _showSnack(message: _messageOf(e), ok: false);
+          return;
+        }
+        if (!mounted) return;
+      }
+    }
     await GlobalState.dataProvider
         .resendRepairUpdateOverServer(widget.repairUuid);
     if (!mounted) return;
-    setState(() => _isUnsentBusy = false);
+    final delivered = _pendingUpdate == null;
+    setState(() {
+      _isUnsentBusy = false;
+      if (delivered) _userEdited = false;
+    });
     await _load();
   }
 

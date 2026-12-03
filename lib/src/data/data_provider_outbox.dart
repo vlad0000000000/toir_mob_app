@@ -1236,6 +1236,12 @@ extension DataProviderOutbox on DataProvider {
           isComponentRefusalReason(task.rejectedReason)) {
         continue;
       }
+      // Отказ валидации длины описания (> 500 символов) сам не пройдёт при
+      // повторной синхронизации: оставляем отклонённым, чтобы не ломать
+      // каждый ручной проход синхронизации.
+      if ((task.description ?? '').length > 500) {
+        continue;
+      }
       await periodicTaskBox.put(entry.key, task.withRejection(null));
       cleared++;
     }
@@ -1394,9 +1400,18 @@ extension DataProviderOutbox on DataProvider {
           continue;
         }
         // Расход есть, а права на ЗИП уже нет — не отправляем урезанной:
-        // запись после отправки удаляется, и расход пропал бы. Держим с
-        // причиной «нет прав» (см. [SectionAccess.consumptionsBlocked]).
-        if (sectionAccess.consumptionsBlocked(current.consumptions)) {
+        // запись после отправки удаляется, и расход пропал бы. Исключение —
+        // расход точно совпадает с уже сохранённым на сервере (обходчик
+        // менял только комментарий): `PATCH` уйдёт без `actual_consumptions`.
+        final cachedRepair = repairBox.get(current.repairUuid);
+        final untouchedServerConsumptions = cachedRepair != null &&
+            cachedRepair.detailsLoaded &&
+            Repair.sameConsumptions(
+              current.consumptions,
+              cachedRepair.actualConsumptions,
+            );
+        if (sectionAccess.consumptionsBlocked(current.consumptions) &&
+            !untouchedServerConsumptions) {
           if (!_isQueued(current)) continue;
           await _markQueuedEdit(
             current,

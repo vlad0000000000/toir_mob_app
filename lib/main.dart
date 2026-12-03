@@ -303,15 +303,19 @@ Future<void> main() async {
   // Сессия прошлой версии без отметки — своя: запоминаем ей текущий сервер.
   final restoredUser = GlobalState.authUser;
   if (restoredUser != null) {
-    final stored = dataProvider.userServer(restoredUser.username);
+    final stored = dataProvider.authUserServer ??
+        dataProvider.userServer(restoredUser.username);
     if (stored == null) {
       await dataProvider.rememberUserServer(restoredUser.username);
+      await dataProvider.rememberAuthUserServer();
     } else if (!isSameServer(stored: stored, current: API.baseUrl)) {
       await signOut();
       dataProvider.pendingSessionNotice = SessionEndNotice(
         SessionEndReason.serverChanged,
         restoredUser.username,
       );
+    } else if (dataProvider.authUserServer == null) {
+      await dataProvider.rememberAuthUserServer();
     }
   }
 

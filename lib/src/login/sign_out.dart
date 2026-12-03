@@ -35,6 +35,7 @@ Future<void> signOut({bool revokeSession = false}) async {
   final refreshToken = user?.refreshToken;
   final accessToken = user?.JWTToken;
   GlobalState.authUser = null;
+  await GlobalState.dataProvider.forgetAuthUserServer();
   if (username != null) {
     await GlobalState.dataProvider.forgetRefreshToken(username);
   }

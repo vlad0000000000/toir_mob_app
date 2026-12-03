@@ -1350,6 +1350,7 @@ class DialogStrings {
       'будет — повторите синхронизацию, пока есть сеть.';
   static const String syncDataPartEquipment = 'оборудование';
   static const String syncDataPartTasks = 'задачи';
+  static const String syncDataPartSpareParts = 'справочник ЗИП';
   static const String syncProblemReportsFailedTitle =
       'Не все заявки о проблеме отправлены';
 

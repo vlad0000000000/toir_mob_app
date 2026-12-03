@@ -168,8 +168,15 @@ extension DataProviderRemote on DataProvider {
       // мимо всех проверок офлайн-входа — сохранённая блокировка роли не
       // проверялась, а локальная запись затиралась неполной. Теперь сбой
       // `/me` ведёт в обычный офлайн-вход со всеми проверками.
-      final loggedIn = await api.login(normalizedLogin, password);
+      var loggedIn = await api.login(normalizedLogin, password);
       final currentUserMe = await api.me(loggedIn.JWTToken);
+      final serverUsername = currentUserMe.username.trim();
+      if (serverUsername.isNotEmpty && serverUsername != loggedIn.username) {
+        loggedIn = User(username: serverUsername, role: loggedIn.role)
+          ..password = loggedIn.password
+          ..JWTToken = loggedIn.JWTToken
+          ..refreshToken = loggedIn.refreshToken;
+      }
       loggedIn.effectiveRole = currentUserMe.effectiveRole;
       loggedIn.customRoleId = currentUserMe.customRoleId;
       loggedIn.uuid = currentUserMe.uuid;
@@ -239,15 +246,32 @@ extension DataProviderRemote on DataProvider {
     }
 
     // Если API логин не удался из-за отсутствия соединения, пробуем локальных пользователей
+    var candidateFromScopedServer = false;
     if (apiLoginFailed && currentUser == null) {
       // Берём только записи логинов (без копии `auth_user`), принадлежащие
-      // этому серверу: запись другого сервера на этом стенде не примут.
-      final serverUsers = <User>[
-        for (final entry in userBox.toMap().entries)
-          if (entry.key != 'auth_user' &&
-              isUserOfThisServer(entry.value.username))
-            entry.value,
-      ];
+      // этому серверу: сначала серверные ключи `srv:<server>|<username>`, затем
+      // легаси-ключи `<username>`, не перекрытые серверной записью.
+      final byUsername = <String, User>{};
+      final scopedUsernames = <String>{};
+      for (final entry in userBox.toMap().entries) {
+        final key = entry.key.toString();
+        if (key == 'auth_user') continue;
+        final scoped = parseScopedUserBoxKey(key);
+        if (scoped != null) {
+          if (isSameServer(stored: scoped.server, current: API.baseUrl)) {
+            byUsername[entry.value.username] = entry.value;
+            scopedUsernames.add(entry.value.username);
+          }
+        }
+      }
+      for (final entry in userBox.toMap().entries) {
+        final key = entry.key.toString();
+        if (key == 'auth_user' || parseScopedUserBoxKey(key) != null) continue;
+        if (isUserOfThisServer(entry.value.username)) {
+          byUsername.putIfAbsent(entry.value.username, () => entry.value);
+        }
+      }
+      final serverUsers = byUsername.values.toList();
       // Сначала точное совпадение логина, затем — регистронезависимое
       // (клавиатура Android часто подставляет заглавную первую букву), но
       // только если кандидат на сервере единственный.
@@ -279,6 +303,7 @@ extension DataProviderRemote on DataProvider {
       }
       if (candidate != null && candidate.password == password) {
         currentUser = candidate;
+        candidateFromScopedServer = scopedUsernames.contains(candidate.username);
       }
 
       // Если не нашли локального пользователя, выбрасываем соответствующее исключение
@@ -341,8 +366,13 @@ extension DataProviderRemote on DataProvider {
       // офлайн-входе сюда приходим только без блокировки, снимать нечего.
       final companyId = currentUser.companyId;
       if (!apiLoginFailed && companyId != null) {
-        await subscriptionBlocks.rememberCompany(normalizedLogin, companyId);
-        await subscriptionBlocks.clearCompany(normalizedLogin, companyId);
+        await subscriptionBlocks.rememberCompany(
+            currentUser.username, companyId);
+        await subscriptionBlocks.clearCompany(currentUser.username, companyId);
+        if (normalizedLogin != currentUser.username) {
+          await subscriptionBlocks.rememberCompany(normalizedLogin, companyId);
+          await subscriptionBlocks.clearCompany(normalizedLogin, companyId);
+        }
       }
       // Новая сессия — с чистого листа: необработанный сигнал блокировки
       // прошлой сессии к ней не относится, а признак «эту сессию уже
@@ -376,8 +406,14 @@ extension DataProviderRemote on DataProvider {
       // Сохраняем данные логина только при успешном завершении
       await addUser(currentUser);
       // Чей это вход — чтобы после смены сервера не восстановить сессию и не
-      // пустить офлайн по записи прошлого (`data/session_server.dart`).
-      if (!apiLoginFailed) await rememberUserServer(currentUser.username);
+      // пустить офлайн по записи прошлого (`data/session_server.dart`). При
+      // офлайн-входе по серверной записи (`srv:<server>|<login>`) также
+      // обновляем отметку, чтобы `user_server:<login>` и `userBox[login]`
+      // оставались согласованы и холодный старт не выкидывал с `serverChanged`.
+      if (!apiLoginFailed || candidateFromScopedServer) {
+        await rememberUserServer(currentUser.username);
+      }
+      await rememberAuthUserServer();
       GlobalState.authUser = currentUser;
       // Доступ поменялся с прошлого входа — отклонённое за «нет прав»
       // пробуем отправить заново; фоновая синхронизация этого уже не

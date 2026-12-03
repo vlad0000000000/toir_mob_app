@@ -269,6 +269,7 @@ class DataProvider {
     legacyPprWaitingVisibilityKey,
     _myLocationsKey,
     _companyTimezoneKey,
+    ...AccountDataStore.onboardingKeys,
     ...lookupEtagKeys,
   ];
 
@@ -765,14 +766,62 @@ class DataProvider {
     });
   }
 
+  /// Собирает идентификаторы папок учёток, у которых есть хотя бы одна
+  /// неотправленная запись в очередях или в журнале пакетов осмотра.
+  /// Такие папки нельзя удалять по сроку давности ([purgeStaleAccounts]).
+  Set<String> _scopesWithQueuedWork() {
+    final protected = <String>{};
+    void collect(Iterable<QueueOwned> records) {
+      for (final record in records) {
+        final owner = (record.ownerUuid ?? '').trim();
+        if (owner.isEmpty) continue;
+        final server = (record.ownerServer ?? '').trim().isNotEmpty
+            ? record.ownerServer!
+            : API.baseUrl;
+        protected.add(accountScopeId(server, owner));
+      }
+    }
+
+    collect(scanBox.values);
+    collect(scanPendingBox.values);
+    collect(scanUsageBox.values);
+    collect(scanUsagePendingBox.values);
+    collect(periodicTaskBox.values);
+    collect(periodicTaskPendingBox.values);
+    collect(pendingRepairBox.values);
+    collect(pendingRepairUpdateBox.values);
+
+    for (final key in stringBox.keys) {
+      if (key is! String || !key.startsWith(inspectionSubmissionBundlePrefix)) {
+        continue;
+      }
+      final raw = stringBox.get(key);
+      if (raw == null) continue;
+      final bundle = InspectionSubmissionBundle.decode(raw);
+      if (bundle == null) continue;
+      final scope = (bundle.accountScope ?? '').trim();
+      if (scope.isNotEmpty) protected.add(scope);
+      final owner = (bundle.ownerUuid ?? '').trim();
+      if (owner.isNotEmpty) {
+        final server = (bundle.ownerServer ?? '').trim().isNotEmpty
+            ? bundle.ownerServer!
+            : API.baseUrl;
+        protected.add(accountScopeId(server, owner));
+      }
+    }
+    return protected;
+  }
+
   /// Удаляет данные учёток, в которые не входили 30 дней (решение
-  /// 30.11.2026). Очереди отправки не трогает — они в общих боксах.
+  /// 30.11.2026). Очереди отправки не трогает — они в общих боксах; папки
+  /// учёток с неотправленными очередями также защищены от удаления.
   Future<void> purgeStaleAccounts() async {
     try {
       final removed = await _accountStore.purgeStale(
         stringBox: stringBox,
         activeScope: activeAccountScope,
         now: DateTime.now(),
+        protectedScopes: _scopesWithQueuedWork(),
       );
       if (removed.isNotEmpty) {
         _dataLog.info('Удалены данные давних учёток: ${removed.length}');
@@ -1276,13 +1325,43 @@ class DataProvider {
     final name = login.trim();
     final uuid = userUuid.trim();
     if (name.isEmpty || uuid.isEmpty) return;
-    final local = userBox.get(name);
-    if (local == null || local.uuid.trim().isNotEmpty) return;
-    final offlineSubject = jwtSubject(local.JWTToken);
-    if (offlineSubject == null || offlineSubject != jwtSubject(accessToken)) {
-      return;
+    final incomingSubject = jwtSubject(accessToken);
+    if (incomingSubject == null) return;
+
+    // Ищем все локальные записи без uuid на этом сервере с тем же `sub` токена:
+    // так усыновление срабатывает и при отличии регистра логина, и после
+    // переименования логина сотрудника на сервере.
+    final matchedLogins = <String>{};
+    final staleKeysToRemove = <dynamic>[];
+    for (final entry in userBox.toMap().entries) {
+      final rawKey = entry.key.toString();
+      if (rawKey == 'auth_user') continue;
+      final scoped = parseScopedUserBoxKey(rawKey);
+      if (scoped != null) {
+        if (!isSameServer(stored: scoped.server, current: API.baseUrl)) {
+          continue;
+        }
+      } else if (!isUserOfThisServer(entry.value.username)) {
+        continue;
+      }
+      final local = entry.value;
+      if (local.uuid.trim().isNotEmpty) continue;
+      if (jwtSubject(local.JWTToken) != incomingSubject) continue;
+      final localLogin = local.username.trim();
+      if (localLogin.isNotEmpty) {
+        matchedLogins.add(localLogin);
+        if (localLogin != name) {
+          staleKeysToRemove.add(entry.key);
+        }
+      }
     }
-    await stringBox.put(_queueAdoptionKey(name, API.baseUrl), uuid);
+    if (matchedLogins.isEmpty) return;
+    for (final localLogin in matchedLogins) {
+      await stringBox.put(_queueAdoptionKey(localLogin, API.baseUrl), uuid);
+    }
+    for (final staleKey in staleKeysToRemove) {
+      await userBox.delete(staleKey);
+    }
     _hasQueueAdoptions = true;
     await resumeQueueAdoptions();
   }
@@ -1350,9 +1429,14 @@ class DataProvider {
     String uuid,
     String server,
   ) async {
+    // Сначала дораскладываем нераспакованные пакеты журнала, чтобы их записи
+    // попали в очереди и усыновились в этом же проходе.
+    await recoverPendingInspectionSubmissionsSafely();
+
     final from = 'login:$login';
     var moved = 0;
     var left = 0;
+    final adoptedUsageKeys = <String, String>{};
     Future<void> adopt<T extends QueueOwned>(Box<T> box) async {
       for (final entry in box.toMap().entries) {
         final record = entry.value;
@@ -1362,7 +1446,16 @@ class DataProvider {
           left++;
           continue;
         }
+        final oldKey = entry.key.toString();
+        final oldRecordKey = record is UsageUpdate ? record.key() : null;
         _setOwner(record, uuid, server: false);
+        if (record is UsageUpdate) {
+          final newKey = record.key();
+          if (oldKey != newKey) adoptedUsageKeys[oldKey] = newKey;
+          if (oldRecordKey != null && oldRecordKey != newKey) {
+            adoptedUsageKeys[oldRecordKey] = newKey;
+          }
+        }
         await box.put(entry.key, record);
         moved++;
       }
@@ -1380,13 +1473,151 @@ class DataProvider {
           await adopt<PeriodicTaskRequest>(periodicTaskPendingBox);
           await adopt<PendingRepair>(pendingRepairBox);
           await adopt<PendingRepairUpdate>(pendingRepairUpdateBox);
-          if (moved > 0) await _rekeyQueues();
+
+          // Пакеты, оставшиеся в журнале (например, из-за временной ошибки
+          // записи), тоже переводим с `login:<login>` на `uuid`, чтобы их
+          // последующая распаковка не создала «ничьи» записи.
+          final targetScope = accountScopeId(server, uuid);
+          for (final key in stringBox.keys.toList()) {
+            if (key is! String ||
+                !key.startsWith(inspectionSubmissionBundlePrefix)) {
+              continue;
+            }
+            final raw = stringBox.get(key);
+            if (raw == null) continue;
+            final bundle = InspectionSubmissionBundle.decode(raw);
+            if (bundle == null ||
+                bundle.ownerUuid != from ||
+                !isQueueRecordForServer(bundle.ownerServer, server)) {
+              continue;
+            }
+            if (_activeStagingBundleIds.contains(bundle.id)) {
+              left++;
+              continue;
+            }
+            final bundleUsageMap = <String, String>{};
+            for (final u in bundle.usageUpdates) {
+              if (u.ownerUuid == from) {
+                final oldK = u.key();
+                u.ownerUuid = uuid;
+                final newK = u.key();
+                if (oldK != newK) {
+                  bundleUsageMap[oldK] = newK;
+                  adoptedUsageKeys[oldK] = newK;
+                }
+              }
+            }
+            for (final t in bundle.periodicTasks) {
+              if (t.ownerUuid == from) t.ownerUuid = uuid;
+            }
+            final updatedScans = <Scan>[];
+            for (var s in bundle.scans) {
+              if (s.ownerUuid == from) s.ownerUuid = uuid;
+              final uKeys = s.usageKeys;
+              if (uKeys != null && bundleUsageMap.isNotEmpty) {
+                final relinked = [
+                  for (final k in uKeys) bundleUsageMap[k] ?? k,
+                ];
+                if (!listEquals(relinked, uKeys)) {
+                  s = s.withUsageKeys(relinked);
+                }
+              }
+              updatedScans.add(s);
+            }
+            final adoptedBundle = InspectionSubmissionBundle(
+              id: bundle.id,
+              ownerUuid: uuid,
+              ownerServer: bundle.ownerServer,
+              accountScope: targetScope,
+              taskClosedRevisions: bundle.taskClosedRevisions,
+              usageUpdates: bundle.usageUpdates,
+              periodicTasks: bundle.periodicTasks,
+              scans: updatedScans,
+            );
+            await stringBox.put(key, adoptedBundle.encode());
+            moved++;
+          }
+
+          if (moved > 0 || adoptedUsageKeys.isNotEmpty) {
+            await _rekeyQueues(extraUsageKeyMap: adoptedUsageKeys);
+          }
         }));
+
+    // Переносим локальные отметки «закрыл я» (`closed_task_*`) из временного
+    // scope `login:<login>` в постоянный scope `<uuid>`.
+    await _adoptClosedTaskMarks(
+      fromScope: accountScopeId(server, from),
+      toScope: accountScopeId(server, uuid),
+    );
+
     if (moved > 0) {
       _dataLog.info('Записи офлайн-входа перенесены на учётку: $moved');
       refreshQueueCounters();
     }
     return left;
+  }
+
+  /// Переносит локальные отметки `closed_task_*` из временной папки офлайн-входа
+  /// [fromScope] в постоянную папку [toScope], включая отложенные отметки
+  /// `closed_mark_v1:<fromScope>|*` в `stringBox`.
+  Future<void> _adoptClosedTaskMarks({
+    required String fromScope,
+    required String toScope,
+  }) async {
+    if (fromScope == toScope) return;
+    final stateMarks = await _accountStore.readPrefixedStateKeys(
+      scope: fromScope,
+      prefixes: const [_closedTaskPrefix],
+    );
+    final pendingPrefix = '$_closedMarkPrefix$fromScope|';
+    final pendingKeys = <String>[];
+    final mergedRevisions = <String, int>{};
+    for (final entry in stateMarks.entries) {
+      final taskUuid = entry.key.substring(_closedTaskPrefix.length);
+      if (taskUuid.isEmpty) continue;
+      final rev = parseClosedMark(entry.value);
+      final prev = mergedRevisions[taskUuid];
+      if (prev == null || rev > prev) mergedRevisions[taskUuid] = rev;
+    }
+    for (final key in stringBox.keys) {
+      if (key is! String || !key.startsWith(pendingPrefix)) continue;
+      final taskUuid = key.substring(pendingPrefix.length);
+      pendingKeys.add(key);
+      if (taskUuid.isEmpty) continue;
+      final rev = int.tryParse(stringBox.get(key) ?? '') ?? 0;
+      final prev = mergedRevisions[taskUuid];
+      if (prev == null || rev > prev) mergedRevisions[taskUuid] = rev;
+    }
+    if (mergedRevisions.isEmpty && pendingKeys.isEmpty) return;
+    var updatedActive = false;
+    for (final entry in mergedRevisions.entries) {
+      final taskUuid = entry.key;
+      final revision = entry.value;
+      if (activeAccountScope == toScope) {
+        final before = _closedTaskUuids[taskUuid];
+        await _ensureTaskClosedMark(
+          taskUuid,
+          revision,
+          stamp: queueStamp(),
+          accountScope: toScope,
+        );
+        if (_closedTaskUuids[taskUuid] != before) {
+          updatedActive = true;
+        }
+      } else {
+        final key = '$_closedMarkPrefix$toScope|$taskUuid';
+        final existing = int.tryParse(stringBox.get(key) ?? '');
+        if (existing == null || existing < revision) {
+          await stringBox.put(key, '$revision');
+        }
+      }
+    }
+    for (final key in pendingKeys) {
+      await stringBox.delete(key);
+    }
+    if (updatedActive) {
+      tasksRevision.value++;
+    }
   }
 
   /// Проставляет значение полю записей очередей, где его ещё нет, — во всех
@@ -1483,7 +1714,9 @@ class DataProvider {
   ///   ([Scan.usageKeys]) — по прежнему ключу каждой наработки того же
   ///   владельца, при каждом проходе: иначе оборванный перенос оставил бы
   ///   ссылки в никуда, и осмотр ушёл бы раньше своих показаний.
-  Future<void> _rekeyQueues() async {
+  Future<void> _rekeyQueues({
+    Map<String, String> extraUsageKeyMap = const {},
+  }) async {
     Future<void> rekey<T>(
       Box<T> box,
       String Function(T) keyOf,
@@ -1523,7 +1756,7 @@ class DataProvider {
         timestampPrefix: 'scan_pending_',
       );
     }
-    await _relinkUsageKeys();
+    await _relinkUsageKeys(extraKeyMap: extraUsageKeyMap);
     for (final box in [periodicTaskBox, periodicTaskPendingBox]) {
       await rekey<PeriodicTaskRequest>(
         box,
@@ -1545,7 +1778,9 @@ class DataProvider {
   /// наработки — на текущие. По каждой наработке в очереди: её прежний ключ
   /// ([UsageUpdate.legacyKey]) того же владельца → текущий. Идемпотентно:
   /// ссылка, уже указывающая на текущий ключ, не меняется.
-  Future<void> _relinkUsageKeys() async {
+  Future<void> _relinkUsageKeys({
+    Map<String, String> extraKeyMap = const {},
+  }) async {
     // Владелец и сервер — в ключе карты: ссылка осмотра ведёт только на
     // наработку того же обходчика для того же сервера.
     String owned(QueueOwned record, String key) =>
@@ -1561,14 +1796,15 @@ class DataProvider {
         }
       }
     }
-    if (current.isEmpty) return;
+    if (current.isEmpty && extraKeyMap.isEmpty) return;
     for (final box in [scanBox, scanPendingBox]) {
       for (final entry in box.toMap().entries) {
         final scan = entry.value;
         final keys = scan.usageKeys;
         if (keys == null) continue;
         final relinked = [
-          for (final key in keys) current[owned(scan, key)] ?? key,
+          for (final key in keys)
+            current[owned(scan, key)] ?? extraKeyMap[key] ?? key,
         ];
         if (listEquals(relinked, keys)) continue;
         // Ключ осмотра от ссылок на наработку не зависит — место то же.
@@ -1615,6 +1851,7 @@ class DataProvider {
     _repairsCursor = null;
     equipmentSyncFailed = false;
     tasksSyncFailed = false;
+    sparePartsSyncFailed = false;
     equipmentComponentsUnsupported = false;
     _sessionEquipmentComponentsLoaded = false;
     _structureSeqOf.clear();
@@ -1761,6 +1998,16 @@ class DataProvider {
   /// Запомнить, что [username] вошёл на текущем сервере ([API.baseUrl]).
   Future<void> rememberUserServer(String username) =>
       stringBox.put(userServerKey(username), API.baseUrl);
+
+  /// Сервер активной сессии (`auth_user`).
+  String? get authUserServer => stringBox.get(authUserServerKey);
+
+  /// Запомнить текущий сервер для активной сессии (`auth_user`).
+  Future<void> rememberAuthUserServer() =>
+      stringBox.put(authUserServerKey, API.baseUrl);
+
+  /// Стереть отметку сервера активной сессии при выходе.
+  Future<void> forgetAuthUserServer() => stringBox.delete(authUserServerKey);
 
   /// Вход [username] выдан текущим сервером — или неизвестно каким.
   bool isUserOfThisServer(String username) =>
@@ -3617,6 +3864,32 @@ class DataProvider {
     return accepted;
   }
 
+  /// Удаляет устаревшую структуру [equipmentUuid] из кэша, когда сервер
+  /// подтвердил `404` (оборудование удалено или вышло из области доступа).
+  Future<bool> removeCachedEquipmentComponents(
+    String equipmentUuid, {
+    required int generation,
+    int? requestSeq,
+  }) async {
+    if (equipmentUuid.isEmpty || equipmentComponentBox == null) return true;
+    final seq = requestSeq ?? ++_structureSeq;
+    var accepted = false;
+    await _commit(generation, 'Структура оборудования (удалена)', () async {
+      final structure = equipmentComponentBox;
+      if (structure == null) return;
+      final latest = _structureSeqOf[equipmentUuid] ?? 0;
+      if (latest > seq) return;
+      accepted = true;
+      if (_structureWindowsFrom.isNotEmpty) {
+        _structureSeqOf[equipmentUuid] = seq;
+      }
+      if (!structure.containsKey(equipmentUuid)) return;
+      await structure.delete(equipmentUuid);
+      inventoryRevision.value++;
+    });
+    return accepted;
+  }
+
   bool get isEquipmentWriteIncomplete =>
       _fullResyncBases.contains(AccountDataStore.inventoryBox) ||
       // Структуру приносит тот же проход: потерянную вернёт полный.
@@ -3841,7 +4114,44 @@ class DataProvider {
   }
 
   addUser(User user) async {
+    final scopedKey = scopedUserBoxKey(user.username, API.baseUrl);
+    // Если под легаси-ключом `<username>` уже лежит запись другого сервера,
+    // переносим её под её собственный серверный ключ, чтобы последующий
+    // `rememberUserServer(user.username)` не потерял офлайн-вход того сервера.
+    final existingLegacy = userBox.get(user.username);
+    final existingLegacyServer = userServer(user.username);
+    if (existingLegacy != null &&
+        existingLegacyServer != null &&
+        !isSameServer(stored: existingLegacyServer, current: API.baseUrl)) {
+      final otherKey = scopedUserBoxKey(user.username, existingLegacyServer);
+      if (!userBox.containsKey(otherKey)) {
+        await userBox.put(otherKey, existingLegacy);
+      }
+    }
+    await userBox.put(scopedKey, user);
     await userBox.put(user.username, user);
+    // Если логин сотрудника переименовали на сервере (тот же uuid на том же
+    // сервере), убираем устаревший ключ, чтобы не плодить дубликаты в `userBox`.
+    final uuid = user.uuid.trim();
+    if (uuid.isNotEmpty) {
+      final staleKeys = <dynamic>[];
+      for (final entry in userBox.toMap().entries) {
+        final key = entry.key.toString();
+        if (key == 'auth_user' || key == scopedKey || key == user.username) {
+          continue;
+        }
+        final parsed = parseScopedUserBoxKey(key);
+        final sameServer = parsed != null
+            ? isSameServer(stored: parsed.server, current: API.baseUrl)
+            : isUserOfThisServer(entry.value.username);
+        if (sameServer && entry.value.uuid.trim() == uuid) {
+          staleKeys.add(entry.key);
+        }
+      }
+      if (staleKeys.isNotEmpty) {
+        await userBox.deleteAll(staleKeys);
+      }
+    }
     _users = userBox.values.toList();
   }
 
@@ -4105,8 +4415,16 @@ class DataProvider {
     // которым сессию можно продлевать без пароля. Вход другого или того же
     // обходчика тоже сдвигает номер: его пара свежее нашей.
     if (_accessSession != session) return;
+    final scopedKey = scopedUserBoxKey(user.username, API.baseUrl);
+    final scopedRecord = userBox.get(scopedKey);
+    if (scopedRecord != null) {
+      scopedRecord
+        ..JWTToken = pair.access
+        ..refreshToken = pair.refresh;
+      await userBox.put(scopedKey, scopedRecord);
+    }
     final record = userBox.get(user.username);
-    if (record != null) {
+    if (record != null && isUserOfThisServer(user.username)) {
       record
         ..JWTToken = pair.access
         ..refreshToken = pair.refresh;
@@ -4119,11 +4437,25 @@ class DataProvider {
   /// Офлайн-вход после выхода работает по-прежнему, только без обмена: его
   /// 401 сразу ведёт в «Сессия истекла».
   Future<void> forgetRefreshToken(String username) async {
+    final scopedKey = scopedUserBoxKey(username, API.baseUrl);
+    final scopedRecord = userBox.get(scopedKey);
+    var changed = false;
+    if (scopedRecord != null && scopedRecord.refreshToken != null) {
+      scopedRecord.refreshToken = null;
+      await userBox.put(scopedKey, scopedRecord);
+      changed = true;
+    }
     final record = userBox.get(username);
-    if (record == null || record.refreshToken == null) return;
-    record.refreshToken = null;
-    await userBox.put(username, record);
-    _users = userBox.values.toList();
+    if (record != null &&
+        record.refreshToken != null &&
+        isUserOfThisServer(username)) {
+      record.refreshToken = null;
+      await userBox.put(username, record);
+      changed = true;
+    }
+    if (changed) {
+      _users = userBox.values.toList();
+    }
   }
 
   /// Владелец, сервер и поколение кэша — один раз на всё сохранение формы
@@ -4610,6 +4942,7 @@ class DataProvider {
   /// уходом без связи.
   bool equipmentSyncFailed = false;
   bool tasksSyncFailed = false;
+  bool sparePartsSyncFailed = false;
 
   /// Оборудование по локальному `id`. `null` — его нет в справочнике.
   ///

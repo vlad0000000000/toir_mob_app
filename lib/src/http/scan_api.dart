@@ -75,13 +75,17 @@ extension ScanApi on API {
         // Исключение намеренно не ловим здесь в отказ: `syncScans`
         // классифицирует его как невосстановимый, осмотр останется в очереди
         // с внятной причиной, и обходчик сможет переснять.
-        final List<int> bytes;
+        final Uint8List bytes;
         try {
           bytes = base64Decode(cleanBase64);
         } catch (e) {
           throw Exception(
             'Снимок ${i + 1} повреждён и не может быть отправлен: $e',
           );
+        }
+        final photoError = validatePhotoBytes(bytes);
+        if (photoError != null) {
+          throw Exception('Снимок ${i + 1}: $photoError');
         }
         request.files.add(http.MultipartFile.fromBytes(
           'files',

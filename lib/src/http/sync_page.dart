@@ -62,6 +62,25 @@ class SyncCursorRejected implements Exception {
   String toString() => 'SyncCursorRejected';
 }
 
+/// Граница инкрементального окна отклонена сервером (422, например
+/// `sync_until must not precede updated_since` после сдвига или отката часов
+/// сервера): дельта невозможна, нужен сброс курсора и полный проход.
+class SyncWindowRejected implements Exception {
+  const SyncWindowRejected();
+
+  @override
+  String toString() => 'SyncWindowRejected';
+}
+
+/// `422` именно на границе инкрементального окна (`updated_since` без
+/// курсора пагинации).
+bool isSyncWindowRejected(
+  int statusCode, {
+  required DateTime? updatedSince,
+  String? cursor,
+}) =>
+    statusCode == 422 && cursor == null && updatedSince != null;
+
 /// Доступ обходчика сменился посреди прохода: очередная страница пришла с
 /// `resync_required` (курсор подписан версией доступа, и после её смены
 /// сервер продолжать окно отказывается).

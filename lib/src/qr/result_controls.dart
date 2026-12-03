@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' as scheduler;
@@ -22,6 +23,7 @@ import '../model/usage_update.dart';
 import '../repairs/equipment_component_picker.dart';
 import '../repairs/spare_part_picker_sheet.dart';
 import '../utils/any_controller.dart';
+import '../utils/photo_validation.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/no_access.dart';
 import '../widgets/spare_part_consumption.dart';
@@ -69,6 +71,27 @@ List<Task> configuredConsumptionTasksOf(EquipmentDetailController controller) =>
         if (task.sparePartUsage?.isConfigured == true) task,
     ];
 
+/// Максимальная длина описания заявки «Проблема» (`PeriodicTaskCreateSchema`
+/// на бэкенде: `Field(None, max_length=500)`).
+const int problemDescriptionLimit = 500;
+
+/// Связывает экран осмотра со встроенным редактором наработки ([_UsageList]):
+/// при нажатии «Отправить» фиксирует несохранённый ввод или возвращает ошибку
+/// валидации, чтобы ошибочное/неподтверждённое показание не пропало молча.
+class UsageDraftCommitter {
+  String? Function()? _commit;
+
+  void attach(String? Function() handler) => _commit = handler;
+
+  void detach(String? Function() handler) {
+    if (_commit == handler) _commit = null;
+  }
+
+  /// Принимает несохранённый ввод во всех полях наработки. Возвращает текст
+  /// ошибки валидации или `null`, если все поля корректны.
+  String? commitPending() => _commit?.call();
+}
+
 class ResultControls extends StatefulWidget {
   final TextEditingController descController;
   final SelectImageButtonController imageData1Controller;
@@ -85,7 +108,9 @@ class ResultControls extends StatefulWidget {
 
   final InventoryRecord machine;
   final bool highlightDescError;
+  final String? descErrorText;
   final bool highlightPriorityError;
+  final UsageDraftCommitter? usageCommitter;
 
   /// Строка «Проблема». Нет у взятой задачи по удалённому оборудованию:
   /// проблема создала бы заявку на оборудование, которого больше нет.
@@ -109,7 +134,9 @@ class ResultControls extends StatefulWidget {
     required this.usageController,
     required this.consumptionController,
     this.highlightDescError = false,
+    this.descErrorText,
     this.highlightPriorityError = false,
+    this.usageCommitter,
     this.allowProblem = true,
     this.componentController,
   });
@@ -710,13 +737,14 @@ class _ResultControlsState extends State<ResultControls> {
               trailing: _CountChip(
                 count: (widget.usageController.value?.length ?? 0),
                 total: usage.length,
-                label: 'обновлено',
+                label: 'из',
               ),
             ),
             _UsageList(
               machine: widget.machine,
               controller: widget.usageController,
               parameters: usage,
+              committer: widget.usageCommitter,
             ),
           ],
 
@@ -731,6 +759,7 @@ class _ResultControlsState extends State<ResultControls> {
             TextFormField(
               minLines: 3,
               maxLines: 6,
+              maxLength: showPriority ? problemDescriptionLimit : null,
               controller: widget.descController,
               decoration: InputDecoration(
                 hintText: 'Опишите состояние, наблюдения или дефекты',
@@ -738,8 +767,9 @@ class _ResultControlsState extends State<ResultControls> {
                   color: cs.onSurfaceVariant.withValues(alpha: 0.7),
                 ),
                 alignLabelWithHint: true,
-                errorText:
-                    widget.highlightDescError ? 'Укажите комментарий' : null,
+                errorText: widget.highlightDescError
+                    ? (widget.descErrorText ?? 'Укажите комментарий')
+                    : null,
               ),
             ),
 
@@ -1100,7 +1130,15 @@ class _ActionRow extends StatelessWidget {
     // Запертая строка нажимается (объяснение), но выглядит неактивной.
     final disabled = locked || !enabled || onTap == null;
     return InkWell(
-      onTap: locked || !disabled ? onTap : null,
+      onTap: locked || !disabled
+          ? () {
+              // Снимаем фокус с открытого поля ввода (наработка/комментарий),
+              // чтобы после закрытия шторки Flutter не возвращал ему фокус и
+              // не поднимал клавиатуру заново.
+              FocusManager.instance.primaryFocus?.unfocus();
+              onTap?.call();
+            }
+          : null,
       child: Padding(
         padding: const EdgeInsets.symmetric(
           horizontal: AppConstants.spacingMD,
@@ -1119,18 +1157,24 @@ class _ActionRow extends StatelessWidget {
                       : cs.onSurfaceVariant,
                 ),
                 const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    title,
-                    style: tt.bodyLarge?.copyWith(
-                      color: disabled
-                          ? cs.onSurface.withValues(alpha: 0.5)
-                          : cs.onSurface,
-                    ),
-                  ),
-                ),
                 if (value != null) ...[
                   Flexible(
+                    fit: FlexFit.loose,
+                    flex: 2,
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.bodyLarge?.copyWith(
+                        color: disabled
+                            ? cs.onSurface.withValues(alpha: 0.5)
+                            : cs.onSurface,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 3,
                     child: Text(
                       value,
                       textAlign: TextAlign.end,
@@ -1140,12 +1184,22 @@ class _ActionRow extends StatelessWidget {
                             ? FontWeight.w600
                             : FontWeight.w400,
                       ),
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
                   const SizedBox(width: 4),
-                ],
+                ] else
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: tt.bodyLarge?.copyWith(
+                        color: disabled
+                            ? cs.onSurface.withValues(alpha: 0.5)
+                            : cs.onSurface,
+                      ),
+                    ),
+                  ),
                 // Место под стрелку занято всегда, даже когда строка неактивна
                 // и стрелки нет. Иначе значение неактивной строки уезжало бы
                 // правее на её ширину, и «Нет активных» у задач не совпадало
@@ -1189,11 +1243,13 @@ class _UsageList extends StatefulWidget {
   final InventoryRecord machine;
   final AnyController<List<UsageUpdate>> controller;
   final List<UsageParameter> parameters;
+  final UsageDraftCommitter? committer;
 
   const _UsageList({
     required this.machine,
     required this.controller,
     required this.parameters,
+    this.committer,
   });
 
   @override
@@ -1202,6 +1258,7 @@ class _UsageList extends StatefulWidget {
 
 class _UsageListState extends State<_UsageList> {
   final Map<String, TextEditingController> _edit = {};
+  final Map<String, FocusNode> _focus = {};
   final Map<String, String?> _errors = {};
   String? _expanded;
 
@@ -1222,21 +1279,118 @@ class _UsageListState extends State<_UsageList> {
       final draft = _draftValueFor(p);
       tc.text = formatQuantity(draft ?? p.currentValue);
       _edit[p.uuid] = tc;
+      _focus[p.uuid] = FocusNode();
+    }
+    widget.committer?.attach(_commitPending);
+  }
+
+  @override
+  void didUpdateWidget(covariant _UsageList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.committer != widget.committer) {
+      oldWidget.committer?.detach(_commitPending);
+      widget.committer?.attach(_commitPending);
+    }
+    for (final p in widget.parameters) {
+      _edit.putIfAbsent(p.uuid, () {
+        final draft = _draftValueFor(p);
+        return TextEditingController(
+          text: formatQuantity(draft ?? p.currentValue),
+        );
+      });
+      _focus.putIfAbsent(p.uuid, FocusNode.new);
     }
   }
 
   @override
   void dispose() {
+    widget.committer?.detach(_commitPending);
     for (final c in _edit.values) {
       c.dispose();
+    }
+    for (final f in _focus.values) {
+      f.dispose();
     }
     super.dispose();
   }
 
+  /// Проверяет и принимает несохранённый ввод наработки при нажатии «Отправить».
+  String? _commitPending() {
+    String? firstError;
+    String? errorParamUuid;
+    final list = List<UsageUpdate>.from(widget.controller.value ?? const []);
+    var listChanged = false;
+    var stateChanged = false;
+
+    for (final p in widget.parameters) {
+      final tc = _edit[p.uuid];
+      if (tc == null) continue;
+      final draft = _draftValueFor(p);
+      final acceptedText = formatQuantity(draft ?? p.currentValue);
+      final rawText = tc.text.trim();
+      final isTouched =
+          rawText != acceptedText || _errors[p.uuid] != null || _expanded == p.uuid;
+      if (!isTouched) continue;
+
+      final err = p.validate(tc.text, allowCurrentValue: true);
+      if (err != null) {
+        if (_errors[p.uuid] != err) {
+          _errors[p.uuid] = err;
+          stateChanged = true;
+        }
+        firstError ??= err;
+        errorParamUuid ??= p.uuid;
+        continue;
+      }
+
+      if (_errors.remove(p.uuid) != null) {
+        stateChanged = true;
+      }
+      final v = parseQuantity(tc.text)!;
+      if (v != draft) {
+        list.removeWhere((u) => u.usageParameterUuid == p.uuid);
+        if (v != p.currentValue) {
+          list.add(UsageUpdate(
+            equipmentUuid: widget.machine.uuid,
+            usageParameterUuid: p.uuid,
+            usageParameterValue: v,
+          ));
+        }
+        listChanged = true;
+      }
+      if (_expanded == p.uuid && firstError == null) {
+        _expanded = null;
+        stateChanged = true;
+      }
+    }
+
+    if (listChanged) {
+      widget.controller.value = list;
+    }
+    if (errorParamUuid != null && _expanded != errorParamUuid) {
+      _expanded = errorParamUuid;
+      stateChanged = true;
+    }
+    if (stateChanged && mounted) {
+      setState(() {});
+    }
+    return firstError;
+  }
+
   void _toggle(UsageParameter p) {
+    final expanding = _expanded != p.uuid;
     setState(() {
-      _expanded = _expanded == p.uuid ? null : p.uuid;
+      _expanded = expanding ? p.uuid : null;
     });
+    if (expanding) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _expanded == p.uuid) {
+          _focus[p.uuid]?.requestFocus();
+        }
+      });
+    } else {
+      _focus[p.uuid]?.unfocus();
+    }
   }
 
   void _save(UsageParameter p) {
@@ -1292,6 +1446,7 @@ class _UsageListState extends State<_UsageList> {
         param: p,
         unit: unit,
         edit: _edit[p.uuid]!,
+        focusNode: _focus[p.uuid]!,
         draft: _draftValueFor(p),
         expanded: _expanded == p.uuid,
         error: _errors[p.uuid],
@@ -1308,6 +1463,7 @@ class _UsageRow extends StatelessWidget {
   final UsageParameter param;
   final UsageUnit unit;
   final TextEditingController edit;
+  final FocusNode focusNode;
   final double? draft;
   final bool expanded;
   final String? error;
@@ -1319,6 +1475,7 @@ class _UsageRow extends StatelessWidget {
     required this.param,
     required this.unit,
     required this.edit,
+    required this.focusNode,
     required this.draft,
     required this.expanded,
     required this.error,
@@ -1408,10 +1565,10 @@ class _UsageRow extends StatelessWidget {
                           Expanded(
                             child: TextFormField(
                               controller: edit,
+                              focusNode: focusNode,
                               keyboardType:
                                   const TextInputType.numberWithOptions(
                                       decimal: true),
-                              autofocus: true,
                               decoration: InputDecoration(
                                 isDense: true,
                                 labelText: 'Новое значение',
@@ -1481,20 +1638,61 @@ class _PhotoStripState extends State<_PhotoStrip> {
     if (mounted) setState(() {});
   }
 
+  void _showPhotoError(String message) {
+    if (!mounted) return;
+    final cs = Theme.of(context).colorScheme;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        content: Text(
+          message,
+          style: Theme.of(context)
+              .textTheme
+              .bodyMedium
+              ?.copyWith(color: cs.onError),
+        ),
+        backgroundColor: cs.error,
+        behavior: SnackBarBehavior.floating,
+      ));
+  }
+
   Future<void> _pick(SelectImageButtonController target) async {
     final picker = ImagePicker();
-    final image = await picker.pickImage(
-      source: ImageSource.camera,
-      maxWidth: 1024,
-      maxHeight: 1024,
-      imageQuality: 100,
-    );
-    if (image == null) return;
-    final bytes = await image.readAsBytes();
-    target.value = base64Encode(bytes);
+    try {
+      final image = await picker.pickImage(
+        source: ImageSource.camera,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        imageQuality: 100,
+      );
+      if (image == null) return;
+      final bytes = await image.readAsBytes();
+      final error = validatePhotoBytes(bytes);
+      if (error != null) {
+        _showPhotoError(error);
+        return;
+      }
+      target.value = base64Encode(bytes);
+    } catch (_) {
+      _showPhotoError(
+        'Не удалось получить фото — проверьте доступ к камере и попробуйте снова.',
+      );
+    }
+  }
+
+  static Uint8List? _safeDecode(String raw) {
+    if (raw.isEmpty) return null;
+    try {
+      final clean = raw.contains(',') ? raw.split(',').last.trim() : raw.trim();
+      if (clean.isEmpty) return null;
+      return base64Decode(clean);
+    } catch (_) {
+      return null;
+    }
   }
 
   void _preview(BuildContext context, SelectImageButtonController c) {
+    final bytes = _safeDecode(c.value);
     showDialog(
       context: context,
       barrierColor: Colors.black87,
@@ -1504,12 +1702,23 @@ class _PhotoStripState extends State<_PhotoStrip> {
         child: Stack(
           children: [
             Center(
-              child: InteractiveViewer(
-                child: Image.memory(
-                  base64Decode(c.value),
-                  fit: BoxFit.contain,
-                ),
-              ),
+              child: bytes != null && bytes.isNotEmpty
+                  ? InteractiveViewer(
+                      child: Image.memory(
+                        bytes,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => const Icon(
+                          Icons.broken_image_outlined,
+                          color: Colors.white70,
+                          size: 48,
+                        ),
+                      ),
+                    )
+                  : const Icon(
+                      Icons.broken_image_outlined,
+                      color: Colors.white70,
+                      size: 48,
+                    ),
             ),
             Positioned(
               top: 0,
@@ -1620,6 +1829,7 @@ class _PhotoSlot extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final filled = controller.value.isNotEmpty;
+    final bytes = filled ? _PhotoStripState._safeDecode(controller.value) : null;
     return Material(
       color: filled ? cs.surfaceContainerHigh : cs.surfaceContainerLow,
       clipBehavior: Clip.antiAlias,
@@ -1630,11 +1840,26 @@ class _PhotoSlot extends StatelessWidget {
       child: InkWell(
         onTap: filled ? onPreview : onPick,
         child: filled
-            ? Image.memory(
-                base64Decode(controller.value),
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-              )
+            ? (bytes != null && bytes.isNotEmpty
+                ? Image.memory(
+                    bytes,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, __, ___) => Center(
+                      child: Icon(
+                        Icons.broken_image_outlined,
+                        color: cs.onSurfaceVariant,
+                        size: 22,
+                      ),
+                    ),
+                  )
+                : Center(
+                    child: Icon(
+                      Icons.broken_image_outlined,
+                      color: cs.onSurfaceVariant,
+                      size: 22,
+                    ),
+                  ))
             : Center(
                 child: Icon(Icons.add_a_photo_outlined,
                     color: cs.onSurfaceVariant, size: 22),

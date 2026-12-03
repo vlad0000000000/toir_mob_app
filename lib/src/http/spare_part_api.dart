@@ -80,6 +80,9 @@ extension SparePartApi on API {
       },
     ).timeout(API._readTimeout);
 
+    if (isSyncWindowRejected(response.statusCode, updatedSince: updatedSince)) {
+      throw const SyncWindowRejected();
+    }
     if (response.statusCode != 200 && response.statusCode != 201) {
       throw Exception('Failed to load spare parts: ${response.statusCode}');
     }

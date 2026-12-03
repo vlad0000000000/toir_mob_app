@@ -280,6 +280,13 @@ extension TaskApi on API {
     if (response.statusCode == 422 && cursor != null) {
       throw const SyncCursorRejected();
     }
+    if (isSyncWindowRejected(
+      response.statusCode,
+      updatedSince: updatedSince,
+      cursor: cursor,
+    )) {
+      throw const SyncWindowRejected();
+    }
     if (response.statusCode != 200 && response.statusCode != 201) {
       throw Exception(
           'Failed to load typical problems: ${response.statusCode}');
@@ -389,22 +396,37 @@ extension TaskApi on API {
     request.headers['accept'] = 'application/json';
     request.headers['Idempotency-Key'] = idempotencyKey;
 
+    String? firstValidationError;
     for (int i = 0; i < photos.length; i++) {
       final base64Image = photos[i];
       final cleanBase64 =
           base64Image.contains(',') ? base64Image.split(',').last : base64Image;
       try {
+        final decoded = base64Decode(cleanBase64);
+        final validationError = validatePhotoBytes(decoded);
+        if (validationError != null) {
+          firstValidationError ??= validationError;
+          _apiLog.severe('Невалидное фото заявки $i: $validationError');
+          continue;
+        }
         request.files.add(http.MultipartFile.fromBytes(
           'files',
-          base64Decode(cleanBase64),
+          decoded,
           filename: 'image_$i.jpg',
           contentType: MediaType('image', 'jpeg'),
         ));
       } catch (e) {
+        firstValidationError ??=
+            'Снимок ${i + 1} повреждён и не может быть отправлен.';
         _apiLog.severe('Ошибка декодирования изображения $i: $e');
       }
     }
-    if (request.files.isEmpty) return;
+    if (request.files.isEmpty) {
+      if (firstValidationError != null) {
+        throw ServerFailureException(400, firstValidationError);
+      }
+      return;
+    }
 
     final response = await _client.send(request).timeout(API._uploadTimeout);
     final body =

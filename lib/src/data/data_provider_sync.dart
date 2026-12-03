@@ -231,10 +231,23 @@ extension DataProviderSync on DataProvider {
     int requestedSeq,
     int requestedStructureSeq,
   ) async {
-    final loaded = await _loadEquipmentWindow(
-      since: cursor.subtract(DataProvider.syncOverlap),
-      fullPass: false,
-    );
+    final ({
+      SyncWindow<InventoryRecord> window,
+      Map<String, String>? components,
+    }) loaded;
+    try {
+      loaded = await _loadEquipmentWindow(
+        since: cursor.subtract(DataProvider.syncOverlap),
+        fullPass: false,
+      );
+    } on SyncWindowRejected {
+      // Курсор из будущего или часы сервера сдвинулись назад — сбрасываем
+      // дельту и перекачиваем справочник целиком.
+      _syncLog.warning(
+        'Инкрементальное окно оборудования отклонено (422) — выполняем полный проход',
+      );
+      return _syncInventoryFull(generation, requestedSeq, requestedStructureSeq);
+    }
     final window = loaded.window;
     final components = loaded.components;
     // Сервер не понял инкрементальный режим — откатываемся на полный
@@ -321,9 +334,17 @@ extension DataProviderSync on DataProvider {
     final all = window.items;
     await _commit(generation, 'Неисправности', () async {
       await markTypicalProblemsWriteStarted();
-      await typicalProblemBox.clear();
-      await typicalProblemBox
-          .putAll({for (final problem in all) problem.uuid: problem});
+      final freshByUuid = {for (final problem in all) problem.uuid: problem};
+      final staleKeys = [
+        for (final key in typicalProblemBox.keys)
+          if (!freshByUuid.containsKey(key)) key,
+      ];
+      if (freshByUuid.isNotEmpty) {
+        await typicalProblemBox.putAll(freshByUuid);
+      }
+      if (staleKeys.isNotEmpty) {
+        await typicalProblemBox.deleteAll(staleKeys);
+      }
       await markTypicalProblemsWriteFinished();
       await saveTypicalProblemsCursor(window.syncUntil);
       await markTypicalProblemsFullResyncDone();
@@ -335,12 +356,20 @@ extension DataProviderSync on DataProvider {
     DateTime cursor,
     int generation,
   ) async {
-    final window = await loadSyncWindow(
-      api.getTypicalProblemsPage,
-      since: cursor.subtract(DataProvider.syncOverlap),
-      fullPass: false,
-      guard: _guardPagingLimit,
-    );
+    final SyncWindow<TypicalProblem> window;
+    try {
+      window = await loadSyncWindow(
+        api.getTypicalProblemsPage,
+        since: cursor.subtract(DataProvider.syncOverlap),
+        fullPass: false,
+        guard: _guardPagingLimit,
+      );
+    } on SyncWindowRejected {
+      _syncLog.warning(
+        'Инкрементальное окно типовых неисправностей отклонено (422) — выполняем полный проход',
+      );
+      return _syncTypicalProblemsFull(generation);
+    }
     if (window.syncUntil == null) return _syncTypicalProblemsFull(generation);
     final changed = window.items;
     final deleted = window.deleted;
@@ -480,13 +509,19 @@ extension DataProviderSync on DataProvider {
       // хранилище цел. Иначе полный проход: он же и переводит бокс на ключи
       // по uuid, без которых точечное обновление невозможно.
       final cursor = getSparePartsCursor();
-      if (cursor != null &&
-          sparePartBox.isNotEmpty &&
-          !isSparePartsWriteIncomplete) {
-        return await _syncSparePartsIncremental(cursor, generation);
+      final ok = (cursor != null &&
+              sparePartBox.isNotEmpty &&
+              !isSparePartsWriteIncomplete)
+          ? await _syncSparePartsIncremental(cursor, generation)
+          : await _syncSparePartsFull(generation);
+      if (!isStaleCacheGeneration(generation)) {
+        sparePartsSyncFailed = !ok;
       }
-      return await _syncSparePartsFull(generation);
+      return ok;
     } catch (e) {
+      if (!isStaleCacheGeneration(generation)) {
+        sparePartsSyncFailed = true;
+      }
       _syncLog.warning('Failed sync spare parts: $e');
       return false;
     } finally {
@@ -537,12 +572,21 @@ extension DataProviderSync on DataProvider {
     return _commit(generation, 'ЗИП', () async {
       _spareParts = all;
       _rebuildSparePartIndex();
-      // Между clear() и putAll() бокс пуст или неполон. Флаг снаружи этой
-      // пары помечает такое состояние как незавершённое — см.
-      // markSparePartsWriteStarted.
+      // Сначала дописываем актуальные позиции, затем удаляем устаревшие —
+      // без предварительного clear(), чтобы прерванный процесс не оставил
+      // учётку с пустым каталогом ЗИП офлайн.
       await markSparePartsWriteStarted();
-      await sparePartBox.clear();
-      await sparePartBox.putAll({for (final part in all) part.uuid: part});
+      final freshByUuid = {for (final part in all) part.uuid: part};
+      final staleKeys = [
+        for (final key in sparePartBox.keys)
+          if (!freshByUuid.containsKey(key)) key,
+      ];
+      if (freshByUuid.isNotEmpty) {
+        await sparePartBox.putAll(freshByUuid);
+      }
+      if (staleKeys.isNotEmpty) {
+        await sparePartBox.deleteAll(staleKeys);
+      }
       await markSparePartsWriteFinished();
       await _saveSparePartsCursor(first.syncUntil);
       await saveSparePartsSyncDate();
@@ -568,12 +612,22 @@ extension DataProviderSync on DataProvider {
     DateTime? until;
 
     for (var offset = 0;; offset += 100) {
-      final page = await api.getSparePartsPage(
-        limit: 100,
-        offset: offset,
-        updatedSince: cursor.subtract(DataProvider.syncOverlap),
-        syncUntil: until,
-      );
+      final SparePartsPage page;
+      try {
+        page = await api.getSparePartsPage(
+          limit: 100,
+          offset: offset,
+          updatedSince: cursor.subtract(DataProvider.syncOverlap),
+          syncUntil: until,
+        );
+      } on SyncWindowRejected {
+        // Курсор из будущего или часы сервера сдвинулись назад — сбрасываем
+        // дельту и перекачиваем каталог ЗИП целиком.
+        _syncLog.warning(
+          'Инкрементальное окно ЗИП отклонено (422) — выполняем полный проход',
+        );
+        return _syncSparePartsFull(generation);
+      }
       // Сервер не понял инкрементальный режим — откатываемся на полный
       // проход, чтобы не принять «всё подряд» за список изменений. Так же —
       // когда курсор выдан до смены доступа к ЗИП (`resync_required`).
@@ -1032,13 +1086,20 @@ extension DataProviderSync on DataProvider {
         _guardPagingLimit(all.length);
       }
       await _commit(generation, 'Нормы расхода', () async {
-        // Между clear() и putAll() бокс пуст. Флаг снаружи этой пары
-        // помечает такое состояние как незавершённое — тот же приём, что у
-        // каталога ЗИП.
+        // Сначала записываем свежие нормы, затем убираем устаревшие ключи —
+        // без предварительного clear(), чтобы при обрыве справочник не опустел.
         await markNormsWriteStarted();
-        await consumptionNormBox.clear();
-        await consumptionNormBox
-            .putAll({for (final norm in all) norm.uuid: norm});
+        final freshByUuid = {for (final norm in all) norm.uuid: norm};
+        final staleKeys = [
+          for (final key in consumptionNormBox.keys)
+            if (!freshByUuid.containsKey(key)) key,
+        ];
+        if (freshByUuid.isNotEmpty) {
+          await consumptionNormBox.putAll(freshByUuid);
+        }
+        if (staleKeys.isNotEmpty) {
+          await consumptionNormBox.deleteAll(staleKeys);
+        }
         await markNormsWriteFinished();
       });
     } catch (e) {
@@ -1623,6 +1684,7 @@ extension DataProviderSync on DataProvider {
       notLoaded: [
         if (equipmentSyncFailed) DialogStrings.syncDataPartEquipment,
         if (tasksSyncFailed) DialogStrings.syncDataPartTasks,
+        if (sparePartsSyncFailed) DialogStrings.syncDataPartSpareParts,
       ],
       workBlocked: support?.workBlocked ?? false,
       storeUri: support?.safeUpdateUri,

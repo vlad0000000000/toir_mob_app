@@ -252,6 +252,13 @@ extension EquipmentApi on API {
     if (response.statusCode == 422 && cursor != null) {
       throw const SyncCursorRejected();
     }
+    if (isSyncWindowRejected(
+      response.statusCode,
+      updatedSince: updatedSince,
+      cursor: cursor,
+    )) {
+      throw const SyncWindowRejected();
+    }
     if (response.statusCode != 200 && response.statusCode != 201) {
       // Как у [getEquipmentWithComponentsPage]: тот же проход синхронизации
       // разбирает отказы одинаково на обоих путях (401, ограничение версии,
@@ -318,6 +325,13 @@ extension EquipmentApi on API {
     if (response.statusCode == 422 &&
         _isIncludeComponents422(response.bodyBytes)) {
       throw const IncludeComponentsUnsupported();
+    }
+    if (isSyncWindowRejected(
+      response.statusCode,
+      updatedSince: updatedSince,
+      cursor: cursor,
+    )) {
+      throw const SyncWindowRejected();
     }
     if (response.statusCode != 200 && response.statusCode != 201) {
       _throwServerError(
@@ -421,6 +435,17 @@ extension EquipmentApi on API {
     final url = Uri.parse(
         '${API.baseUrl}/v1/company/equipment/${usageUpdate.equipmentUuid}/usage-parameters/${usageUpdate.usageParameterUuid}');
 
+    final value = usageUpdate.usageParameterValue;
+    if (value == null ||
+        !value.isFinite ||
+        value < 0 ||
+        value > UsageParameter.maxUsageValue) {
+      throw ServerFailureException(
+        400,
+        'Некорректное значение наработки',
+      );
+    }
+
     final response = await _client
         .patch(
           url,
@@ -432,7 +457,10 @@ extension EquipmentApi on API {
             if (usageUpdate.eventId != null)
               'Idempotency-Key': usageUpdate.eventId!,
           },
-          body: jsonEncode({'current_value': usageUpdate.usageParameterValue}),
+          // Передаём строкой с двумя знаками после запятой, как в
+          // `usageUpdatesPayload`, чтобы избежать научной нотации и ошибок
+          // разрядности Pydantic `Decimal(15, 2)`.
+          body: jsonEncode({'current_value': value.toStringAsFixed(2)}),
         )
         .timeout(API._readTimeout);
 

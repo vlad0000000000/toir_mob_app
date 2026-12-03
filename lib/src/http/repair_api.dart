@@ -417,30 +417,38 @@ extension RepairApi on API {
       request.headers['Idempotency-Key'] = idempotencyKey;
     }
 
+    String? firstValidationError;
     for (int i = 0; i < base64Images.length; i++) {
       final base64Image = base64Images[i];
       final cleanBase64 =
           base64Image.contains(',') ? base64Image.split(',').last : base64Image;
       try {
+        final decoded = base64Decode(cleanBase64);
+        final validationError = validatePhotoBytes(decoded);
+        if (validationError != null) {
+          firstValidationError ??= validationError;
+          _apiLog.severe(
+            'Невалидное фото ремонта $i: $validationError',
+          );
+          continue;
+        }
         request.files.add(http.MultipartFile.fromBytes(
           'files',
-          base64Decode(cleanBase64),
+          decoded,
           filename: 'repair_photo_$i.jpg',
           contentType: MediaType('image', 'jpeg'),
         ));
       } catch (e) {
-        // Битый снимок пропускаем — из-за него не должна срываться отправка
-        // остальных.
-        //
-        // `sendScan` в такой ситуации, наоборот, прекращает отправку: там
-        // осмотр после успешного ответа исчезает из очереди, и кадр пропал бы
-        // навсегда. Здесь иначе — очередь ремонта держит путь к файлу, пока
-        // сервер снимок не примет, так что бросить исключение значило бы
-        // крутить заведомо битый файл на каждом проходе вечно. Отделить
-        // «повторяемый» отказ от «никогда не уедет» очередь снимков ремонта
-        // пока не умеет; до тех пор — не молча, но и не в цикл.
+        firstValidationError ??=
+            'Снимок повреждён — удалите и переснимите его.';
         _apiLog.severe('Ошибка декодирования фото ремонта $i: $e');
       }
+    }
+    if (request.files.isEmpty) {
+      throw ServerFailureException(
+        400,
+        firstValidationError ?? 'Нет корректных фотографий для загрузки',
+      );
     }
 
     final streamed = await _client.send(request).timeout(API._uploadTimeout);

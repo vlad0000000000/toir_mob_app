@@ -295,6 +295,32 @@ class Repair {
         ]
       : null;
 
+  /// Совпадают ли два списка фактического расхода ЗИП по позициям и количествам.
+  ///
+  /// Используется для отличия нетронутого серверного расхода от локально
+  /// добавленного/изменённого (например, когда у роли сняли право на ЗИП,
+  /// а обходчик меняет только комментарий).
+  static bool sameConsumptions(
+    List<RepairConsumption> a,
+    List<RepairConsumption> b,
+  ) {
+    if (a.length != b.length) return false;
+    final mapA = <String, double>{};
+    for (final item in a) {
+      mapA[item.sparePartUuid] = (mapA[item.sparePartUuid] ?? 0) + item.quantity;
+    }
+    final mapB = <String, double>{};
+    for (final item in b) {
+      mapB[item.sparePartUuid] = (mapB[item.sparePartUuid] ?? 0) + item.quantity;
+    }
+    if (mapA.length != mapB.length) return false;
+    for (final entry in mapA.entries) {
+      final other = mapB[entry.key];
+      if (other == null || (entry.value - other).abs() > 1e-6) return false;
+    }
+    return true;
+  }
+
   /// Дополняет запись из списка подробностями, которые список не отдаёт.
   ///
   /// `GET /v1/repairs/` присылает `RepairListSchema` — без комментария,

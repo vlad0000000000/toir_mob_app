@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
@@ -33,6 +35,7 @@ import '../../src/model/periodic_task_request.dart';
 import '../exceptions/app_exceptions.dart';
 import '../repairs/repair_edit_base.dart';
 import '../utils/offline_error.dart';
+import '../utils/photo_validation.dart';
 import 'token_refresher.dart';
 
 part 'sync_page.dart';
@@ -487,6 +490,10 @@ String _serverDetail(http.Response response, String fallback) {
 
 /// То же самое для уже прочитанного тела — multipart-ответы приходят
 /// строкой из `StreamedResponse`, а не как [http.Response].
+@visibleForTesting
+String parseServerErrorDetail(String body, String fallback) =>
+    _detailFromBody(body, fallback);
+
 String _detailFromBody(String body, String fallback) {
   try {
     final data = jsonDecode(body);
@@ -500,10 +507,71 @@ String _detailFromBody(String body, String fallback) {
       final message = (data['detail'] as Map)['message'];
       if (message is String && message.trim().isNotEmpty) return message;
     }
+    // Стандартные ошибки валидации FastAPI/Pydantic (422) приходят списком:
+    // `{"detail": [{"loc": ["body", "description"], "msg": "..."}]}`.
+    if (data is Map && data['detail'] is List) {
+      final formatted = _formatValidationDetails(data['detail'] as List);
+      if (formatted != null) return formatted;
+    }
   } catch (_) {
     // Тело не JSON или без detail — покажем запасной текст.
   }
   return fallback;
+}
+
+String? _formatValidationDetails(List<dynamic> items) {
+  for (final item in items) {
+    if (item is! Map) continue;
+    final rawMsg = item['msg'];
+    if (rawMsg is! String || rawMsg.trim().isEmpty) continue;
+    var msg = rawMsg.trim();
+    const valueErrorPrefix = 'Value error, ';
+    if (msg.startsWith(valueErrorPrefix)) {
+      msg = msg.substring(valueErrorPrefix.length).trim();
+    }
+    final loc = item['loc'];
+    String? field;
+    if (loc is List && loc.isNotEmpty) {
+      final parts = [
+        for (final part in loc)
+          if (part != null &&
+              part != 'body' &&
+              part != 'query' &&
+              part != 'path')
+            '$part',
+      ];
+      if (parts.isNotEmpty) {
+        field = parts.last;
+      }
+    }
+    return _humanizeValidationFieldError(field, msg);
+  }
+  return null;
+}
+
+String _humanizeValidationFieldError(String? field, String msg) {
+  final lower = msg.toLowerCase();
+  if (lower.contains('at most 500 characters')) {
+    return 'Описание слишком длинное — не более 500 символов';
+  }
+  if (lower.contains('at most 2000 characters')) {
+    return 'Комментарий слишком длинный — не более 2000 символов';
+  }
+  if (lower.contains('decimal_places') ||
+      lower.contains('decimal places') ||
+      lower.contains('max_digits') ||
+      lower.contains('too many digits')) {
+    return 'Некорректное числовое значение (проверьте разрядность и знаки после запятой)';
+  }
+  if (lower.contains('greater than or equal to 0')) {
+    return 'Значение не может быть отрицательным';
+  }
+  if (lower.contains('field required')) {
+    return field == null
+        ? 'Не заполнено обязательное поле'
+        : 'Не заполнено обязательное поле ($field)';
+  }
+  return field == null ? msg : '$field: $msg';
 }
 
 class StreamedResponseHandle {

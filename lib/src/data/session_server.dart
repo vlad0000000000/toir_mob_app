@@ -9,6 +9,30 @@
 /// отличает локальную запись этого сервера от записи прошлого.
 String userServerKey(String username) => 'user_server:$username';
 
+/// Сервер, на котором вошла текущая активная сессия (`userBox['auth_user']`).
+/// Хранится отдельно от [userServerKey]: при одинаковом логине на двух серверах
+/// и последующем офлайн-входе на прежнем сервере глобальный `user_server:<login>`
+/// не должен вызывать ложный выход `serverChanged` на холодном старте.
+const String authUserServerKey = 'auth_user_server';
+
+const String _scopedUserBoxPrefix = 'srv:';
+
+/// Ключ локальной записи пользователя в `userBox`, привязанный к серверу:
+/// одинаковый логин на разных серверах (например, тестовом и рабочем) не
+/// перезаписывает друг друга.
+String scopedUserBoxKey(String username, String server) =>
+    '$_scopedUserBoxPrefix${normalizeServerAddress(server)}|$username';
+
+/// Разбирает серверный ключ пользователя в `userBox`; `null` для легаси-ключей
+/// (`<username>`) и служебного `'auth_user'`.
+({String server, String username})? parseScopedUserBoxKey(String key) {
+  if (!key.startsWith(_scopedUserBoxPrefix)) return null;
+  final rest = key.substring(_scopedUserBoxPrefix.length);
+  final split = rest.indexOf('|');
+  if (split <= 0 || split >= rest.length - 1) return null;
+  return (server: rest.substring(0, split), username: rest.substring(split + 1));
+}
+
 /// Адрес сервера для сравнения: без пробелов и завершающих слешей, без
 /// учёта регистра — `https://Host/` и `https://host` один сервер.
 String normalizeServerAddress(String address) {
