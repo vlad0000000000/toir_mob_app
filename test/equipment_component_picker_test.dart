@@ -526,5 +526,121 @@ void main() {
         await tester.pump();
       },
     );
+
+    testWidgets(
+      'устаревший ответ ручного «Обновить» не показывает отключённый узел '
+      'поверх более свежего кэша синхронизации',
+      (tester) async {
+        final previousOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = previousOverrides);
+
+        final provider = GlobalState.dataProvider;
+        // Очищаем кэш, чтобы открытие экрана пошло через состояние loading
+        // (как при ручном «Обновить» или пустом кэше).
+        await tester.runAsync(
+          () => provider.equipmentComponentBox!.delete('eq-1'),
+        );
+
+        const equipment = InventoryRecord(
+          id: 1,
+          uuid: 'eq-1',
+          name: 'Станок 1',
+          typeModel: 'M1',
+          serialNumber: 'S1',
+        );
+
+        await tester.pumpWidget(MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const CreateRepairScreen(equipment: equipment),
+        ));
+
+        for (var i = 0; i < 40 && !structureRequested.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        expect(structureRequested.isCompleted, isTrue);
+
+        // Пока форма ждёт ответ `include=structure` (в состоянии loading),
+        // приходит более свежий проход синхронизации: узел `n-1` деактивирован,
+        // а появился активный `n-2` («Свежий узел»).
+        final fresherRaw = jsonEncode([
+          {
+            'uuid': 'b-1',
+            'parent_uuid': null,
+            'kind': 'block',
+            'name': 'Привод',
+            'position': 0,
+            'is_active': true,
+            'path': ['Привод'],
+          },
+          {
+            'uuid': 'n-1',
+            'parent_uuid': 'b-1',
+            'kind': 'node',
+            'name': 'Новый узел',
+            'position': 0,
+            'is_active': false,
+            'path': ['Привод', 'Новый узел'],
+          },
+          {
+            'uuid': 'n-2',
+            'parent_uuid': 'b-1',
+            'kind': 'node',
+            'name': 'Свежий узел',
+            'position': 1,
+            'is_active': true,
+            'path': ['Привод', 'Свежий узел'],
+          },
+        ]);
+        await tester.runAsync(() async {
+          final syncSeq = provider.beginEquipmentStructureWindow();
+          try {
+            await provider.cacheEquipmentComponentsRaw(
+              'eq-1',
+              fresherRaw,
+              generation: provider.cacheGeneration,
+              requestSeq: syncSeq,
+            );
+          } finally {
+            provider.endEquipmentStructureWindow(syncSeq);
+          }
+        });
+        await tester.pump();
+
+        // Открываем шторку, пока форма ещё в состоянии `loading`, затем
+        // отпускаем задержавшийся старый ответ (где `n-1` ещё активен):
+        // форма должна отбросить его и показать свежее дерево из кэша.
+        await tester.ensureVisible(find.byType(EquipmentComponentField));
+        await tester.pump();
+        await tester.tap(find.byType(EquipmentComponentField));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.byType(EquipmentComponentPickerSheet), findsOneWidget);
+
+        gate.complete();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+          if (find.textContaining('Свежий узел').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+
+        expect(find.textContaining('Свежий узел'), findsOneWidget);
+        expect(find.textContaining('Новый узел'), findsNothing);
+
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      },
+    );
   });
 }

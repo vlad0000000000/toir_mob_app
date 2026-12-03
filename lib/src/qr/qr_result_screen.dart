@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 import '../../global_state.dart';
 import '../../src/app_bar/app_bar.dart';
 import '../../src/data/data_provider.dart';
+import '../data/inspection_submission_journal.dart';
 import '../../src/model/inventory_record.dart';
 import '../../src/model/priority.dart';
 import '../../src/model/scan.dart';
@@ -756,25 +757,54 @@ class _QRResultScreenState extends State<QRResultScreen>
     return '$value $shortName';
   }
 
-  addScans(List<Scan> scans, List<UsageUpdate> usageScans) async {
-    final provider = GlobalState.dataProvider;
-    // Владелец и учётка — одни на всё сохранение (ревью 01.12.2026): выход
-    // или вход другого посреди записи не должен разделить пакет.
-    final stamp = provider.queueStamp();
-    for (var usageParameter in usageScans) {
-      await provider.addUsageScan(usageParameter, stamp: stamp);
-    }
+  /// Проверяет, что выбранный до окна подтверждения [chosen] компонент всё
+  /// ещё доступен после закрытия диалога (за это время фоновая синхронизация
+  /// могла отключить узел и сбросить `componentController.value` в `null`).
+  bool _isChosenComponentStillAvailable(EquipmentComponentItem chosen) {
+    if (componentController.value?.uuid != chosen.uuid) return false;
+    final cached = GlobalState.dataProvider
+        .cachedEquipmentComponents(widget.machine.uuid);
+    if (cached == null) return true;
+    final active = activeEquipmentComponents(cached);
+    final allowed = allowedInspectionComponents(
+      active: active,
+      taskScopes: [
+        for (final task in equipmentController.selectedTasks)
+          task.issuedTargetComponentUuid,
+      ],
+    );
+    return allowed.any((item) => item.uuid == chosen.uuid);
+  }
 
-    // Компонент — один на весь пакет: осмотры и заявка «Проблема» ложатся
-    // на него (бэкенд `c5d685d`).
-    final component = componentController.value;
+  /// Пакет, уже записанный в журнал `stringBox`, но не доведённый до конца
+  /// публикации из-за ошибки Hive. Повторное нажатие «Отправить» дораскладывает
+  /// именно его с теми же `eventId` и `storageKey`, не создавая дубликат.
+  InspectionSubmissionBundle? _pendingSubmissionBundle;
+  QueueStamp? _pendingSubmissionStamp;
+  List<UsageUpdate> _pendingSubmissionUsageScans = const [];
+
+  InspectionSubmissionBundle _prepareSubmissionBundle(
+    List<Scan> scans,
+    List<UsageUpdate> usageScans, {
+    required EquipmentComponentItem? component,
+    required QueueStamp stamp,
+  }) {
+    final provider = GlobalState.dataProvider;
+    final periodicTasks = <PeriodicTaskRequest>[];
+    final preparedScans = <Scan>[];
+
+    // Компонент — один на весь пакет, зафиксированный до окна подтверждения:
+    // осмотры и заявка «Проблема» ложатся на него (бэкенд `c5d685d`).
     for (var scan in scans) {
+      if ((scan.eventId ?? '').trim().isEmpty) {
+        scan.eventId = Scan.newEventId();
+      }
       if (component != null) {
         scan = scan.withComponent(component.uuid, component.pathLabel);
       }
       if (scan.resultStatus == 'open') {
         scan.resultStatus = 'closed';
-        var periodicTask = PeriodicTaskRequest(
+        periodicTasks.add(PeriodicTaskRequest(
           equipmentUuid: widget.machine.uuid,
           node: null,
           title: 'Проблема',
@@ -792,11 +822,67 @@ class _QRResultScreenState extends State<QRResultScreen>
           eventId: Scan.newEventId(),
           componentUuid: component?.uuid,
           componentPath: component?.pathLabel,
-        );
-        await provider.addPeriodicTask(periodicTask, stamp: stamp);
+          linkedScanEventId: scan.eventId,
+        ));
       }
-      await provider.addScan(scan, stamp: stamp);
+      preparedScans.add(scan);
     }
+
+    return provider.prepareInspectionSubmissionBundle(
+      usageUpdates: usageScans,
+      periodicTasks: periodicTasks,
+      scans: preparedScans,
+      stamp: stamp,
+    );
+  }
+
+  Future<void> _publishBundle(
+    DataProvider dataProvider,
+    InspectionSubmissionBundle bundle,
+    QueueStamp stamp,
+    List<UsageUpdate> usageScans, {
+    required bool onlyIfMissing,
+  }) async {
+    _pendingSubmissionBundle = bundle;
+    _pendingSubmissionStamp = stamp;
+    _pendingSubmissionUsageScans = usageScans;
+    try {
+      await dataProvider.enqueuePreparedInspectionSubmission(
+        bundle,
+        stamp: stamp,
+        onlyIfMissing: onlyIfMissing,
+      );
+    } catch (_) {
+      // Если запись упала ДО сохранения журнала на диск, пакета в журнале нет —
+      // очищаем незаписанный черновик, чтобы повтор собрал форму заново.
+      if (!dataProvider.stringBox.containsKey(bundle.storageKey)) {
+        _pendingSubmissionBundle = null;
+        _pendingSubmissionStamp = null;
+        _pendingSubmissionUsageScans = const [];
+      }
+      rethrow;
+    }
+    _pendingSubmissionBundle = null;
+    _pendingSubmissionStamp = null;
+    _pendingSubmissionUsageScans = const [];
+    dataProvider.mainSync();
+    for (var usageScan in usageScans) {
+      if (usageScan.usageParameterValue == null) continue;
+      for (var usageParam in widget.machine.usageParameters) {
+        if (usageScan.usageParameterUuid == usageParam.uuid) {
+          usageParam.currentValue = usageScan.usageParameterValue!;
+        }
+      }
+    }
+    if (!mounted) return;
+    // Осмотр отправлен — закрываем карточку и возвращаемся туда, откуда её
+    // открыли: к камере или в список осмотров. Запасной адрес нужен, если
+    // карточку открыли с пустым стеком.
+    GoRouter.of(context).backOr(
+      GoRouter.of(context).location == '/qr_result_problems'
+          ? '/problems'
+          : '/qr_scanner',
+    );
   }
 
   @override
@@ -877,12 +963,67 @@ class _QRResultScreenState extends State<QRResultScreen>
     setState(() => _isSubmitting = true);
     try {
       await _submitNow(dataProvider);
+    } catch (_) {
+      if (mounted) {
+        final cs = Theme.of(context).colorScheme;
+        final messenger = ScaffoldMessenger.of(context);
+        messenger.clearSnackBars();
+        messenger.showSnackBar(SnackBar(
+          content: Text(
+            InspectionComponentStrings.saveFailedRetry,
+            style: Theme.of(context)
+                .textTheme
+                .bodyMedium
+                ?.copyWith(color: cs.onError),
+          ),
+          backgroundColor: cs.error,
+          behavior: SnackBarBehavior.floating,
+        ));
+      }
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
     }
   }
 
   Future<void> _submitNow(DataProvider dataProvider) async {
+    // Прошлая попытка уже зафиксировала пакет в журнале, но не завершила
+    // раскладку/удаление журнала — продолжаем тот же пакет с теми же eventId.
+    // Если фон/синхронизация уже успела его опубликовать (журнал удалён),
+    // не пересоздаём пакет повторно, а завершаем выход из формы.
+    final pendingBundle = _pendingSubmissionBundle;
+    final pendingStamp = _pendingSubmissionStamp;
+    if (pendingBundle != null && pendingStamp != null) {
+      if (!dataProvider.stringBox.containsKey(pendingBundle.storageKey)) {
+        final usageScans = _pendingSubmissionUsageScans;
+        _pendingSubmissionBundle = null;
+        _pendingSubmissionStamp = null;
+        _pendingSubmissionUsageScans = const [];
+        dataProvider.mainSync();
+        for (var usageScan in usageScans) {
+          if (usageScan.usageParameterValue == null) continue;
+          for (var usageParam in widget.machine.usageParameters) {
+            if (usageScan.usageParameterUuid == usageParam.uuid) {
+              usageParam.currentValue = usageScan.usageParameterValue!;
+            }
+          }
+        }
+        if (!mounted) return;
+        GoRouter.of(context).backOr(
+          GoRouter.of(context).location == '/qr_result_problems'
+              ? '/problems'
+              : '/qr_scanner',
+        );
+        return;
+      }
+      await _publishBundle(
+        dataProvider,
+        pendingBundle,
+        pendingStamp,
+        _pendingSubmissionUsageScans,
+        onlyIfMissing: true,
+      );
+      return;
+    }
     final isDemoMode = widget.machine.uuid == DemoEquipment.demoUuid;
     if (isDemoMode) {
       Settings.onboardingStep = 4;
@@ -914,6 +1055,10 @@ class _QRResultScreenState extends State<QRResultScreen>
       );
       return;
     }
+    // Фиксируем выбранный компонент вместе с данными формы до окна
+    // подтверждения: если фоновая синхронизация отключит узел, пока открыт
+    // диалог, осмотр не уйдёт молча на всё оборудование.
+    final chosenComponent = componentController.value;
     final usageScans = createUsageScans();
     final usagePayload = usageUpdatesPayload(usageScans);
     final scans = createScans(maintenanceUsage: usagePayload);
@@ -1029,24 +1174,34 @@ class _QRResultScreenState extends State<QRResultScreen>
       confirmIcon: Icons.send_rounded,
     );
     if (!confirmed || !mounted) return;
-    await addScans(scans, separateUsage);
-    dataProvider.mainSync();
-    for (var usageScan in usageScans) {
-      if (usageScan.usageParameterValue == null) continue;
-      for (var usageParam in widget.machine.usageParameters) {
-        if (usageScan.usageParameterUuid == usageParam.uuid) {
-          usageParam.currentValue = usageScan.usageParameterValue!;
-        }
-      }
+    if (chosenComponent != null &&
+        !_isChosenComponentStillAvailable(chosenComponent)) {
+      showInfoDialog(
+        context,
+        icon: Icons.account_tree_outlined,
+        tone: DialogTone.warning,
+        title: InspectionComponentStrings.targetChangedTitle,
+        body: InspectionComponentStrings.targetChangedBody(
+          chosenComponent.pathLabel,
+        ),
+      );
+      return;
     }
-    if (!mounted) return;
-    // Осмотр отправлен — закрываем карточку и возвращаемся туда, откуда её
-    // открыли: к камере или в список осмотров. Запасной адрес нужен, если
-    // карточку открыли с пустым стеком.
-    GoRouter.of(context).backOr(
-      GoRouter.of(context).location == '/qr_result_problems'
-          ? '/problems'
-          : '/qr_scanner',
+    // Владелец и учётка — одни на всё сохранение (ревью 01.12.2026): выход
+    // или вход другого посреди записи не должен разделить пакет.
+    final stamp = dataProvider.queueStamp();
+    final bundle = _prepareSubmissionBundle(
+      scans,
+      separateUsage,
+      component: chosenComponent,
+      stamp: stamp,
+    );
+    await _publishBundle(
+      dataProvider,
+      bundle,
+      stamp,
+      usageScans,
+      onlyIfMissing: false,
     );
   }
 

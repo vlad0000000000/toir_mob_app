@@ -1946,6 +1946,9 @@ extension DataProviderOutbox on DataProvider {
       DataProvider._outboxPassGeneration, _syncUsageScansImpl);
 
   Future<void> _syncUsageScansImpl() async {
+    // Дораскладываем пакеты, оставшиеся в журнале после временной ошибки записи
+    // (например, если обходчик вышел из формы и нажал «Синхронизировать данные»).
+    await recoverPendingInspectionSubmissionsSafely();
     for (final usage in scanUsageBox.values.toList()) {
       // Наработка другого обходчика с его токеном не уходит (п. 1.5 отчёта).
       if (!isMine(usage)) continue;
@@ -1953,6 +1956,9 @@ extension DataProviderOutbox on DataProvider {
       // решение за обходчиком — повторить или выбросить.
       if (usage.isRejected) continue;
       final key = usage.key();
+      // Запись ещё раскладывается из пакета формы — публикуется после удаления
+      // журнала ([DataProvider.enqueueInspectionSubmission]).
+      if (_stagingQueueKeys.contains(key)) continue;
       // Снимок мог устареть, пока шёл проход: запись уже удалили.
       if (!scanUsageBox.containsKey(key)) continue;
       // Более раннее показание по тому же оборудованию — в том числе внутри
@@ -2076,6 +2082,7 @@ extension DataProviderOutbox on DataProvider {
       );
 
   Future<void> _syncScansImpl({bool requeuePendingNow = false}) async {
+    await recoverPendingInspectionSubmissionsSafely();
     // Переносы записей офлайн-входа на uuid, ждавшие конца отправки
     // ([DataProvider.adoptLoginQueueRecords]): записи, вышедшие из полёта,
     // переходят новому владельцу сразу, а не на следующем холодном старте.
@@ -2114,6 +2121,7 @@ extension DataProviderOutbox on DataProvider {
       // главной и решит — повторить или сбросить. Тот же приём, что у
       // черновиков ремонта.
       if (scan.isRejected) continue;
+      if (_stagingQueueKeys.contains(scan.key())) continue;
       // Осмотр «только наработка» ждёт свои показания: его комментарий — это
       // они и есть. Уйди он раньше, а сервер наработку отклони («меньше
       // прежнего»), история показывала бы значение, которого на сервере нет.
@@ -2248,6 +2256,10 @@ extension DataProviderOutbox on DataProvider {
           // Успешно - удаляем из всех хранилищ
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
+          final deliveredEventId = queued.eventId;
+          if (deliveredEventId != null && deliveredEventId.isNotEmpty) {
+            await _markLinkedProblemReportsDelivered(deliveredEventId);
+          }
           // Общая отметка прошлой версии — только если по задаче не осталось
           // ничьих осмотров (ревью 01.12.2026): её держит и чужой осмотр, в
           // том числе для другого стенда с тем же uuid задачи.
@@ -2300,6 +2312,14 @@ extension DataProviderOutbox on DataProvider {
           // обходчик увидел бы ошибку по благополучно закрытой задаче.
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
+          // 410 значит, что осмотр уже удалили на сервере: повтор прекращаем,
+          // но не помечаем связанную заявку как «осмотр доступен на сервере».
+          final deliveredEventId = sent.eventId;
+          if (!isScanDeletedOnServer(e) &&
+              deliveredEventId != null &&
+              deliveredEventId.isNotEmpty) {
+            await _markLinkedProblemReportsDelivered(deliveredEventId);
+          }
           // Общая отметка прошлой версии — только если по задаче не осталось
           // ничьих осмотров (ревью 01.12.2026): её держит и чужой осмотр, в
           // том числе для другого стенда с тем же uuid задачи.
@@ -2380,6 +2400,27 @@ extension DataProviderOutbox on DataProvider {
     } catch (error) {
       _outboxLog.info('экземпляр $taskUuid после отказа не перечитан: $error');
       return null;
+    }
+  }
+
+  /// Отмечает в заявках «Проблема», созданных вместе с осмотром
+  /// [scanEventId], что доставка этого осмотра на сервер подтверждена.
+  Future<void> _markLinkedProblemReportsDelivered(String scanEventId) async {
+    var touchedRejected = false;
+    for (final box in [periodicTaskBox, periodicTaskPendingBox]) {
+      for (final entry in box.toMap().entries) {
+        final task = entry.value;
+        if (task.linkedScanEventId != scanEventId || task.linkedScanDelivered) {
+          continue;
+        }
+        await box.put(entry.key, task.withLinkedScanDelivered());
+        if (box == periodicTaskBox && task.isRejected) {
+          touchedRejected = true;
+        }
+      }
+    }
+    if (touchedRejected) {
+      refreshRejectedProblemReportsCount();
     }
   }
 
@@ -2726,6 +2767,7 @@ extension DataProviderOutbox on DataProvider {
   }
 
   Future<void> _syncPeriodicTasksImpl({bool requeuePendingNow = false}) async {
+    await recoverPendingInspectionSubmissionsSafely();
     // Проверяем pending-задачи: возвращаем в periodicTaskBox те, что прождали
     // 120 с, остались без валидного timestamp либо запрошены на немедленный
     // повтор ручной синхронизацией.
@@ -2752,6 +2794,7 @@ extension DataProviderOutbox on DataProvider {
       if (!isMine(task)) continue;
       // Снимок мог устареть, пока шёл проход, — как у осмотров.
       if (!periodicTaskBox.containsKey(task.key())) continue;
+      if (_stagingQueueKeys.contains(task.key())) continue;
       // Отклонённую фон не повторяет: ответ был бы тем же. Пометку снимают
       // «Синхронизировать данные» и смена доступа
       // ([retryRejectedProblemReports]).
@@ -2811,6 +2854,18 @@ extension DataProviderOutbox on DataProvider {
         await periodicTaskPendingBox.delete(task.key());
         await stringBox.delete(timestampKey);
       } catch (e) {
+        // Пока шёл запрос заявки, параллельный `syncScans` мог подтвердить
+        // доставку связанного осмотра — переносим отметку в актуальную копию.
+        if (!current.linkedScanDelivered) {
+          final latestDelivered =
+              (periodicTaskPendingBox.get(task.key())?.linkedScanDelivered ??
+                      false) ||
+                  (periodicTaskBox.get(task.key())?.linkedScanDelivered ??
+                      false);
+          if (latestDelivered) {
+            current = current.withLinkedScanDelivered();
+          }
+        }
         final created = current.serverUuid != null;
         // Аккаунт сменился, пока шёл запрос: отказ мог прийти на токен B —
         // заявку A не удаляем и не помечаем. Возвращаем «в полёт» с тем, что

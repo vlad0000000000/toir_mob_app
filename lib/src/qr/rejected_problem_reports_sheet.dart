@@ -52,14 +52,19 @@ class RejectedProblemReportsSheet extends StatelessWidget {
   }
 
   Future<void> _delete(BuildContext context, PeriodicTaskRequest task) async {
+    final fresh = GlobalState.dataProvider.periodicTaskBox.get(task.key()) ??
+        task;
+    final equipment = _equipmentName(fresh.equipmentUuid);
     final confirmed = await confirmRepairDelete(
       context,
       title: ProblemReportStrings.deleteTitle,
-      body: ProblemReportStrings.deleteBody(_equipmentName(task.equipmentUuid)),
+      body: fresh.linkedScanDelivered
+          ? ProblemReportStrings.deleteBody(equipment)
+          : ProblemReportStrings.deleteBodyUnconfirmed(equipment),
       note: RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !context.mounted) return;
-    await GlobalState.dataProvider.deleteRejectedProblemReport(task.key());
+    await GlobalState.dataProvider.deleteRejectedProblemReport(fresh.key());
     if (context.mounted) _closeIfEmpty(context);
   }
 
@@ -68,9 +73,11 @@ class RejectedProblemReportsSheet extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     return ValueListenableBuilder<int>(
-      valueListenable: GlobalState.dataProvider.rejectedProblemReportsCount,
+      valueListenable: GlobalState.dataProvider.rejectedProblemReportsRevision,
       builder: (context, _, __) {
         final items = GlobalState.dataProvider.rejectedProblemReports;
+        final allScansDelivered =
+            items.isNotEmpty && items.every((item) => item.linkedScanDelivered);
         // Прокрутка — здесь, а не у вызывающего: `Modal` отдаёт листу
         // `Expanded` фиксированной высоты (90% экрана) без прокрутки и
         // отступов. На 320×568 не помещалась уже одна заявка, на 480×1000 —
@@ -93,7 +100,9 @@ class RejectedProblemReportsSheet extends StatelessWidget {
               ),
               const SizedBox(height: AppConstants.spacingSM),
               Text(
-                ProblemReportStrings.sheetHint,
+                allScansDelivered
+                    ? ProblemReportStrings.sheetHint
+                    : ProblemReportStrings.sheetHintUnconfirmed,
                 style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
               ),
               const SizedBox(height: AppConstants.spacingMD),

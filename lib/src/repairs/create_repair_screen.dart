@@ -228,6 +228,7 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     if (!silentRefresh) {
       _componentsLoad.value = const EquipmentComponentsLoadState.loading();
     }
+    final structureSeq = provider.beginEquipmentStructureWindow();
     try {
       final result =
           await API().getEquipmentComponents(widget.equipment.uuid);
@@ -235,25 +236,45 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       if (!result.found && silentRefresh) return;
       if (result.found) {
         _rememberCodes(result.components);
+        var componentsToShow = result.components;
         if (result.rawJson != null) {
-          _lastCachedStructureRaw = result.rawJson;
-        }
-      }
-      _componentsLoad.value = EquipmentComponentsLoadState.ready(
-        result.components,
-        found: result.found,
-      );
-      if (result.found) {
-        if (result.rawJson != null) {
-          unawaited(provider.cacheEquipmentComponentsRaw(
+          final accepted = await provider.cacheEquipmentComponentsRaw(
             widget.equipment.uuid,
             result.rawJson!,
             generation: generation,
-          ));
+            requestSeq: structureSeq,
+          );
+          if (!mounted || seq != _componentsSeq) return;
+          if (accepted) {
+            _lastCachedStructureRaw = result.rawJson;
+          } else {
+            // За время загрузки кэш уже обновился более свежим проходом
+            // синхронизации — не показываем устаревший ответ, берём дерево из кэша.
+            final fresherRaw =
+                provider.cachedEquipmentComponentsRaw(widget.equipment.uuid);
+            if (fresherRaw != null) {
+              _lastCachedStructureRaw = fresherRaw;
+              componentsToShow = _withKnownCodes(
+                activeEquipmentComponents(
+                  decodeEquipmentComponents(fresherRaw),
+                ),
+                _knownCodes,
+              );
+            }
+          }
         }
+        _componentsLoad.value = EquipmentComponentsLoadState.ready(
+          componentsToShow,
+          found: true,
+        );
         _reconcileSelectedComponent(
-          result.components,
+          componentsToShow,
           showUnavailableSnack: showUnavailableSnack,
+        );
+      } else {
+        _componentsLoad.value = EquipmentComponentsLoadState.ready(
+          result.components,
+          found: false,
         );
       }
     } on AccessDeniedException {
@@ -289,6 +310,8 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
                 ? repairErrorMessage(e)
                 : RepairStrings.componentLoadFailed,
       );
+    } finally {
+      provider.endEquipmentStructureWindow(structureSeq);
     }
   }
 

@@ -1,11 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:provider/provider.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/settings.dart';
+import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/data/inspection_submission_journal.dart';
 import 'package:qr_scan_industry/src/data/problem_report_photos.dart';
 import 'package:qr_scan_industry/src/design/app_theme.dart';
 import 'package:qr_scan_industry/src/exceptions/app_exceptions.dart';
@@ -19,6 +24,7 @@ import 'package:qr_scan_industry/src/model/task_access.dart';
 import 'package:qr_scan_industry/src/model/typical_problem.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
 import 'package:qr_scan_industry/src/qr/inspection_component_scope.dart';
+import 'package:qr_scan_industry/src/qr/qr_result_screen.dart';
 import 'package:qr_scan_industry/src/qr/result_controls.dart';
 import 'package:qr_scan_industry/src/qr/scan_error_messages.dart';
 import 'package:qr_scan_industry/src/tasks/tasks.dart';
@@ -570,5 +576,260 @@ void main() {
         expect(component.value, isNull);
       },
     );
+
+    testWidgets(
+      'QRResultScreen не отправляет осмотр на всё оборудование, если выбранный '
+      'узел отключился, пока было открыто окно подтверждения',
+      (tester) async {
+        final provider = (await tester.runAsync(() async {
+          await signInBeforeProvider();
+          final p = await testDataProvider();
+          await p.equipmentComponentBox!.put(
+            'eq-1',
+            jsonEncode([
+              {
+                'uuid': 'b-1',
+                'parent_uuid': null,
+                'kind': 'block',
+                'name': 'Привод',
+                'position': 0,
+                'is_active': true,
+                'path': ['Привод'],
+              },
+              {
+                'uuid': 'n-1',
+                'parent_uuid': 'b-1',
+                'kind': 'node',
+                'name': 'Двигатель',
+                'position': 0,
+                'is_active': true,
+                'path': ['Привод', 'Двигатель'],
+              },
+            ]),
+          );
+          return p;
+        }))!;
+        GlobalState.dataProvider = provider;
+        Settings.dataProvider = provider;
+
+        const machine = InventoryRecord(
+          id: 1,
+          uuid: 'eq-1',
+          name: 'Станок 1',
+          typeModel: 'M1',
+          serialNumber: 'S1',
+        );
+
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, __) => const QRResultScreen(
+                machine,
+                openDateTime: '2026-12-03T10:00:00Z',
+              ),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          Provider<DataProvider>.value(
+            value: provider,
+            child: MaterialApp.router(
+              theme: AppTheme.lightTheme,
+              routerConfig: router,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Выбираем компонент «Двигатель» через поле выбора компонента.
+        final pickerField = find.text(InspectionComponentStrings.wholeEquipment);
+        await tester.ensureVisible(pickerField);
+        await tester.tap(pickerField);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.textContaining('Двигатель').first);
+        await tester.pumpAndSettle();
+
+        // Вводим комментарий для прямого осмотра.
+        final commentField = find.byType(TextField).first;
+        await tester.ensureVisible(commentField);
+        await tester.enterText(commentField, 'Проверено');
+        await tester.pump();
+
+        // Открываем диалог подтверждения отправки.
+        await tester.tap(find.text('Отправить'));
+        await tester.pumpAndSettle();
+        expect(find.text(DialogStrings.sendInspectionTitle), findsOneWidget);
+
+        // Пока диалог открыт, фоновая синхронизация деактивирует узел `n-1`.
+        await tester.runAsync(() async {
+          await provider.equipmentComponentBox!.put(
+            'eq-1',
+            jsonEncode([
+              {
+                'uuid': 'b-1',
+                'parent_uuid': null,
+                'kind': 'block',
+                'name': 'Привод',
+                'position': 0,
+                'is_active': true,
+                'path': ['Привод'],
+              },
+              {
+                'uuid': 'n-1',
+                'parent_uuid': 'b-1',
+                'kind': 'node',
+                'name': 'Двигатель',
+                'position': 0,
+                'is_active': false,
+                'path': ['Привод', 'Двигатель'],
+              },
+            ]),
+          );
+        });
+        provider.inventoryRevision.value++;
+        await tester.pump();
+
+        // Подтверждаем диалог: вместо молчаливой отправки на всё оборудование
+        // должно появиться предупреждение, а очередь остаться пустой.
+        await tester.tap(find.text(DialogStrings.send).last);
+        await tester.pumpAndSettle();
+
+        expect(provider.scanBox.isEmpty, isTrue);
+        expect(
+          find.text(InspectionComponentStrings.targetChangedTitle),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'QRResultScreen при ошибке удаления журнала продолжает тот же пакет '
+      'на повторном нажатии «Отправить» без создания дубля',
+      (tester) async {
+        late Box<String> rawStrings;
+        late _FailOnceDeleteBox flakyStrings;
+        final provider = (await tester.runAsync(() async {
+          await signInBeforeProvider();
+          // В testWidgets боксы, в которые пишет UI из зоны FakeAsync,
+          // открываем в памяти — иначе файловые записи Hive задерживают
+          // выполнение и Hive.close() в tearDown.
+          rawStrings = await Hive.openBox<String>(
+            'strings',
+            bytes: Uint8List(0),
+          );
+          await Hive.openBox<Scan>('scans', bytes: Uint8List(0));
+          await Hive.openBox<String>('account_state', bytes: Uint8List(0));
+          flakyStrings = _FailOnceDeleteBox(rawStrings);
+          return testDataProvider(stringBox: flakyStrings);
+        }))!;
+        GlobalState.dataProvider = provider;
+        Settings.dataProvider = provider;
+
+        const machine = InventoryRecord(
+          id: 1,
+          uuid: 'eq-1',
+          name: 'Станок 1',
+          typeModel: 'M1',
+          serialNumber: 'S1',
+        );
+
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, __) => const QRResultScreen(
+                machine,
+                openDateTime: '2026-12-03T10:00:00Z',
+              ),
+            ),
+            GoRoute(
+              path: '/qr_scanner',
+              builder: (_, __) => const Scaffold(body: Text('scanner')),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          Provider<DataProvider>.value(
+            value: provider,
+            child: MaterialApp.router(
+              theme: AppTheme.lightTheme,
+              routerConfig: router,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final commentField = find.byType(TextField).first;
+        await tester.ensureVisible(commentField);
+        await tester.enterText(commentField, 'Прямой осмотр');
+        await tester.pump();
+
+        // Первая попытка: падает на удалении журнала, форма остаётся открытой,
+        // показывается предупреждение, а осмотр скрыт от фоновой отправки.
+        await tester.tap(find.text('Отправить'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(DialogStrings.send).last);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(InspectionComponentStrings.saveFailedRetry),
+          findsOneWidget,
+        );
+
+        expect(provider.scanBox.length, 1);
+        final firstScan = provider.scanBox.values.single;
+        expect(provider.isQueueKeyStaged(firstScan.key()), isTrue);
+        expect(find.byType(QRResultScreen), findsOneWidget);
+
+        // Повторное нажатие «Отправить» дораскладывает ТОТ ЖЕ пакет без
+        // нового eventId и закрывает экран.
+        await tester.tap(find.text('Отправить'));
+        await tester.pumpAndSettle();
+
+        expect(provider.scanBox.length, 1);
+        expect(provider.scanBox.values.single.eventId, firstScan.eventId);
+        expect(provider.isQueueKeyStaged(firstScan.key()), isFalse);
+        expect(find.text('scanner'), findsOneWidget);
+      },
+    );
   });
+}
+
+class _FailOnceDeleteBox implements Box<String> {
+  final Box<String> _inner;
+  bool _fail = true;
+
+  _FailOnceDeleteBox(this._inner);
+
+  @override
+  Future<void> delete(dynamic key) async {
+    if (_fail &&
+        key is String &&
+        key.startsWith(inspectionSubmissionBundlePrefix)) {
+      _fail = false;
+      throw const FileSystemException('Simulated Hive delete failure');
+    }
+    return _inner.delete(key);
+  }
+
+  @override
+  bool containsKey(dynamic key) => _inner.containsKey(key);
+
+  @override
+  String? get(dynamic key, {String? defaultValue}) =>
+      _inner.get(key, defaultValue: defaultValue);
+
+  @override
+  Iterable<dynamic> get keys => _inner.keys;
+
+  @override
+  Future<void> put(dynamic key, String value) => _inner.put(key, value);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

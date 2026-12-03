@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -73,11 +74,17 @@ void main() {
     var otherValidationError = false;
     var items = <Map<String, dynamic>>[];
     var deleted = <String>[];
+    List<List<Map<String, dynamic>>>? pagedItems;
+    Completer<void>? page2Gate;
+    Completer<void>? page2Reached;
 
     setUp(() async {
       includes.clear();
       unsupported = false;
       otherValidationError = false;
+      pagedItems = null;
+      page2Gate = null;
+      page2Reached = null;
       dir = await Directory.systemTemp.createTemp('equipment_components');
       Hive.init(dir.path);
       Hive.registerAdapter(UserAdapter(), override: true);
@@ -135,19 +142,47 @@ void main() {
                 ],
               }));
           } else {
-            req.response.write(jsonEncode({
-              'items': [
-                for (final item in items)
-                  if (params['include'] == 'components')
-                    item
-                  else
-                    {...item}..remove('components'),
-              ],
-              'deleted': [
-                for (final uuid in deleted) {'uuid': uuid},
-              ],
-              'sync_until': '2026-12-02T12:00:00Z',
-            }));
+            final pages = pagedItems;
+            if (pages != null) {
+              final cursorParam = params['cursor'];
+              final pageIndex = cursorParam == null ? 0 : int.parse(cursorParam);
+              if (pageIndex == 1) {
+                if (page2Reached != null && !page2Reached!.isCompleted) {
+                  page2Reached!.complete();
+                }
+                if (page2Gate != null) {
+                  await page2Gate!.future;
+                }
+              }
+              final pageItems = pages[pageIndex];
+              final hasNext = pageIndex + 1 < pages.length;
+              req.response.write(jsonEncode({
+                'items': [
+                  for (final item in pageItems)
+                    if (params['include'] == 'components')
+                      item
+                    else
+                      {...item}..remove('components'),
+                ],
+                'deleted': const <dynamic>[],
+                'next_cursor': hasNext ? '${pageIndex + 1}' : null,
+                'sync_until': '2026-12-02T12:00:00Z',
+              }));
+            } else {
+              req.response.write(jsonEncode({
+                'items': [
+                  for (final item in items)
+                    if (params['include'] == 'components')
+                      item
+                    else
+                      {...item}..remove('components'),
+                ],
+                'deleted': [
+                  for (final uuid in deleted) {'uuid': uuid},
+                ],
+                'sync_until': '2026-12-02T12:00:00Z',
+              }));
+            }
           }
         } else {
           req.response.write('[]');
@@ -346,6 +381,151 @@ void main() {
           generation: provider.cacheGeneration,
         );
         expect(provider.inventoryRevision.value, before);
+      },
+    );
+
+    test(
+      'полный проход обновляет структуру без clear(), удаляет исчезнувшие '
+      'карточки и при незавершённой записи сохраняет прошлый снимок',
+      () async {
+        items = [
+          _equipment('eq-1', [_part('b-1', 'Привод')]),
+          _equipment('eq-old', [_part('b-old', 'Старый блок')]),
+        ];
+        deleted = [];
+        await provider.syncInventory();
+        expect(provider.cachedEquipmentComponents('eq-1')?.single.uuid, 'b-1');
+        expect(
+          provider.cachedEquipmentComponents('eq-old')?.single.uuid,
+          'b-old',
+        );
+
+        // Имитируем остановку следующего полного прохода после
+        // markEquipmentWriteStarted() до обновления структуры: прошлый снимок
+        // не стёрт, и после холодного офлайн-старта структура доступна.
+        await provider.markEquipmentWriteStarted();
+        await Hive.close();
+        provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+        expect(provider.isEquipmentWriteIncomplete, isTrue);
+        expect(provider.cachedEquipmentComponents('eq-1')?.single.uuid, 'b-1');
+
+        // Завершённый полный проход обновляет eq-1 и удаляет исчезнувший eq-old.
+        items = [
+          _equipment('eq-1', [_part('b-2', 'Новый привод')]),
+        ];
+        await provider.syncInventory();
+        expect(provider.isEquipmentWriteIncomplete, isFalse);
+        expect(provider.cachedEquipmentComponents('eq-1')?.single.uuid, 'b-2');
+        expect(provider.cachedEquipmentComponents('eq-old'), isNull);
+      },
+    );
+
+    test(
+      'задержавшаяся вторая страница синхронизации не затирает более свежую '
+      'структуру из cacheEquipmentComponentsRaw',
+      () async {
+        page2Gate = Completer<void>();
+        page2Reached = Completer<void>();
+        pagedItems = [
+          [
+            _equipment('eq-1', [
+              _part('b-1', 'Привод'),
+              _part('n-1', 'Узел', parent: 'b-1', kind: 'node', active: true),
+            ]),
+          ],
+          [
+            _equipment('eq-2', [_part('b-2', 'Корпус')]),
+          ],
+        ];
+
+        final syncFuture = provider.syncInventory();
+        await page2Reached!.future;
+
+        // Пока грузится 2-я страница, экран ремонта получил свежую карточку
+        // eq-1, где узел n-1 уже деактивирован.
+        final freshRaw = jsonEncode([
+          _part('b-1', 'Привод'),
+          _part('n-1', 'Узел', parent: 'b-1', kind: 'node', active: false),
+        ]);
+        final reqSeq = provider.beginEquipmentStructureWindow();
+        try {
+          await provider.cacheEquipmentComponentsRaw(
+            'eq-1',
+            freshRaw,
+            generation: provider.cacheGeneration,
+            requestSeq: reqSeq,
+          );
+        } finally {
+          provider.endEquipmentStructureWindow(reqSeq);
+        }
+
+        page2Gate!.complete();
+        await syncFuture;
+
+        // У eq-1 осталась свежая структура (n-1 неактивен), а eq-2 дописался.
+        final eq1Parts = provider.cachedEquipmentComponents('eq-1')!;
+        expect(
+          eq1Parts.firstWhere((p) => p.uuid == 'n-1').isActive,
+          isFalse,
+        );
+        expect(provider.cachedEquipmentComponents('eq-2')?.single.uuid, 'b-2');
+      },
+    );
+
+    test(
+      'полный проход обновляет inventoryBox без clear(), убирает устаревшие '
+      'ключи и при незавершённой записи сохраняет справочник офлайн',
+      () async {
+        items = [
+          _equipment('eq-1', [_part('b-1', 'Привод')]),
+          _equipment('eq-old', [_part('b-old', 'Старый блок')]),
+        ];
+        deleted = [];
+        await provider.syncInventory();
+        expect(provider.inventoryBox.containsKey('eq-1'), isTrue);
+        expect(provider.inventoryBox.containsKey('eq-old'), isTrue);
+        expect(provider.hasAccountData, isTrue);
+
+        // Старый числовой ключ из прошлой версии тоже должен убираться при
+        // завершении полного прохода без промежуточной очистки бокса.
+        await provider.inventoryBox.put(
+          999,
+          const InventoryRecord(
+            id: 999,
+            uuid: 'eq-legacy',
+            name: 'Старый ключ',
+            typeModel: 'M',
+            serialNumber: 'SN',
+          ),
+        );
+
+        // Имитируем остановку полного прохода после markEquipmentWriteStarted():
+        // справочник не стёрт, и после холодного офлайн-старта eq-1 доступен.
+        await provider.markEquipmentWriteStarted();
+        await Hive.close();
+        provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+        expect(provider.isEquipmentWriteIncomplete, isTrue);
+        expect(
+          provider.inventoryRecords.any((r) => r.uuid == 'eq-1'),
+          isTrue,
+        );
+        expect(provider.hasAccountData, isTrue);
+
+        // А если справочник реально пуст при незавершённой записи, старая
+        // отметка equipment_full_sync_at не скрывает отсутствие данных.
+        await provider.inventoryBox.clear();
+        expect(provider.hasAccountData, isFalse);
+
+        // Завершённый полный проход восстанавливает eq-1 и удаляет eq-old и 999.
+        items = [
+          _equipment('eq-1', [_part('b-2', 'Новый привод')]),
+        ];
+        await provider.syncInventory();
+        expect(provider.isEquipmentWriteIncomplete, isFalse);
+        expect(provider.inventoryBox.keys.toList(), ['eq-1']);
+        expect(provider.hasAccountData, isTrue);
       },
     );
   });

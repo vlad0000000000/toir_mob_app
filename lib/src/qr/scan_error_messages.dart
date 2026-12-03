@@ -255,6 +255,12 @@ const String _inspectionAlreadyClosed = 'Закрытый осмотр нель�
 /// И повтор создания осмотра по чужому оборудованию
 /// ([_replayEquipmentHidden]): сервер узнал ключ — осмотр создан, отказ
 /// только в том, что ответ не собрался.
+/// 410 по ключу события: осмотр когда-то приняли, но затем удалили на сервере.
+/// Повтор нужно прекратить ([isScanAlreadyDelivered]), но обещать пользователю,
+/// что фото и комментарий сейчас доступны на сервере, нельзя.
+bool isScanDeletedOnServer(Object error) =>
+    error.toString().contains(_keyResultDeleted);
+
 bool isScanAlreadyDelivered(Object error) {
   final text = error.toString();
   return text.contains(_inspectionAlreadyClosed) ||

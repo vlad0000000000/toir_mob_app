@@ -6,12 +6,18 @@ import 'dart:async';
 ///
 /// Не реентерабелен: [run] изнутри другого [run] того же замка повиснет.
 class SerialLock {
-  Future<void> _tail = Future<void>.value();
+  Future<void>? _tail;
 
   Future<T> run<T>(Future<T> Function() action) {
     final previous = _tail;
     final done = Completer<void>();
     _tail = done.future;
-    return previous.then((_) => action()).whenComplete(done.complete);
+    final future = previous == null
+        ? Future<T>.sync(action)
+        : previous.then((_) => action());
+    return future.whenComplete(() {
+      if (identical(_tail, done.future)) _tail = null;
+      done.complete();
+    });
   }
 }

@@ -46,6 +46,7 @@ import '../qr/scan_error_messages.dart';
 import '../repairs/repair_error_messages.dart';
 import 'access_session.dart';
 import 'equipment_scope.dart';
+import 'inspection_submission_journal.dart';
 import 'ppr_waiting.dart';
 import 'repair_update_queue.dart';
 import 'problem_report_photos.dart';
@@ -661,7 +662,8 @@ class DataProvider {
     final switched = scope != activeAccountScope;
     if (switched) {
       await _activateAccount(scope);
-      // Снятия отметок, отложенные, пока учётка была закрыта.
+      // Отложенные установки и снятия отметок, накопившиеся, пока учётка была закрыта.
+      await applyPendingClosedMarks();
       await applyPendingMarkReleases();
     }
     // Отметки — после переключения: оборвись процесс посередине, следующий
@@ -906,6 +908,63 @@ class DataProvider {
       }
       keysByBox[box] = keys;
     }
+    // Осмотры владельца, оставшиеся в неразложенных пакетах журнала после
+    // сбоя записи, тоже отменяем — иначе перезапуск или синхронизация вернули
+    // бы удалённый осмотр в очередь. Наработку и заявки пакета сохраняем.
+    for (final key in stringBox.keys.toList()) {
+      if (key is! String || !key.startsWith(inspectionSubmissionBundlePrefix)) {
+        continue;
+      }
+      final raw = stringBox.get(key);
+      if (raw == null) continue;
+      final bundle = InspectionSubmissionBundle.decode(raw);
+      if (bundle == null) continue;
+      final removedFromBundle = <Scan>[];
+      final remainingScans = <Scan>[];
+      for (final scan in bundle.scans) {
+        if (_ownedBy(scan, stamp)) {
+          removedFromBundle.add(scan);
+        } else {
+          remainingScans.add(scan);
+        }
+      }
+      if (removedFromBundle.isEmpty) continue;
+      for (final scan in removedFromBundle) {
+        final scanKey = scan.key();
+        removedKeys.add(scanKey);
+        _stagingQueueKeys.remove(scanKey);
+        final taskUuid = scan.taskUuid;
+        if (taskUuid != null && taskUuid.isNotEmpty) {
+          removedTaskUuids.add(taskUuid);
+        }
+      }
+      final keptTasks = {
+        for (final scan in remainingScans)
+          if (scan.taskUuid != null && scan.taskUuid!.isNotEmpty)
+            scan.taskUuid!,
+      };
+      final remainingRevisions = {
+        for (final entry in bundle.taskClosedRevisions.entries)
+          if (keptTasks.contains(entry.key)) entry.key: entry.value,
+      };
+      if (remainingScans.isEmpty &&
+          bundle.usageUpdates.isEmpty &&
+          bundle.periodicTasks.isEmpty) {
+        await stringBox.delete(key);
+      } else {
+        final updated = InspectionSubmissionBundle(
+          id: bundle.id,
+          ownerUuid: bundle.ownerUuid,
+          ownerServer: bundle.ownerServer,
+          accountScope: bundle.accountScope,
+          taskClosedRevisions: remainingRevisions,
+          usageUpdates: bundle.usageUpdates,
+          periodicTasks: bundle.periodicTasks,
+          scans: remainingScans,
+        );
+        await stringBox.put(key, updated.encode());
+      }
+    }
     // Все осмотры владельца уходят — все их задачи освобождаются.
     final missing = _missingTasks(removedTaskUuids, stamp);
     // Намерение снять отметки — **до** удаления (ревью 01.12.2026): убей
@@ -913,6 +972,9 @@ class DataProvider {
     // задачи скрытыми навсегда. Не дошло до удаления — осмотры на месте, и
     // применение снятия их увидит и отметки не тронет.
     await _recordMarkReleases(removedTaskUuids, scope, stamp.owner);
+    for (final taskUuid in removedTaskUuids) {
+      await stringBox.delete('$_closedMarkPrefix$scope|$taskUuid');
+    }
     for (final entry in keysByBox.entries) {
       if (entry.value.isNotEmpty) await entry.key.deleteAll(entry.value);
     }
@@ -984,6 +1046,71 @@ class DataProvider {
         .where((uuid) => uuid.isNotEmpty && !taskBox.containsKey(uuid))
         .toSet()
         .length;
+  }
+
+  /// Отложенные установки отметок «закрыл я» для закрытой учётки при
+  /// восстановлении прерванного пакета: `<префикс><учётка>|<задача>` →
+  /// строка с версией результата (`revision`).
+  static const String _closedMarkPrefix = 'closed_mark_v1:';
+
+  /// Применяет отложенные установки отметок «закрыл я» к открытой учётке.
+  Future<void> applyPendingClosedMarks() async {
+    final scope = activeAccountScope;
+    final prefix = '$_closedMarkPrefix$scope|';
+    final pending = <String, int>{
+      for (final key in stringBox.keys)
+        if (key is String && key.startsWith(prefix))
+          key: int.tryParse(stringBox.get(key) ?? '') ?? 0,
+    };
+    if (pending.isEmpty) return;
+    var applied = false;
+    await _commit(cacheGeneration, 'Отметки закрытия (восстановление)',
+        () async {
+      if (activeAccountScope != scope) return;
+      for (final entry in pending.entries) {
+        final taskUuid = entry.key.substring(prefix.length);
+        final rev = entry.value;
+        final current = _closedTaskUuids[taskUuid];
+        if (current == null || current < rev) {
+          await markTaskClosedLocally(taskUuid, revision: rev);
+        }
+      }
+      applied = true;
+    });
+    if (!applied) return;
+    for (final key in pending.keys) {
+      await stringBox.delete(key);
+    }
+  }
+
+  /// Дописывает отсутствующую отметку «закрыл я» для задачи [taskUuid] версии
+  /// [revision], не трогая сам осмотр в очереди. Если учётка владельца сейчас
+  /// закрыта, откладывает установку в `stringBox` до её открытия.
+  Future<void> _ensureTaskClosedMark(
+    String taskUuid,
+    int revision, {
+    required QueueStamp stamp,
+    required String? accountScope,
+  }) async {
+    if (taskUuid.isEmpty) return;
+    if (!isStaleCacheGeneration(stamp.generation)) {
+      final current = _closedTaskUuids[taskUuid];
+      final target =
+          current != null && current > revision ? current : revision;
+      final persisted = accountStateBox.get('$_closedTaskPrefix$taskUuid');
+      if (current == null ||
+          current < revision ||
+          persisted != closedMarkValue(target)) {
+        await markTaskClosedLocally(taskUuid, revision: target);
+      }
+      return;
+    }
+    if (accountScope == null || accountScope.isEmpty) return;
+    final key = '$_closedMarkPrefix$accountScope|$taskUuid';
+    final existing = int.tryParse(stringBox.get(key) ?? '');
+    if (existing == null || existing < revision) {
+      await stringBox.put(key, '$revision');
+    }
   }
 
   /// Отложенные снятия отметок «закрыл я»: `<префикс><учётка>|<задача>`,
@@ -1490,6 +1617,8 @@ class DataProvider {
     tasksSyncFailed = false;
     equipmentComponentsUnsupported = false;
     _sessionEquipmentComponentsLoaded = false;
+    _structureSeqOf.clear();
+    _equipmentEventSeqOf.clear();
     _fullResyncBases.clear();
     _memoryOnlyBases.clear();
     _sessionEtags.clear();
@@ -2012,6 +2141,12 @@ class DataProvider {
   /// создалась.
   final ValueNotifier<int> rejectedProblemReportsCount = ValueNotifier<int>(0);
 
+  /// Ревизия списка отклонённых заявок: растёт при любом изменении (включая
+  /// подтверждение доставки связанного осмотра при том же числе заявок), чтобы
+  /// открытый [RejectedProblemReportsSheet] сразу обновил подсказку.
+  final ValueNotifier<int> rejectedProblemReportsRevision =
+      ValueNotifier<int>(0);
+
   /// Отклонённые заявки — для полосы на главной и листа с причинами.
   List<PeriodicTaskRequest> get rejectedProblemReports => periodicTaskBox.values
       .where((task) => task.isRejected && isMine(task))
@@ -2019,6 +2154,7 @@ class DataProvider {
 
   void refreshRejectedProblemReportsCount() {
     rejectedProblemReportsCount.value = rejectedProblemReports.length;
+    rejectedProblemReportsRevision.value++;
   }
 
   /// Повторить одну отклонённую заявку — с листа разбора. Снимает пометку,
@@ -3030,9 +3166,16 @@ class DataProvider {
   /// [revision] — версия результата, которую закрывает осмотр: при обычном
   /// закрытии — текущая версия задачи, при доработке — `Scan.reviewRevision`.
   Future<void> markTaskClosedLocally(String uuid, {int revision = 0}) async {
-    if (uuid.isEmpty || _closedTaskUuids[uuid] == revision) return;
+    if (uuid.isEmpty) return;
+    final value = closedMarkValue(revision);
+    if (_closedTaskUuids[uuid] == revision &&
+        accountStateBox.get('$_closedTaskPrefix$uuid') == value) {
+      return;
+    }
+    // Сначала запись в Hive, потом индекс в памяти: при ошибке записи повтор
+    // не примет несохранённую отметку в памяти за уже записанную на диск.
+    await accountStateBox.put('$_closedTaskPrefix$uuid', value);
     _closedTaskUuids = {..._closedTaskUuids, uuid: revision};
-    await accountStateBox.put('$_closedTaskPrefix$uuid', closedMarkValue(revision));
   }
 
   /// Снимает отметки с задач, которых сервер больше не отдаёт.
@@ -3084,7 +3227,8 @@ class DataProvider {
   /// пропадала бы при пустом справочнике (ревью 01.12.2026).
   bool get hasAccountData =>
       inventoryBox.isNotEmpty ||
-      accountStateBox.containsKey(_equipmentFullSyncKey);
+      (accountStateBox.containsKey(_equipmentFullSyncKey) &&
+          !isEquipmentWriteIncomplete);
 
   /// Задачи учётки на телефоне загружались хотя бы раз целиком (в том числе
   /// честно пустой ответ) — отдельно от оборудования ([hasAccountData], ревью
@@ -3378,22 +3522,99 @@ class DataProvider {
     return decodeEquipmentComponents(raw);
   }
 
+  /// Номер последнего запроса/записи структуры оборудования — по нему фоновый
+  /// проход `syncInventory` и точечная загрузка `include=structure` определяют,
+  /// чей ответ свежее, чтобы задержавшаяся ранняя страница не затёрла свежую
+  /// карточку.
+  int _structureSeq = 0;
+
+  /// Оборудование → номер запроса, чья структура записана в кэш.
+  final Map<String, int> _structureSeqOf = {};
+
+  /// Начальные номера активных окон загрузки структуры (фоновый проход и
+  /// точечные запросы экрана ремонта).
+  final List<int> _structureWindowsFrom = [];
+
+  /// Открывает окно загрузки структуры оборудования до сетевого запроса.
+  /// Парный вызов — [endEquipmentStructureWindow].
+  int beginEquipmentStructureWindow() {
+    final seq = ++_structureSeq;
+    _structureWindowsFrom.add(seq);
+    return seq;
+  }
+
+  /// Закрывает окно загрузки структуры и очищает ненужные отметки свежести.
+  void endEquipmentStructureWindow(int from) {
+    _structureWindowsFrom.remove(from);
+    if (_structureWindowsFrom.isEmpty) {
+      _structureSeqOf.clear();
+      return;
+    }
+    final earliest = _structureWindowsFrom.reduce((a, b) => a < b ? a : b);
+    _structureSeqOf.removeWhere((_, seq) => seq <= earliest);
+  }
+
+  /// Заменяет в [incoming] записи, по которым за время прохода (начатого на
+  /// [requestedSeq]) уже успело прийти более свежее точечное обновление
+  /// структуры, актуальным значением из [structure].
+  Map<String, String> _mergeFresherCachedComponents(
+    Map<String, String> incoming,
+    Box<String> structure,
+    int requestedSeq,
+  ) {
+    if (_structureSeqOf.isEmpty) return incoming;
+    return {
+      for (final entry in incoming.entries)
+        entry.key: (_structureSeqOf[entry.key] ?? 0) > requestedSeq
+            ? (structure.get(entry.key) ?? entry.value)
+            : entry.value,
+    };
+  }
+
+  /// Фиксирует номер [requestedSeq] для записанных проходом карточек, если
+  /// параллельно открыто другое окно загрузки (например, более ранний запрос
+  /// `include=structure` с экрана ремонта).
+  void _recordStructureCommit(Iterable<String> uuids, int requestedSeq) {
+    if (_structureWindowsFrom.length <= 1) return;
+    for (final uuid in uuids) {
+      final current = _structureSeqOf[uuid] ?? 0;
+      if (requestedSeq > current) {
+        _structureSeqOf[uuid] = requestedSeq;
+      }
+    }
+  }
+
   /// Кладёт в кэш свежую структуру одного оборудования, полученную с сервера
   /// (например, экраном создания ремонта через `include=structure`), чтобы
   /// следующие открытия и форма осмотра сразу видели актуальное дерево.
-  Future<void> cacheEquipmentComponentsRaw(
+  ///
+  /// Возвращает `true`, если ответ принят как актуальный (либо кэш структуры
+  /// не подключён), и `false`, если за время запроса уже записали более свежую
+  /// структуру (`latest > seq`) или сменилась учётка — вызывающий экран тогда
+  /// должен перечитать актуальное дерево из кэша.
+  Future<bool> cacheEquipmentComponentsRaw(
     String equipmentUuid,
     String rawJson, {
     required int generation,
+    int? requestSeq,
   }) async {
-    if (equipmentUuid.isEmpty || equipmentComponentBox == null) return;
+    if (equipmentUuid.isEmpty || equipmentComponentBox == null) return true;
+    final seq = requestSeq ?? ++_structureSeq;
+    var accepted = false;
     await _commit(generation, 'Структура оборудования', () async {
       final structure = equipmentComponentBox;
       if (structure == null) return;
+      final latest = _structureSeqOf[equipmentUuid] ?? 0;
+      if (latest > seq) return;
+      accepted = true;
+      if (_structureWindowsFrom.isNotEmpty) {
+        _structureSeqOf[equipmentUuid] = seq;
+      }
       if (structure.get(equipmentUuid) == rawJson) return;
       await structure.put(equipmentUuid, rawJson);
       inventoryRevision.value++;
     });
+    return accepted;
   }
 
   bool get isEquipmentWriteIncomplete =>
@@ -3931,6 +4152,12 @@ class DataProvider {
     final generation = stamp?.generation ?? cacheGeneration;
     scan.ownerUuid ??= stamp == null ? _currentUserUuid : stamp.owner;
     scan.ownerServer ??= stamp?.server ?? API.baseUrl;
+    if ((scan.eventId ?? '').trim().isEmpty) {
+      scan.eventId = Scan.newEventId();
+    }
+    if ((scan.storageKey ?? '').isEmpty) {
+      scan.storageKey = Scan.storageKeyForEventId(scan.eventId!);
+    }
     final taskUuid = scan.taskUuid;
     // Задача — до записи: после `await` кэш мог смениться.
     final task = taskUuid == null || isStaleCacheGeneration(generation)
@@ -3940,7 +4167,7 @@ class DataProvider {
     // записи (ревью 01.12.2026), а не общей отметкой по задаче: общую
     // снимал сброс одного обходчика и у другого. Наработку осмотр ТО,
     // везущий её с собой, не ждёт: порядок держит [isUsageOrderBlocked].
-    if (task != null) {
+    if (scan.waitsForUsage == null && task != null) {
       scan.waitsForUsage = scan.periodicTaskUuid != null &&
           scan.periodicTaskUuid!.isNotEmpty &&
           scan.usageUpdates == null &&
@@ -3955,6 +4182,288 @@ class DataProvider {
       taskUuid,
       revision: scan.reviewRevision ?? task?.access?.reviewRevision ?? 0,
     );
+  }
+
+  /// Фиксирует владельца, сервер, постоянные ключи (`eventId`, `storageKey`)
+  /// и признак `waitsForUsage` у всего пакета отправки формы осмотра до
+  /// записи на диск, чтобы повторная раскладка после обрыва была полностью
+  /// идемпотентной.
+  InspectionSubmissionBundle prepareInspectionSubmissionBundle({
+    required List<UsageUpdate> usageUpdates,
+    required List<PeriodicTaskRequest> periodicTasks,
+    required List<Scan> scans,
+    QueueStamp? stamp,
+  }) {
+    final effectiveStamp = stamp ?? queueStamp();
+    final generation = effectiveStamp.generation;
+    final taskClosedRevisions = <String, int>{};
+    for (final usage in usageUpdates) {
+      usage.ownerUuid ??= effectiveStamp.owner;
+      usage.ownerServer ??= effectiveStamp.server;
+      usage.eventId ??= Scan.newEventId();
+    }
+    for (final task in periodicTasks) {
+      task.ownerUuid ??= effectiveStamp.owner;
+      task.ownerServer ??= effectiveStamp.server;
+    }
+    for (final scan in scans) {
+      scan.ownerUuid ??= effectiveStamp.owner;
+      scan.ownerServer ??= effectiveStamp.server;
+      if ((scan.eventId ?? '').trim().isEmpty) {
+        scan.eventId = Scan.newEventId();
+      }
+      if ((scan.storageKey ?? '').isEmpty) {
+        scan.storageKey = Scan.storageKeyForEventId(scan.eventId!);
+      }
+      final taskUuid = scan.taskUuid;
+      final task = taskUuid == null ||
+              taskUuid.isEmpty ||
+              isStaleCacheGeneration(generation)
+          ? null
+          : taskBox.get(taskUuid);
+      if (taskUuid != null && taskUuid.isNotEmpty) {
+        final rev = scan.reviewRevision ?? task?.access?.reviewRevision ?? 0;
+        final prev = taskClosedRevisions[taskUuid];
+        if (prev == null || rev > prev) {
+          taskClosedRevisions[taskUuid] = rev;
+        }
+      }
+      if (scan.waitsForUsage == null && task != null) {
+        scan.waitsForUsage = scan.periodicTaskUuid != null &&
+            scan.periodicTaskUuid!.isNotEmpty &&
+            scan.usageUpdates == null &&
+            isMaintenanceTask(task);
+      }
+    }
+    return InspectionSubmissionBundle(
+      id: Scan.newEventId(),
+      ownerUuid: effectiveStamp.owner,
+      ownerServer: effectiveStamp.server,
+      accountScope:
+          isStaleCacheGeneration(generation) ? null : activeAccountScope,
+      taskClosedRevisions: taskClosedRevisions,
+      usageUpdates: usageUpdates,
+      periodicTasks: periodicTasks,
+      scans: scans,
+    );
+  }
+
+  /// Записывает подготовленный пакет одной операцией в журнал `stringBox`
+  /// до раскладки по очередям.
+  @visibleForTesting
+  Future<void> saveInspectionSubmissionBundle(
+    InspectionSubmissionBundle bundle,
+  ) =>
+      stringBox.put(bundle.storageKey, bundle.encode());
+
+  /// Ключи записей пакета, который ещё не удалён из журнала `stringBox`
+  /// ([enqueuePreparedInspectionSubmission]): фоновая отправка пропускает их
+  /// до завершения публикации.
+  final Set<String> _stagingQueueKeys = {};
+
+  /// Идентификаторы пакетов, чья запись в [enqueuePreparedInspectionSubmission]
+  /// идёт прямо сейчас: фоновое восстановление не вклинивается в активную
+  /// запись, но дораскладывает пакеты, оставшиеся после завершившейся сбоем
+  /// попытки.
+  final Set<String> _activeStagingBundleIds = {};
+
+  static Set<String> _bundleQueueKeys(InspectionSubmissionBundle bundle) => {
+        for (final usage in bundle.usageUpdates) usage.key(),
+        for (final task in bundle.periodicTasks) task.key(),
+        for (final scan in bundle.scans) scan.key(),
+      };
+
+  /// Задерживает ли публикацию пакета ключ [key] (для тестов).
+  @visibleForTesting
+  bool isQueueKeyStaged(String key) => _stagingQueueKeys.contains(key);
+
+  /// Сохраняет и публикует уже подготовленный [bundle] с фиксированными
+  /// `eventId` и `storageKey`.
+  ///
+  /// Если запись оборвалась после сохранения журнала на диск, ключи пакета
+  /// остаются в [_stagingQueueKeys] (фон их не отправляет), а повторный вызов
+  /// с тем же [bundle] и `onlyIfMissing: true` либо проход очереди через
+  /// [recoverPendingInspectionSubmissions] дораскладывает недостающее и
+  /// открывает пакет отправке только после успешного удаления журнала.
+  Future<void> enqueuePreparedInspectionSubmission(
+    InspectionSubmissionBundle bundle, {
+    required QueueStamp stamp,
+    bool onlyIfMissing = false,
+  }) =>
+      _scanQueueLock.run(() async {
+        final stagingKeys = _bundleQueueKeys(bundle);
+        _activeStagingBundleIds.add(bundle.id);
+        _stagingQueueKeys.addAll(stagingKeys);
+        var journalSaved = stringBox.containsKey(bundle.storageKey);
+        var published = false;
+        try {
+          if (!journalSaved) {
+            await saveInspectionSubmissionBundle(bundle);
+            journalSaved = true;
+          }
+          await _applyInspectionSubmissionBundle(
+            bundle,
+            stamp: stamp,
+            onlyIfMissing: onlyIfMissing,
+          );
+          await stringBox.delete(bundle.storageKey);
+          published = true;
+        } finally {
+          _activeStagingBundleIds.remove(bundle.id);
+          if (published || !journalSaved) {
+            _stagingQueueKeys.removeAll(stagingKeys);
+          }
+        }
+      });
+
+  /// Сохраняет пакет формы осмотра через персистентный журнал: сначала одной
+  /// записью фиксируется весь пакет с постоянными ключами, затем он
+  /// раскладывается по очередям наработки, заявок и осмотров (удерживая ключи
+  /// в [_stagingQueueKeys], чтобы фон не подхватил половину пакета), и только
+  /// после удаления записи журнала записи становятся доступны отправке. При
+  /// остановке процесса посреди раскладки [recoverPendingInspectionSubmissions]
+  /// доложит только недостающие части на старте, не затирая уже обработанные.
+  Future<void> enqueueInspectionSubmission({
+    required List<UsageUpdate> usageUpdates,
+    required List<PeriodicTaskRequest> periodicTasks,
+    required List<Scan> scans,
+    QueueStamp? stamp,
+  }) async {
+    final effectiveStamp = stamp ?? queueStamp();
+    final bundle = prepareInspectionSubmissionBundle(
+      usageUpdates: usageUpdates,
+      periodicTasks: periodicTasks,
+      scans: scans,
+      stamp: effectiveStamp,
+    );
+    await enqueuePreparedInspectionSubmission(bundle, stamp: effectiveStamp);
+  }
+
+  Future<void> _applyInspectionSubmissionBundle(
+    InspectionSubmissionBundle bundle, {
+    required QueueStamp stamp,
+    required bool onlyIfMissing,
+  }) async {
+    for (final usage in bundle.usageUpdates) {
+      final key = usage.key();
+      if (onlyIfMissing &&
+          (scanUsageBox.containsKey(key) ||
+              scanUsagePendingBox.containsKey(key))) {
+        continue;
+      }
+      await addUsageScan(usage, stamp: stamp);
+    }
+    for (final task in bundle.periodicTasks) {
+      final key = task.key();
+      if (onlyIfMissing &&
+          (periodicTaskBox.containsKey(key) ||
+              periodicTaskPendingBox.containsKey(key))) {
+        continue;
+      }
+      await addPeriodicTask(task, stamp: stamp);
+    }
+    for (final scan in bundle.scans) {
+      final key = scan.key();
+      final taskUuid = scan.taskUuid;
+      final hasTask = taskUuid != null && taskUuid.isNotEmpty;
+      final revision = hasTask
+          ? (bundle.taskClosedRevisions[taskUuid] ??
+              scan.reviewRevision ??
+              (isStaleCacheGeneration(stamp.generation)
+                  ? 0
+                  : taskBox.get(taskUuid)?.access?.reviewRevision ?? 0))
+          : 0;
+      final alreadyQueued =
+          scanBox.containsKey(key) || scanPendingBox.containsKey(key);
+      if (onlyIfMissing && alreadyQueued) {
+        // Осмотр не перезаписываем (сохраняем его отказ/статус), но отдельно
+        // дописываем отсутствующую отметку «закрыл я», если обрыв случился
+        // между `scanBox.put` и `markTaskClosedLocally`.
+        if (hasTask) {
+          await _ensureTaskClosedMark(
+            taskUuid,
+            revision,
+            stamp: stamp,
+            accountScope: bundle.accountScope,
+          );
+        }
+        continue;
+      }
+      await addScan(scan, stamp: stamp);
+      if (hasTask) {
+        await _ensureTaskClosedMark(
+          taskUuid,
+          revision,
+          stamp: stamp,
+          accountScope: bundle.accountScope,
+        );
+      }
+    }
+  }
+
+  /// Дораскладывает пакеты отправки формы осмотра, прерванные остановкой
+  /// приложения посреди записи ([enqueueInspectionSubmission]).
+  ///
+  /// Выполняется на старте до `assignQueueOwners()` и уборки фото, чтобы
+  /// недостающие осмотры/заявки/наработка успели лечь в свои очереди, а их
+  /// снимки не попали под удаление как осиротевшие. Уже существующие в
+  /// основном или pending-боксе записи не перезаписываются, чтобы не затереть
+  /// более свежее состояние очереди (например, сохранённую причину отказа),
+  /// но отсутствующая отметка «закрыл я» для закрытой задачи дописывается.
+  Future<int> recoverPendingInspectionSubmissions() async {
+    final keys = [
+      for (final key in stringBox.keys)
+        if (key is String && key.startsWith(inspectionSubmissionBundlePrefix))
+          key,
+    ];
+    if (keys.isEmpty) return 0;
+    var recovered = 0;
+    for (final key in keys) {
+      final done = await _scanQueueLock.run(() async {
+        final raw = stringBox.get(key);
+        if (raw == null) return false;
+        final bundle = InspectionSubmissionBundle.decode(raw);
+        if (bundle == null) {
+          _dataLog.warning('Повреждённый пакет отправки $key удалён из журнала');
+          await stringBox.delete(key);
+          return false;
+        }
+        if (_activeStagingBundleIds.contains(bundle.id)) return false;
+        final sameOwner = bundle.ownerUuid == _currentUserUuid &&
+            (bundle.ownerServer == null ||
+                isSameServer(
+                    stored: bundle.ownerServer!, current: API.baseUrl));
+        final stamp = (
+          owner: bundle.ownerUuid,
+          server: bundle.ownerServer ?? API.baseUrl,
+          // Локальные отметки задач текущей учётки ставим только если пакет
+          // принадлежит ей же; иначе `-1` отложит отметку до открытия учётки
+          // владельца и не тронет кэш другого обходчика.
+          generation: sameOwner ? cacheGeneration : -1,
+        );
+        await _applyInspectionSubmissionBundle(
+          bundle,
+          stamp: stamp,
+          onlyIfMissing: true,
+        );
+        await stringBox.delete(key);
+        _stagingQueueKeys.removeAll(_bundleQueueKeys(bundle));
+        return true;
+      });
+      if (done) recovered++;
+    }
+    return recovered;
+  }
+
+  /// Мягкая дораскладка пакетов, оставшихся в журнале после временной ошибки
+  /// записи, в начале проходов очереди/ручной синхронизации: временный сбой
+  /// Hive логируется и оставляет пакет в staging без падения прохода.
+  Future<void> recoverPendingInspectionSubmissionsSafely() async {
+    try {
+      await recoverPendingInspectionSubmissions();
+    } catch (e) {
+      _dataLog.warning('Не удалось дораскладать пакет из журнала: $e');
+    }
   }
 
   /// Задача ТО — та, закрытие которой сервер пересчитывает от счётчика.

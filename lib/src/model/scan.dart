@@ -71,15 +71,15 @@ class Scan implements QueueOwned {
   /// Постоянный идентификатор события — уходит в `Idempotency-Key` при
   /// создании осмотра (POST).
   ///
-  /// Не [key]: тот не включает время, и два разных осмотра с одинаковым
-  /// содержимым (тот же комментарий по тому же оборудованию назавтра) дают
-  /// один ключ — сервер склеил бы их в одно событие. Этот считается один раз
-  /// при создании и больше не меняется, поэтому повтор после потерянного
-  /// ответа сервер узнаёт, а новый осмотр — нет.
+  /// Не старый хеш содержимого: тот не включает время и компонент, и два
+  /// разных осмотра с одинаковым комментарием по тому же оборудованию дают
+  /// один ключ. Этот считается один раз при создании и больше не меняется,
+  /// поэтому повтор после потерянного ответа сервер узнаёт, а новый осмотр —
+  /// нет.
   ///
   /// `null` у записей, поставленных в очередь до его появления: они уходят
-  /// без заголовка, как раньше. В [key] и [toJson] не входит.
-  final String? eventId;
+  /// без заголовка, как раньше. В [toJson] не входит.
+  String? eventId;
 
   /// Ключи записей наработки ([UsageUpdate.key]), без которых этот осмотр
   /// отправлять нельзя.
@@ -182,6 +182,19 @@ class Scan implements QueueOwned {
   /// сервер отвечает `409 inactive_component`. В [key] не входит.
   final bool resetComponent;
 
+  /// Неизменяемый ключ записи в Hive (`event:<eventId>`) для новых осмотров.
+  ///
+  /// Исключает коллизии двух офлайн-осмотров с одинаковым текстом по разным
+  /// компонентам одного станка (или повторных прямых осмотров): раньше оба
+  /// давали один `_digest` и второй молча перезаписывал первый. У записей
+  /// прошлых версий `null` — для них [key] продолжает возвращать прежний
+  /// `_digest`, чтобы их не теряли `delete`, `_rekeyQueues` и отметки
+  /// «в полёте». В [toJson] не входит.
+  String? storageKey;
+
+  /// Ключ в Hive, построенный по [eventId] нового осмотра.
+  static String storageKeyForEventId(String eventId) => 'event:$eventId';
+
   /// Повторная сдача возвращённого результата ([reviewRevision]).
   bool get isRework => reviewRevision != null;
 
@@ -244,14 +257,19 @@ class Scan implements QueueOwned {
       componentUuid: componentUuid,
       componentPath: componentPath,
       resetComponent: resetComponent,
+      storageKey: storageKey,
     );
   }
 
-  /// Ключ записи в боксе. Владелец — в ключе, иначе одинаковый осмотр другого
-  /// обходчика лёг бы на место этого (п. 1.5 отчёта). Только если задан: у
-  /// записей без владельца ключ прежний, их переносит
-  /// `DataProvider.assignQueueOwners`.
-  String key() => _digest(withOwner: true);
+  /// Ключ записи в боксе. Для новых осмотров — неизменяемый [storageKey] на
+  /// основе [eventId]; для записей прошлых версий без него — прежний хеш с
+  /// владельцем и сервером (чтобы перенос и удаление старых записей не
+  /// ломались после обновления).
+  String key() {
+    final explicit = storageKey;
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+    return _digest(withOwner: true);
+  }
 
   /// Копия с другими ссылками на наработку — для переноса ключей очереди
   /// (`DataProvider._relinkUsageKeys`). Остальное — как есть, ключ тот же.
@@ -283,6 +301,7 @@ class Scan implements QueueOwned {
         componentUuid: componentUuid,
         componentPath: componentPath,
         resetComponent: resetComponent,
+        storageKey: storageKey,
       );
 
   /// Копия с компонентом [uuid] (путь [path]); `null` — без компонента.
@@ -326,6 +345,7 @@ class Scan implements QueueOwned {
         componentUuid: uuid,
         componentPath: path,
         resetComponent: uuid == null && resetComponent,
+        storageKey: storageKey,
       );
 
   /// Копия с ключом события [id] — для записи прошлой версии без [eventId]
@@ -360,6 +380,7 @@ class Scan implements QueueOwned {
         componentUuid: componentUuid,
         componentPath: componentPath,
         resetComponent: resetComponent,
+        storageKey: storageKey,
       );
 
   /// Ключ, под которым запись лежала до привязки очередей к аккаунту, — без
@@ -424,7 +445,8 @@ class Scan implements QueueOwned {
       this.waitsForUsage,
       this.componentUuid,
       this.componentPath,
-      this.resetComponent = false});
+      this.resetComponent = false,
+      this.storageKey});
 
   Map<String, dynamic> toJson() {
     var result = <String, dynamic>{
@@ -579,6 +601,12 @@ class ScanAdapter extends TypeAdapter<Scan> {
     } catch (_) {
       resetComponent = false; // записи до явного сброса компонента на доработке
     }
+    String? storageKey;
+    try {
+      storageKey = reader.read() as String?;
+    } catch (_) {
+      storageKey = null; // записи до неизменяемого ключа на основе eventId
+    }
     return Scan(
       files: files,
       periodicTaskUuid: periodicTaskUuid,
@@ -607,6 +635,7 @@ class ScanAdapter extends TypeAdapter<Scan> {
       componentUuid: componentUuid,
       componentPath: componentPath,
       resetComponent: resetComponent,
+      storageKey: storageKey,
     );
   }
 
@@ -640,5 +669,6 @@ class ScanAdapter extends TypeAdapter<Scan> {
     writer.write(obj.componentUuid);
     writer.write(obj.componentPath);
     writer.write(obj.resetComponent);
+    writer.write(obj.storageKey);
   }
 }

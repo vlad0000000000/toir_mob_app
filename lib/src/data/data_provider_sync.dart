@@ -36,6 +36,7 @@ extension DataProviderSync on DataProvider {
       // какие события свежее ответа ([DataProvider._withFresherEquipmentEvent]).
       // Тоже один раз на весь проход; закрывается в `finally` ниже.
       final fromSeq = beginInventoryEventWindow();
+      final structureSeq = beginEquipmentStructureWindow();
       try {
         final cursor = getEquipmentCursor();
         if (cursor != null &&
@@ -43,11 +44,17 @@ extension DataProviderSync on DataProvider {
             !isEquipmentWriteIncomplete &&
             !isEquipmentFullResyncDue &&
             !equipmentComponentsMissing) {
-          await _syncInventoryIncremental(cursor, generation, fromSeq);
+          await _syncInventoryIncremental(
+            cursor,
+            generation,
+            fromSeq,
+            structureSeq,
+          );
         } else {
-          await _syncInventoryFull(generation, fromSeq);
+          await _syncInventoryFull(generation, fromSeq, structureSeq);
         }
       } finally {
+        endEquipmentStructureWindow(structureSeq);
         endInventoryEventWindow(fromSeq);
       }
       await _loadArchivedEquipmentIfNeeded(generation);
@@ -101,7 +108,11 @@ extension DataProviderSync on DataProvider {
   ///
   /// [requestedSeq] — номер событий оборудования на начало прохода, см.
   /// [syncInventory].
-  Future<void> _syncInventoryFull(int generation, int requestedSeq) async {
+  Future<void> _syncInventoryFull(
+    int generation,
+    int requestedSeq,
+    int requestedStructureSeq,
+  ) async {
     final loaded = await _loadEquipmentWindow(
       since: DateTime.utc(1970),
       fullPass: true,
@@ -114,23 +125,44 @@ extension DataProviderSync on DataProvider {
     // (см. [DataProvider.cacheGeneration]). Данные, курсор и отметки — одной
     // фиксацией: смена аккаунта не должна вклиниться между ними.
     await _commit(generation, 'Оборудование', () async {
-      // Между clear() и putAll() бокс пуст или неполон. Флаг снаружи этой
-      // пары помечает такое состояние как незавершённое — тот же приём, что
-      // у ЗИП.
-      // До clear(): свежее событие берётся из кэша, а после очистки его там
-      // уже нет.
+      // Обновляем справочник без предварительного clear(): сначала кладём
+      // актуальные записи, затем убираем исчезнувшие и старые числовые ключи.
+      // Если процесс остановится между операциями, на холодном офлайн-старте
+      // прежний или новый справочник останется доступен, а флаг
+      // `equipment_write_in_progress` запустит повторный полный проход онлайн.
       final merged = {
         for (final record in all)
           record.uuid: _withFresherEquipmentEvent(record, requestedSeq),
       };
       await markEquipmentWriteStarted();
-      await inventoryBox.clear();
       await inventoryBox.putAll(merged);
-      // Структура — тем же проходом и той же фиксацией: целиком заново.
+      final staleInventoryKeys = [
+        for (final key in inventoryBox.keys)
+          if (!merged.containsKey(key)) key,
+      ];
+      if (staleInventoryKeys.isNotEmpty) {
+        await inventoryBox.deleteAll(staleInventoryKeys);
+      }
+      // Структура — без предварительного clear(): сначала пишем актуальные
+      // карточки (сохраняя более свежие точечные обновления), затем убираем
+      // исчезнувшие ключи. Остановка процесса посреди записи не оставит учётку
+      // без структуры при холодном старте без сети.
       final structure = equipmentComponentBox;
       if (components != null && structure != null) {
-        await structure.clear();
-        await structure.putAll(components);
+        final freshComponents = _mergeFresherCachedComponents(
+          components,
+          structure,
+          requestedStructureSeq,
+        );
+        await structure.putAll(freshComponents);
+        final staleKeys = [
+          for (final key in structure.keys)
+            if (!freshComponents.containsKey(key)) key,
+        ];
+        if (staleKeys.isNotEmpty) {
+          await structure.deleteAll(staleKeys);
+        }
+        _recordStructureCommit(freshComponents.keys, requestedStructureSeq);
         await markEquipmentComponentsLoaded();
       }
       // Снова пришедшее — уже не удалено. Списаний полный проход не сообщает:
@@ -197,6 +229,7 @@ extension DataProviderSync on DataProvider {
     DateTime cursor,
     int generation,
     int requestedSeq,
+    int requestedStructureSeq,
   ) async {
     final loaded = await _loadEquipmentWindow(
       since: cursor.subtract(DataProvider.syncOverlap),
@@ -207,7 +240,7 @@ extension DataProviderSync on DataProvider {
     // Сервер не понял инкрементальный режим — откатываемся на полный
     // проход, чтобы не принять «всё подряд» за список изменений.
     if (window.syncUntil == null) {
-      return _syncInventoryFull(generation, requestedSeq);
+      return _syncInventoryFull(generation, requestedSeq, requestedStructureSeq);
     }
     final changed = window.items;
     final deleted = window.deleted;
@@ -224,12 +257,26 @@ extension DataProviderSync on DataProvider {
       if (deleted.isNotEmpty) await inventoryBox.deleteAll(deleted);
       // Карточка пришла — её структура целиком новая (правка структуры
       // двигает `equipment.updated_at`); удалена — структура тоже.
+      // Более свежие точечные обновления, пришедшие за время прохода, не
+      // затираем устаревшим ответом страницы.
       final structure = equipmentComponentBox;
       if (structure != null) {
         if (components != null && components.isNotEmpty) {
-          await structure.putAll(components);
+          final freshComponents = _mergeFresherCachedComponents(
+            components,
+            structure,
+            requestedStructureSeq,
+          );
+          await structure.putAll(freshComponents);
+          _recordStructureCommit(freshComponents.keys, requestedStructureSeq);
         }
-        if (deleted.isNotEmpty) await structure.deleteAll(deleted);
+        if (deleted.isNotEmpty) {
+          final removable = [
+            for (final uuid in deleted)
+              if ((_structureSeqOf[uuid] ?? 0) <= requestedStructureSeq) uuid,
+          ];
+          if (removable.isNotEmpty) await structure.deleteAll(removable);
+        }
       }
       // `deleted` — подтверждение удаления: взятые задачи такого
       // оборудования остаются видны ([isTaskEquipmentShown]).

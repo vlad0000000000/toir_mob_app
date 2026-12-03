@@ -205,4 +205,64 @@ void main() {
       expect(tester.getBottomLeft(close).dy, lessThanOrEqualTo(size.height));
     });
   }
+
+  testWidgets(
+    'если доставка осмотра не подтверждена, лист и диалог удаления не обещают, '
+    'что комментарий и фото уже на сервере',
+    (tester) async {
+      final unconfirmed = _request('Отключённый узел')
+          .withRejection(InspectionComponentStrings.inactive);
+      await openSheet(tester, [unconfirmed]);
+
+      expect(find.text(ProblemReportStrings.sheetHintUnconfirmed),
+          findsOneWidget);
+      expect(find.text(ProblemReportStrings.sheetHint), findsNothing);
+
+      await tester.tap(find.text(ProblemReportStrings.delete));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(
+          ProblemReportStrings.deleteBodyUnconfirmed(
+            ProblemReportStrings.unknownEquipment,
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text(
+          ProblemReportStrings.deleteBody(
+            ProblemReportStrings.unknownEquipment,
+          ),
+        ),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'при подтверждённой доставке связанного осмотра диалог удаления '
+    'сообщает, что осмотр уже на сервере',
+    (tester) async {
+      final confirmed = _request('Доставленный осмотр')
+          .withRejection(ProblemReportStrings.rejectedNotFound)
+          .withLinkedScanDelivered();
+      await openSheet(tester, [confirmed]);
+
+      expect(find.text(ProblemReportStrings.sheetHint), findsOneWidget);
+      expect(find.text(ProblemReportStrings.sheetHintUnconfirmed), findsNothing);
+
+      await tester.tap(find.text(ProblemReportStrings.delete));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(
+          ProblemReportStrings.deleteBody(
+            ProblemReportStrings.unknownEquipment,
+          ),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
 }

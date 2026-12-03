@@ -54,6 +54,16 @@ class PeriodicTaskRequest implements QueueOwned {
   /// Путь компонента [componentUuid] для показа.
   final String? componentPath;
 
+  /// `eventId` осмотра «Другое», созданного вместе с этой заявкой. Нужен,
+  /// чтобы после подтверждённой доставки осмотра отметить [linkedScanDelivered]
+  /// и не обещать обходчику в диалоге удаления, что комментарий и фото уже
+  /// на сервере, если осмотр на самом деле был отклонён или удалён из очереди.
+  final String? linkedScanEventId;
+
+  /// Связанный осмотр «Другое» гарантированно принят сервером (успешный
+  /// `sendScan` либо `isScanAlreadyDelivered`).
+  final bool linkedScanDelivered;
+
   bool get isRejected => rejectedReason != null;
 
   /// Ключ создания задачи. Сервер сверяет с ним и само тело запроса, поэтому
@@ -119,6 +129,8 @@ class PeriodicTaskRequest implements QueueOwned {
     this.ownerServer,
     this.componentUuid,
     this.componentPath,
+    this.linkedScanEventId,
+    this.linkedScanDelivered = false,
   });
 
   /// Та же заявка, уже созданная на сервере под [uuid].
@@ -139,6 +151,8 @@ class PeriodicTaskRequest implements QueueOwned {
         ownerServer: ownerServer,
         componentUuid: componentUuid,
         componentPath: componentPath,
+        linkedScanEventId: linkedScanEventId,
+        linkedScanDelivered: linkedScanDelivered,
       );
 
   /// Та же заявка с пометкой отказа [reason]; `null` — пометка снята.
@@ -159,6 +173,30 @@ class PeriodicTaskRequest implements QueueOwned {
         ownerServer: ownerServer,
         componentUuid: componentUuid,
         componentPath: componentPath,
+        linkedScanEventId: linkedScanEventId,
+        linkedScanDelivered: linkedScanDelivered,
+      );
+
+  /// Та же заявка с подтверждённой доставкой связанного осмотра «Другое».
+  PeriodicTaskRequest withLinkedScanDelivered() => PeriodicTaskRequest(
+        equipmentUuid: equipmentUuid,
+        node: node,
+        title: title,
+        description: description,
+        periodicityRule: periodicityRule,
+        customRoleIds: customRoleIds,
+        nextDueAt: nextDueAt,
+        params: params,
+        photos: photos,
+        eventId: eventId,
+        serverUuid: serverUuid,
+        rejectedReason: rejectedReason,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        linkedScanEventId: linkedScanEventId,
+        linkedScanDelivered: true,
       );
 
   /// Та же заявка без компонента — на всё оборудование: компонент отключили
@@ -180,6 +218,8 @@ class PeriodicTaskRequest implements QueueOwned {
         serverUuid: serverUuid,
         ownerUuid: ownerUuid,
         ownerServer: ownerServer,
+        linkedScanEventId: linkedScanEventId,
+        linkedScanDelivered: linkedScanDelivered,
       );
 
   // "equipment_uuid": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
@@ -237,6 +277,10 @@ class PeriodicTaskRequestAdapter extends TypeAdapter<PeriodicTaskRequest> {
           reader.availableBytes > 0 ? reader.read() as String? : null,
       componentPath:
           reader.availableBytes > 0 ? reader.read() as String? : null,
+      linkedScanEventId:
+          reader.availableBytes > 0 ? reader.read() as String? : null,
+      linkedScanDelivered:
+          reader.availableBytes > 0 ? reader.read() == true : false,
     );
   }
 
@@ -258,5 +302,7 @@ class PeriodicTaskRequestAdapter extends TypeAdapter<PeriodicTaskRequest> {
     writer.write(obj.ownerServer);
     writer.write(obj.componentUuid);
     writer.write(obj.componentPath);
+    writer.write(obj.linkedScanEventId);
+    writer.write(obj.linkedScanDelivered);
   }
 }

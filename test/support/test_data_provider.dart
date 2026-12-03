@@ -26,7 +26,11 @@ const String testServer = 'http://test.local:8000';
 /// Настоящий `DataProvider` на боксах во временном каталоге (`Hive.init` —
 /// за тестом). Адаптеры регистрирует тест: нужны только тем боксам, в
 /// которые он сам пишет, — остальные пусты и ничего не читают.
-Future<DataProvider> testDataProvider() async {
+Future<DataProvider> testDataProvider({
+  Box<String>? stringBox,
+  Box<String>? accountStateBox,
+  String? activeAccountScope,
+}) async {
   // Записи очередей привязаны к серверу (`API.baseUrl` из `.env`), а `.env`
   // в тестах не читается — подставляем адрес тестового сервера.
   if (!dotenv.isInitialized) {
@@ -44,8 +48,8 @@ Future<DataProvider> testDataProvider() async {
     sessionBox: await open<Session>('sessions'),
     usageUnitBox: await open<UsageUnit>('usage_units'),
     typicalProblemBox: await open<TypicalProblem>('typical_problems'),
-    stringBox: await open<String>('strings'),
-    accountStateBox: await open<String>('account_state'),
+    stringBox: stringBox ?? await open<String>('strings'),
+    accountStateBox: accountStateBox ?? await open<String>('account_state'),
     equipmentComponentBox: await open<String>('equipment_components'),
     periodicityRuleBox: await open<PeriodicityRule>('periodicity_rules'),
     taskBox: await open<Task>('tasks'),
@@ -60,6 +64,7 @@ Future<DataProvider> testDataProvider() async {
     periodicTaskBox: await open<PeriodicTaskRequest>('periodic_tasks'),
     periodicTaskPendingBox:
         await open<PeriodicTaskRequest>('pending_periodic_tasks'),
+    activeAccountScope: activeAccountScope,
   );
 }
 
