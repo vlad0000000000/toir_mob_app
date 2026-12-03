@@ -1663,7 +1663,7 @@ class _PhotoStripState extends State<_PhotoStrip> {
         source: ImageSource.camera,
         maxWidth: 1024,
         maxHeight: 1024,
-        imageQuality: 100,
+        imageQuality: 80,
       );
       if (image == null) return;
       final bytes = await image.readAsBytes();

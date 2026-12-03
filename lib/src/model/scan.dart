@@ -348,6 +348,40 @@ class Scan implements QueueOwned {
         storageKey: storageKey,
       );
 
+  /// Копия без встроенного поля `usageUpdates`: используется на экране
+  /// конфликта, когда сервер отклонил показание наработки, чтобы отправить сам
+  /// осмотр (фото, комментарий, закрытие задачи, расход ЗИП) без потери работы.
+  Scan withoutUsageUpdates() => Scan(
+        files: files,
+        periodicTaskUuid: periodicTaskUuid,
+        equipmentUuid: equipmentUuid,
+        resultStatus: resultStatus,
+        comment: comment,
+        faultUuid: faultUuid,
+        isOtherFault: isOtherFault,
+        taskUuid: taskUuid,
+        priority: priority,
+        createdAt: createdAt,
+        closedAt: closedAt,
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+        lastError: lastError,
+        lastShortages: lastShortages,
+        eventId: eventId,
+        usageKeys: usageKeys,
+        usageUpdates: null,
+        reviewRevision: reviewRevision,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        taskTitle: taskTitle,
+        equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        resetComponent: resetComponent,
+        storageKey: storageKey,
+      );
+
   /// Копия с ключом события [id] — для записи прошлой версии без [eventId]
   /// перед первой отправкой (ревью 01.12.2026): иначе повтор после
   /// потерянного ответа создал бы второй осмотр. Остальное — как есть, ключ

@@ -103,6 +103,7 @@ class SyncReport {
             title: DialogStrings.syncProblemReportsRejectedTitle,
             body: reason,
             rejected: true,
+            opensProblemReports: true,
           ),
         if (repairsRejected)
           const SyncTrouble(
@@ -151,6 +152,9 @@ class SyncTrouble {
   /// Разбирается через экран/лист отклонённых осмотров или наработки.
   final bool opensScans;
 
+  /// Разбирается через лист отклонённых заявок «Проблема».
+  final bool opensProblemReports;
+
   /// Лечится обновлением — окно предлагает открыть RuStore.
   final bool opensStore;
 
@@ -164,6 +168,7 @@ class SyncTrouble {
     this.rejected = false,
     this.opensRepairs = false,
     this.opensScans = false,
+    this.opensProblemReports = false,
     this.opensStore = false,
     this.isWorkBlocked = false,
   });

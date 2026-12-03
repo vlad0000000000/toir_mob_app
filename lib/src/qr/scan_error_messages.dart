@@ -353,3 +353,29 @@ const Map<String, String> _translations = {
           'администратору.',
   'File exceeds 10 MB': 'Фото больше 10 МБ — переснимите его.',
 };
+
+const List<String> _usageRefusalMarkers = [
+  'Cannot decrease current_value',
+  'Наработка меньше текущей',
+  'was not found for inspection equipment',
+  'Параметр наработки не найден у этого оборудования',
+  'usage_updates requires equipment',
+  'Не удалось передать наработку',
+  'usage_updates must be a JSON array',
+  'no more than 2 decimal places',
+  'Наработка указана точнее сотых',
+  'A closed inspection cannot accept new usage_updates',
+  'Задача уже закрыта — добавить к ней наработку нельзя',
+];
+
+/// Отказ связан именно с полем наработки (`usage_updates`) внутри осмотра:
+/// сам осмотр (фото, комментарий, закрытие задачи, расход ЗИП) можно отправить
+/// без наработки.
+bool isUsageRefusalReason(String? stored) {
+  final text = (stored ?? '').trim();
+  if (text.isEmpty) return false;
+  final translated = scanStoredReason(text);
+  return _usageRefusalMarkers.any(
+    (marker) => text.contains(marker) || translated.contains(marker),
+  );
+}

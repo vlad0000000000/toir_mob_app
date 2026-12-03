@@ -909,6 +909,31 @@ class DataProvider {
   /// без двойного подсчёта в момент перекладки между боксами.
   int get myQueuedScansCount => _countUniqueMine(scanBox, scanPendingBox);
 
+  /// Осмотры вошедшего обходчика, оставшиеся в неразложенном журнале пакетов
+  /// (`inspectionSubmissionBundlePrefix`), которых ещё нет в `scanBox`/`scanPendingBox`.
+  int get myStagedScansCount {
+    final stamp = queueStamp();
+    final staged = <String>{};
+    for (final key in stringBox.keys) {
+      if (key is! String || !key.startsWith(inspectionSubmissionBundlePrefix)) {
+        continue;
+      }
+      final raw = stringBox.get(key);
+      if (raw == null) continue;
+      final bundle = InspectionSubmissionBundle.decode(raw);
+      if (bundle == null) continue;
+      for (final scan in bundle.scans) {
+        if (!_ownedBy(scan, stamp)) continue;
+        final scanKey = scan.key();
+        if (!scanBox.containsKey(scanKey) &&
+            !scanPendingBox.containsKey(scanKey)) {
+          staged.add(scanKey);
+        }
+      }
+    }
+    return staged.length;
+  }
+
   /// Осмотры вошедшего обходчика, ожидающие повтора в `scanPendingBox`.
   int get myInFlightScansCount => countMine(scanPendingBox.values);
 
@@ -1036,11 +1061,11 @@ class DataProvider {
     return missing;
   }
 
-  /// Осмотр принадлежит владельцу и серверу, закреплённым в [stamp].
-  static bool _ownedBy(Scan scan, QueueStamp stamp) => isQueueOwner(
-        scan.ownerUuid,
+  /// Запись очереди принадлежит владельцу и серверу, закреплённым в [stamp].
+  static bool _ownedBy(QueueOwned item, QueueStamp stamp) => isQueueOwner(
+        item.ownerUuid,
         stamp.owner,
-        ownerServer: scan.ownerServer,
+        ownerServer: item.ownerServer,
         currentServer: stamp.server,
       );
 
@@ -1852,6 +1877,9 @@ class DataProvider {
     equipmentSyncFailed = false;
     tasksSyncFailed = false;
     sparePartsSyncFailed = false;
+    repairsSyncFailed = false;
+    _usageFailureState.clear();
+    _periodicTaskFailureState.clear();
     equipmentComponentsUnsupported = false;
     _sessionEquipmentComponentsLoaded = false;
     _structureSeqOf.clear();
@@ -2410,6 +2438,7 @@ class DataProvider {
   Future<void> retryRejectedProblemReport(String key) async {
     final task = periodicTaskBox.get(key);
     if (task == null || !task.isRejected || !isMine(task)) return;
+    _periodicTaskFailureState.remove(key);
     final pending = periodicTaskPendingBox.get(key);
     if (pending != null && isMine(pending)) {
       await periodicTaskPendingBox.delete(key);
@@ -2431,6 +2460,7 @@ class DataProvider {
         !isMine(task)) {
       return;
     }
+    _periodicTaskFailureState.remove(key);
     final pending = periodicTaskPendingBox.get(key);
     if (pending != null && isMine(pending)) {
       await periodicTaskPendingBox.delete(key);
@@ -2445,6 +2475,7 @@ class DataProvider {
   Future<void> deleteRejectedProblemReport(String key) async {
     final task = periodicTaskBox.get(key);
     if (task != null && !isMine(task)) return;
+    _periodicTaskFailureState.remove(key);
     // Сначала убираем копию из pending и её таймстамп, и только затем
     // отклонённую запись из основного бокса: обрыв между шагами не вернёт
     // копию без отказа в активную очередь при холодном старте.
@@ -2464,7 +2495,8 @@ class DataProvider {
   /// тем же текстом, и пометка вернётся.
   Future<void> retryRejectedUsage(String key) async {
     final usage = scanUsageBox.get(key);
-    if (usage == null || !usage.isRejected) return;
+    if (usage == null || !usage.isRejected || !isMine(usage)) return;
+    _usageFailureState.remove(key);
     usage.lastError = null;
     await scanUsageBox.put(key, usage);
     refreshRejectedUsageCount();
@@ -2480,27 +2512,69 @@ class DataProvider {
   /// Осмотр «только наработка» ([Scan.usageKeys]) удаляется вместе с ней: он
   /// существует только ради этих показаний, и отправленный без них сообщил
   /// бы в истории значение, которое сервер отклонил.
-  Future<void> deleteRejectedUsage(String key) async {
-    final usage = scanUsageBox.get(key);
-    if (usage == null) return;
-    // Сначала осмотры, потом наработка — порядок и есть защита. Проход
-    // отправки отпускает привязанный осмотр, только когда его наработки нет
-    // ни в одном боксе, и перед переносом проверяет, что сам осмотр ещё на
-    // месте. Удали мы наработку первой, уже идущий проход в этот промежуток
-    // увидел бы «наработка принята» и отправил бы осмотр, который обходчик
-    // только что подтвердил удалить.
-    final linked = inspectionsWaitingForUsage(key);
-    for (final scan in linked) {
-      await scanBox.delete(scan.key());
-      await scanPendingBox.delete(scan.key());
-    }
-    await scanUsageBox.delete(key);
-    await scanUsagePendingBox.delete(key);
-    if (linked.isNotEmpty) {
-      refreshRejectedScansCount();
-      invalidateScanTaskCache();
-    }
-    refreshRejectedUsageCount();
+  ///
+  /// Выполняется под `_scanQueueLock` с проверкой владельца (`stamp`) и
+  /// очисткой таймстампов/отметок задач, чтобы не удалить чужую запись и не
+  /// оставить осиротевшие отметки «закрыл я».
+  Future<void> deleteRejectedUsage(String key) {
+    final stamp = queueStamp();
+    final scope = activeAccountScope;
+    return _scanQueueLock.run(() async {
+      final usage = scanUsageBox.get(key);
+      if (usage == null || !_ownedBy(usage, stamp)) return;
+      _usageFailureState.remove(key);
+      // Сначала осмотры, потом наработка — порядок и есть защита. Берём
+      // только свои осмотры: чужие не трогаем.
+      final linked = [
+        for (final scan in inspectionsWaitingForUsage(key))
+          if (_ownedBy(scan, stamp)) scan,
+      ];
+      final linkedKeys = {for (final scan in linked) scan.key()};
+      final freedTasks = <String>[];
+      final taskUuids = {
+        for (final scan in linked)
+          if ((scan.taskUuid ?? '').isNotEmpty) scan.taskUuid!,
+      };
+      for (final taskUuid in taskUuids) {
+        final otherOwn = [scanBox, scanPendingBox].any(
+          (box) => box.toMap().entries.any(
+                (entry) =>
+                    !linkedKeys.contains(entry.key.toString()) &&
+                    entry.value.taskUuid == taskUuid &&
+                    _ownedBy(entry.value, stamp),
+              ),
+        );
+        if (!otherOwn) freedTasks.add(taskUuid);
+      }
+      if (freedTasks.isNotEmpty) {
+        await _recordMarkReleases(freedTasks, scope, stamp.owner);
+      }
+      for (final scan in linked) {
+        final scanKey = scan.key();
+        final pendingCopy = scanPendingBox.get(scanKey);
+        if (pendingCopy != null && _ownedBy(pendingCopy, stamp)) {
+          await scanPendingBox.delete(scanKey);
+          await stringBox.delete('scan_pending_$scanKey');
+        }
+        await scanBox.delete(scanKey);
+      }
+      if (taskUuids.isNotEmpty) {
+        await _dropLegacyMaintenanceMarks(taskUuids);
+      }
+      final pendingUsage = scanUsagePendingBox.get(key);
+      if (pendingUsage != null && _ownedBy(pendingUsage, stamp)) {
+        await scanUsagePendingBox.delete(key);
+      }
+      await scanUsageBox.delete(key);
+      if (freedTasks.isNotEmpty) {
+        await applyPendingMarkReleases();
+      }
+      if (linked.isNotEmpty) {
+        refreshRejectedScansCount();
+        invalidateScanTaskCache();
+      }
+      refreshRejectedUsageCount();
+    });
   }
 
   /// Осмотры, которые ждут наработку [usageKey], — см. [Scan.usageKeys].
@@ -3113,7 +3187,9 @@ class DataProvider {
   PendingRepair? draftForRepair(String repairUuid) {
     if (repairUuid.isEmpty) return null;
     for (final draft in pendingRepairBox.values) {
-      if (draft.serverUuid == repairUuid && isMine(draft)) {
+      if (draft.serverUuid == repairUuid &&
+          isMine(draft) &&
+          !isSupersededDraft(draft)) {
         return draft;
       }
     }
@@ -4943,6 +5019,19 @@ class DataProvider {
   bool equipmentSyncFailed = false;
   bool tasksSyncFailed = false;
   bool sparePartsSyncFailed = false;
+  bool repairsSyncFailed = false;
+
+  /// Порог эскалации устойчивых внутренних ошибок сервера (`500` /
+  /// `FormatException` / невалидный 2xx): минимум [maxConsecutiveOutboxFailures]
+  /// неудач И не меньше [minOutboxEscalationWindow] с первой неудачи.
+  /// Временные сбои шлюза и деплоя (`502`, `503`, `504`, `408`, `429`, `409`)
+  /// сюда не попадают и никогда не переводят очередь в «отклонённые».
+  static const int maxConsecutiveOutboxFailures = 5;
+  static const Duration minOutboxEscalationWindow = Duration(minutes: 30);
+  DateTime Function() outboxClock = DateTime.now;
+  final Map<String, ({int count, DateTime firstAt})> _usageFailureState = {};
+  final Map<String, ({int count, DateTime firstAt})> _periodicTaskFailureState =
+      {};
 
   /// Оборудование по локальному `id`. `null` — его нет в справочнике.
   ///

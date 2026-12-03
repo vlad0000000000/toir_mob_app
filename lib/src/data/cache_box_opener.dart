@@ -210,6 +210,103 @@ Future<CacheBoxOpenResult<T>> openCacheBox<T>(
   }
 }
 
+/// Безопасно открывает глобальный бокс (настройки, сессии, очереди отправки),
+/// не давая повреждённому файлу уронить запуск приложения до `runApp()`.
+///
+/// Сначала открывает бокс обычным `Hive.openBox` (с `crashRecovery: true`,
+/// чтобы Hive отрезал только битый хвост и сохранил все целые записи). Если
+/// файл всё равно не читается — пытается спасти все читаемые записи поштучно
+/// через ленивое открытие и переписать файл. Пересоздаёт бокс пустым только
+/// если файл невозможно прочитать даже по ключам.
+Future<CacheBoxOpenResult<T>> openGlobalBox<T>(
+  String name, {
+  HiveInterface? hive,
+  String? path,
+}) async {
+  final store = hive ?? Hive;
+  final restoreName = _restoreNameOf(name);
+  final doneName = _restoreDoneNameOf(name);
+
+  if (!await store.boxExists(doneName, path: path) &&
+      await store.boxExists(restoreName, path: path)) {
+    await store.deleteBoxFromDisk(restoreName, path: path);
+  }
+  if (await store.boxExists(doneName, path: path)) {
+    try {
+      await _finishRestore<T>(store, name, restoreName, path);
+      debugPrint('[Hive] глобальный бокс "$name": пересборка прошлого запуска '
+          'завершена');
+      return CacheBoxOpenResult(
+        await store.openBox<T>(name, path: path),
+        repaired: true,
+      );
+    } catch (error) {
+      debugPrint('[Hive] глобальный бокс "$name": не удалось завершить '
+          'пересборку ($error)');
+      try {
+        final records = await _readRestoreCopy<T>(store, restoreName, path);
+        return CacheBoxOpenResult(
+          await _memoryBox<T>(store, name, records),
+          repaired: true,
+          inMemory: true,
+        );
+      } catch (_) {
+        await store.deleteBoxFromDisk(doneName, path: path);
+        await store.deleteBoxFromDisk(restoreName, path: path);
+      }
+    }
+  }
+
+  try {
+    final box = await store.openBox<T>(name, path: path);
+    return CacheBoxOpenResult(box);
+  } catch (error) {
+    debugPrint('[Hive] глобальный бокс "$name" не читается ($error) — '
+        'пытаемся спасти читаемые записи');
+  }
+
+  final _ReadableRecords<T> readable;
+  try {
+    readable = await _readReadableRecords<T>(
+      store,
+      name,
+      path,
+      allowTruncate: true,
+    );
+  } catch (error) {
+    debugPrint('[Hive] глобальный бокс "$name" не открывается даже ключами '
+        '($error) — пересоздаём пустым');
+    await _closeIfOpen<T>(store, name);
+    await store.deleteBoxFromDisk(name, path: path);
+    return CacheBoxOpenResult(
+      await store.openBox<T>(name, path: path),
+      recreated: true,
+    );
+  }
+
+  debugPrint('[Hive] глобальный бокс "$name": отброшено нечитаемых записей — '
+      '${readable.dropped}, сохранено — ${readable.records.length}'
+      '${readable.firstError == null ? '' : ', первая — ${readable.firstError}'}');
+
+  try {
+    await _rewrite<T>(store, name, restoreName, path, readable.records);
+    return CacheBoxOpenResult(
+      await store.openBox<T>(name, path: path),
+      droppedRecords: readable.dropped,
+      repaired: true,
+    );
+  } catch (error) {
+    debugPrint('[Hive] глобальный бокс "$name": переписать не удалось ($error) '
+        '— читаемые записи открыты в памяти');
+    return CacheBoxOpenResult(
+      await _memoryBox<T>(store, name, readable.records),
+      droppedRecords: readable.dropped,
+      repaired: true,
+      inMemory: true,
+    );
+  }
+}
+
 /// Записывает отметку полной синхронизации. `false` — не записалась: тогда
 /// файл бокса менять нельзя.
 Future<bool> _mark(Future<void> Function()? beforeRepair, String name) async {

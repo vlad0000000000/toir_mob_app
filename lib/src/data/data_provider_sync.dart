@@ -750,8 +750,10 @@ extension DataProviderSync on DataProvider {
         }
         _repairs = repairBox.values.toList();
         _refreshActiveRepairsCount();
+        repairsSyncFailed = false;
       });
     } catch (e) {
+      if (!isStaleCacheGeneration(generation)) repairsSyncFailed = true;
       _syncLog.warning('Failed sync repairs: $e');
     } finally {
       _isLoading = false;
@@ -893,8 +895,13 @@ extension DataProviderSync on DataProvider {
         // Отметку двигаем последней: оборванный проход повторит то же окно,
         // а повтор безвреден — записи кладутся по ключу.
         _repairsCursor = until;
+        repairsSyncFailed = false;
       });
+    } on SyncWindowRejected {
+      if (!isStaleCacheGeneration(generation)) _repairsCursor = null;
+      return _syncMyRepairsFull(generation, from);
     } catch (e) {
+      if (!isStaleCacheGeneration(generation)) repairsSyncFailed = true;
       _syncLog.warning('Failed sync repairs: $e');
     } finally {
       _isLoading = false;
@@ -1685,6 +1692,8 @@ extension DataProviderSync on DataProvider {
         if (equipmentSyncFailed) DialogStrings.syncDataPartEquipment,
         if (tasksSyncFailed) DialogStrings.syncDataPartTasks,
         if (sparePartsSyncFailed) DialogStrings.syncDataPartSpareParts,
+        if (repairsSyncFailed && sectionAccess.repairs)
+          DialogStrings.syncDataPartRepairs,
       ],
       workBlocked: support?.workBlocked ?? false,
       storeUri: support?.safeUpdateUri,

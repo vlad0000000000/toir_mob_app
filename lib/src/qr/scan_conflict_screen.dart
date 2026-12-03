@@ -160,6 +160,28 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     _closeIfSettled();
   }
 
+  /// Отказ из-за встроенной наработки (`usage_updates`), при том что в осмотре
+  /// есть другие данные (задача, фото, неисправность или расход ЗИП), которые
+  /// можно отправить без наработки, не теряя работу обходчика.
+  bool get _canResendWithoutUsage =>
+      (_scan.usageUpdates ?? '').isNotEmpty &&
+      isUsageRefusalReason(_scan.lastError) &&
+      ((_scan.taskUuid ?? '').isNotEmpty ||
+          (_scan.files?.isNotEmpty ?? false) ||
+          (_scan.actualConsumptions ?? '').isNotEmpty ||
+          (_scan.isOtherFault ?? false) ||
+          (_scan.faultUuid ?? '').isNotEmpty);
+
+  Future<void> _resendWithoutUsage() async {
+    if (_isBusy) return;
+    setState(() => _isBusy = true);
+    await GlobalState.dataProvider.resendScanWithoutUsage(
+      widget.scan.key(),
+    );
+    if (!mounted) return;
+    _closeIfSettled();
+  }
+
   /// Снимки осмотра. Лежат в записи строками base64 — разбираем один раз на
   /// экран, а не на каждый кадр. Битый кадр пропускаем: экран должен
   /// остаться рабочим, а отправка о нём и так скажет.
@@ -757,7 +779,10 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                                       : _isComponentRefused
                                           ? InspectionComponentStrings
                                               .refusedHint
-                                          : ScanConflictStrings.genericHint,
+                                          : _canResendWithoutUsage
+                                              ? ScanConflictStrings
+                                                  .usageRefusedHint
+                                              : ScanConflictStrings.genericHint,
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
           ],
@@ -927,6 +952,17 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                           ? InspectionComponentStrings.sendToTaskTarget
                           : InspectionComponentStrings.sendWithoutComponent,
                     ),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+              ] else if (_canResendWithoutUsage) ...[
+                SizedBox(
+                  height: 52,
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    onPressed: _isBusy ? null : _resendWithoutUsage,
+                    icon: const Icon(Icons.send_rounded),
+                    label: const Text(ScanConflictStrings.sendWithoutUsage),
                   ),
                 ),
                 const SizedBox(height: AppConstants.spacingSM),

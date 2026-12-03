@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -66,6 +65,7 @@ import 'global_state.dart';
 import 'src/app_lifecycle/app_lifecycle.dart';
 import 'src/data/access_session.dart';
 import 'src/data/account_data_store.dart';
+import 'src/data/cache_box_opener.dart';
 import 'src/data/data_provider.dart';
 import 'src/data/hive_storage_location.dart';
 import 'src/data/session_server.dart';
@@ -78,55 +78,10 @@ import 'src/login/sign_out.dart';
 import 'src/model/session.dart';
 import 'src/model/user.dart';
 
-Future<void> main() async {
-  if (kReleaseMode) {
-    // Don't log anything below warnings in production.
-    Logger.root.level = Level.WARNING;
-  }
-  Logger.root.onRecord.listen((record) {
-    debugPrint('${record.level.name}: ${record.time}: '
-        '${record.loggerName}: '
-        '${record.message}');
-  });
-  WidgetsFlutterBinding.ensureInitialized();
-  // Push/foreground-service использует dart:isolate и недоступен в Web.
-  if (!kIsWeb) {
-    FlutterForegroundTask.initCommunicationPort();
-    PushNotificationsController.instance.init();
-    await PushNotificationRouter.init();
-  }
-  SystemChrome.setPreferredOrientations([
-    DeviceOrientation.portraitUp,
-  ]);
+bool _adaptersRegistered = false;
 
-  if (!kIsWeb && (Platform.isIOS || Platform.isAndroid)) {
-    /// Prepare the google_mobile_ads plugin so that the first ad loads
-    /// faster. This can be done later or with a delay if startup
-    /// experience suffers.
-  }
-  await dotenv.load(fileName: ".env");
-  // print(dotenv.env);
-
-  // if (kIsWeb) {
-  //   js.context["APP_DESCRIPTION"] = const String.fromEnvironment("APP_DESCRIPTION");
-  //   js.context["APP_NAME"] = const String.fromEnvironment("APP_NAME");
-  //   // etc..
-  //   //Custom DOM event to signal to js the execution of the dart code
-  //   html.document.dispatchEvent(html.CustomEvent("dart_loaded"));
-  // }
-
-  PackageInfo packageInfo = await PackageInfo.fromPlatform();
-  if (kIsWeb) {
-    await Hive.initFlutter();
-  } else {
-    // Путь не зависит от версии приложения: иначе обновление открывало бы
-    // пустую базу и теряло неотправленные осмотры. Подробности и перенос
-    // данных прошлой версии — в HiveStorageLocation.
-    await Hive.initFlutter(await HiveStorageLocation.resolve(packageInfo));
-  }
-
-  // await Hive.initFlutter();
-
+void _registerHiveAdapters() {
+  if (_adaptersRegistered) return;
   Hive.registerAdapter(UserAdapter());
   Hive.registerAdapter(InventoryAdapter());
   Hive.registerAdapter(ScanAdapter());
@@ -156,61 +111,117 @@ Future<void> main() async {
   Hive.registerAdapter(ConsumptionNormAdapter());
   Hive.registerAdapter(PendingRepairAdapter());
   Hive.registerAdapter(PendingRepairUpdateAdapter());
+  _adaptersRegistered = true;
+}
 
-  // Справочники и задачи — свои у каждой учётки (решение 30.11.2026,
-  // [AccountDataStore]). Сначала общие настройки: по их отметкам видно, чьи
-  // данные открывать.
-  final stringBox = await Hive.openBox<String>('strings');
-  final accountStore = AccountDataStore.besides(stringBox);
-  // Общие справочники прошлой версии — в папку учётки, чьи они были, до
-  // открытия: обновление не должно стоить обходчику ни синхронизации, ни
-  // справочников без связи.
-  try {
-    await accountStore.migrateLegacy(
-      stringBox: stringBox,
-      serverFallback: API.baseUrl,
-      accountKeys: DataProvider.accountStateKeys,
-      accountKeyPrefixes: DataProvider.accountStateKeyPrefixes,
-    );
-  } catch (error) {
-    // Перенос не удался — стартуем на пустой папке учётки: справочники
-    // нальёт синхронизация, а запуск не должен зависеть от переноса.
-    debugPrint('[Accounts] перенос общих справочников не удался: $error');
+Future<void> main() async {
+  if (kReleaseMode) {
+    // Don't log anything below warnings in production.
+    Logger.root.level = Level.WARNING;
   }
-  final accountScope = AccountDataStore.storedScope(stringBox, API.baseUrl);
-  final account = await accountStore.open(accountScope);
+  Logger.root.onRecord.listen((record) {
+    debugPrint('${record.level.name}: ${record.time}: '
+        '${record.loggerName}: '
+        '${record.message}');
+  });
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setPreferredOrientations([
+    DeviceOrientation.portraitUp,
+  ]);
+  await _bootstrapAndRun();
+}
 
-  var dataProvider = DataProvider(
-      api: API(),
-      userBox: await Hive.openBox<User>('users'),
-      inventoryBox: account.inventory,
-      scanBox: await Hive.openBox<Scan>('scans'),
-      scanUsageBox: await Hive.openBox<UsageUpdate>('usage_scans'),
-      scanPendingBox: await Hive.openBox<Scan>('pending_scans'),
-      scanUsagePendingBox:
-          await Hive.openBox<UsageUpdate>('pending_usage_scans'),
-      sessionBox: account.sessions,
-      usageUnitBox: account.usageUnits,
-      typicalProblemBox: account.typicalProblems,
-      stringBox: stringBox,
-      accountStateBox: account.state,
-      equipmentComponentBox: account.equipmentComponents,
-      periodicityRuleBox: account.periodicityRules,
-      taskBox: account.tasks,
-      companyBox: account.company,
-      equipmentStateBox: account.equipmentStates,
-      sparePartBox: account.spareParts,
-      repairBox: account.repairs,
-      pendingRepairBox: await Hive.openBox<PendingRepair>('pending_repairs'),
-      pendingRepairUpdateBox:
-          await Hive.openBox<PendingRepairUpdate>('pending_repair_updates'),
-      consumptionNormBox: account.consumptionNorms,
-      periodicTaskBox:
-          await Hive.openBox<PeriodicTaskRequest>('periodic_tasks'),
-      periodicTaskPendingBox:
-          await Hive.openBox<PeriodicTaskRequest>('pending_periodic_tasks'),
-      activeAccountScope: accountScope,
-      accountStore: accountStore);
+Future<void> _bootstrapAndRun() async {
+  try {
+    // Push/foreground-service использует dart:isolate и недоступен в Web.
+    if (!kIsWeb) {
+      FlutterForegroundTask.initCommunicationPort();
+      PushNotificationsController.instance.init();
+      await PushNotificationRouter.init();
+    }
+
+    await dotenv.load(fileName: ".env");
+
+    PackageInfo packageInfo = await PackageInfo.fromPlatform();
+    if (kIsWeb) {
+      await Hive.initFlutter();
+    } else {
+      // Путь не зависит от версии приложения: иначе обновление открывало бы
+      // пустую базу и теряло неотправленные осмотры. Подробности и перенос
+      // данных прошлой версии — в HiveStorageLocation.
+      await Hive.initFlutter(await HiveStorageLocation.resolve(packageInfo));
+    }
+
+    _registerHiveAdapters();
+
+    // Справочники и задачи — свои у каждой учётки (решение 30.11.2026,
+    // [AccountDataStore]). Сначала общие настройки: по их отметкам видно, чьи
+    // данные открывать.
+    final stringBoxResult = await openGlobalBox<String>('strings');
+    final stringBox = stringBoxResult.box;
+    final accountStore = AccountDataStore.besides(stringBox);
+    // Общие справочники прошлой версии — в папку учётки, чьи они были, до
+    // открытия: обновление не должно стоить обходчику ни синхронизации, ни
+    // справочников без связи.
+    try {
+      await accountStore.migrateLegacy(
+        stringBox: stringBox,
+        serverFallback: API.baseUrl,
+        accountKeys: DataProvider.accountStateKeys,
+        accountKeyPrefixes: DataProvider.accountStateKeyPrefixes,
+      );
+    } catch (error) {
+      // Перенос не удался — стартуем на пустой папке учётки: справочники
+      // нальёт синхронизация, а запуск не должен зависеть от переноса.
+      debugPrint('[Accounts] перенос общих справочников не удался: $error');
+    }
+    final accountScope = AccountDataStore.storedScope(stringBox, API.baseUrl);
+    final account = await accountStore.open(accountScope);
+
+    final userBox = (await openGlobalBox<User>('users')).box;
+    final scanBox = (await openGlobalBox<Scan>('scans')).box;
+    final scanUsageBox = (await openGlobalBox<UsageUpdate>('usage_scans')).box;
+    final scanPendingBox = (await openGlobalBox<Scan>('pending_scans')).box;
+    final scanUsagePendingBox =
+        (await openGlobalBox<UsageUpdate>('pending_usage_scans')).box;
+    final pendingRepairBox =
+        (await openGlobalBox<PendingRepair>('pending_repairs')).box;
+    final pendingRepairUpdateBox =
+        (await openGlobalBox<PendingRepairUpdate>('pending_repair_updates'))
+            .box;
+    final periodicTaskBox =
+        (await openGlobalBox<PeriodicTaskRequest>('periodic_tasks')).box;
+    final periodicTaskPendingBox =
+        (await openGlobalBox<PeriodicTaskRequest>('pending_periodic_tasks'))
+            .box;
+
+    var dataProvider = DataProvider(
+        api: API(),
+        userBox: userBox,
+        inventoryBox: account.inventory,
+        scanBox: scanBox,
+        scanUsageBox: scanUsageBox,
+        scanPendingBox: scanPendingBox,
+        scanUsagePendingBox: scanUsagePendingBox,
+        sessionBox: account.sessions,
+        usageUnitBox: account.usageUnits,
+        typicalProblemBox: account.typicalProblems,
+        stringBox: stringBox,
+        accountStateBox: account.state,
+        equipmentComponentBox: account.equipmentComponents,
+        periodicityRuleBox: account.periodicityRules,
+        taskBox: account.tasks,
+        companyBox: account.company,
+        equipmentStateBox: account.equipmentStates,
+        sparePartBox: account.spareParts,
+        repairBox: account.repairs,
+        pendingRepairBox: pendingRepairBox,
+        pendingRepairUpdateBox: pendingRepairUpdateBox,
+        consumptionNormBox: account.consumptionNorms,
+        periodicTaskBox: periodicTaskBox,
+        periodicTaskPendingBox: periodicTaskPendingBox,
+        activeAccountScope: accountScope,
+        accountStore: accountStore);
 
   // Справочникам, из которых при открытии выброшены нечитаемые записи, —
   // полный проход при следующей синхронизации: дельта «что изменилось с тех
@@ -457,11 +468,21 @@ Future<void> main() async {
     });
   }
 
-  runApp(
-    MyApp(
-      dataProvider: dataProvider,
-    ),
-  );
+    // Если пользователь не вошёл или фоновые уведомления выключены, гасим
+    // оставшийся от прошлой сессии/обновления foreground-сервис при старте.
+    if (!kIsWeb && (!GlobalState.isAuthorized || !Settings.pushEnabled)) {
+      unawaited(PushNotificationsController.instance.ensureRunning());
+    }
+
+    runApp(
+      MyApp(
+        dataProvider: dataProvider,
+      ),
+    );
+  } catch (error, stackTrace) {
+    debugPrint('[Startup] критическая ошибка запуска: $error\n$stackTrace');
+    runApp(_StartupErrorApp(error: error, onRetry: _bootstrapAndRun));
+  }
 }
 
 class MyApp extends StatelessWidget {
@@ -588,10 +609,16 @@ class MyApp extends StatelessWidget {
       GoRoute(
         path: '/repair_create',
         pageBuilder: (context, state) {
+          final equipment = state.extra is InventoryRecord
+              ? state.extra as InventoryRecord
+              : null;
+          if (equipment == null) {
+            return const NoTransitionPage<void>(child: _EquipmentGone());
+          }
           return NoTransitionPage<void>(
             child: CreateRepairScreen(
               key: const Key('repair_create'),
-              equipment: state.extra as InventoryRecord,
+              equipment: equipment,
             ),
           );
         },
@@ -718,7 +745,12 @@ class MyApp extends StatelessWidget {
       GoRoute(
         path: '/qr_result',
         pageBuilder: (context, state) {
-          final machine = state.extra! as InventoryRecord;
+          final machine = state.extra is InventoryRecord
+              ? state.extra as InventoryRecord
+              : null;
+          if (machine == null) {
+            return const NoTransitionPage<void>(child: _EquipmentGone());
+          }
           return NoTransitionPage<void>(
             child: QRResultScreen(
               machine,
@@ -733,7 +765,12 @@ class MyApp extends StatelessWidget {
       GoRoute(
         path: '/qr_result_removed',
         pageBuilder: (context, state) {
-          final machine = state.extra! as InventoryRecord;
+          final machine = state.extra is InventoryRecord
+              ? state.extra as InventoryRecord
+              : null;
+          if (machine == null) {
+            return const NoTransitionPage<void>(child: _EquipmentGone());
+          }
           return NoTransitionPage<void>(
             child: QRResultScreen(
               machine,
@@ -747,7 +784,12 @@ class MyApp extends StatelessWidget {
       GoRoute(
         path: '/qr_result_demo',
         pageBuilder: (context, state) {
-          final machine = state.extra! as InventoryRecord;
+          final machine = state.extra is InventoryRecord
+              ? state.extra as InventoryRecord
+              : null;
+          if (machine == null) {
+            return const NoTransitionPage<void>(child: _EquipmentGone());
+          }
           return NoTransitionPage<void>(
             child: QRResultScreen(
               machine,
@@ -760,7 +802,12 @@ class MyApp extends StatelessWidget {
       GoRoute(
         path: '/qr_result_problems',
         pageBuilder: (context, state) {
-          final machine = state.extra! as InventoryRecord;
+          final machine = state.extra is InventoryRecord
+              ? state.extra as InventoryRecord
+              : null;
+          if (machine == null) {
+            return const NoTransitionPage<void>(child: _EquipmentGone());
+          }
           return NoTransitionPage<void>(
             child: QRResultScreen(
               machine,
@@ -904,6 +951,54 @@ class _EquipmentGone extends StatelessWidget {
         action: ElevatedButton(
           onPressed: () => GoRouter.of(context).backOr('/tasks'),
           child: const Text('К задачам'),
+        ),
+      ),
+    );
+  }
+}
+
+/// Экран-страховка при критической ошибке инициализации до `runApp()`.
+class _StartupErrorApp extends StatelessWidget {
+  final Object error;
+  final Future<void> Function() onRetry;
+
+  const _StartupErrorApp({required this.error, required this.onRetry});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      theme: ThemeData.light(useMaterial3: true),
+      home: Scaffold(
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.error_outline_rounded, size: 56),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Не удалось запустить приложение',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Проверьте свободное место на устройстве и попробуйте '
+                    'запустить снова.\n\n$error',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 20),
+                  ElevatedButton(
+                    onPressed: () => unawaited(onRetry()),
+                    child: const Text('Повторить запуск'),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );

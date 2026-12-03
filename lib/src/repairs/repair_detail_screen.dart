@@ -194,6 +194,18 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     return draft;
   }
 
+  /// Незавершённый черновик, который уже создал этот серверный ремонт
+  /// (`serverUuid == widget.repairUuid`), но ещё не доставил фото или перевод
+  /// «На рассмотрении» (в том числе после отказа сервера).
+  PendingRepair? get _linkedDraft {
+    if (_isDraft || widget.repairUuid.isEmpty) return null;
+    return GlobalState.dataProvider.draftForRepair(widget.repairUuid);
+  }
+
+  /// Активный черновик этой карточки: открытый черновик либо привязанный к
+  /// этому серверному ремонту незавершённый черновик создания.
+  PendingRepair? get _activeDraft => _draft ?? _linkedDraft;
+
   Repair? _draftRepair() {
     final draft = _draft;
     if (draft == null) return null;
@@ -312,7 +324,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   bool get _detailsPending => _isLoading && _detailsMissing;
 
   /// Черновик помечен к отправке и ждёт связи.
-  bool get _submittedDraft => _draft?.submitForReview ?? false;
+  bool get _submittedDraft => _activeDraft?.submitForReview ?? false;
 
   /// Оборудование запланированного [repair] уже «В ремонте» — по другому
   /// ремонту: сам запланированный оборудование не держит, поэтому любой
@@ -664,14 +676,21 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Проверяет локальные снимки черновика/правки перед отправкой ремонта на
   /// рассмотрение, чтобы битый или потерянный файл не попал в очередь с отказом.
   Future<String?> _validatePendingPhotosBeforeSubmit() async {
-    final draft = _draft;
-    final pending = draft == null ? _pendingUpdate : null;
-    final photoErrors = draft?.photoErrors ?? pending?.photoErrors ?? const {};
+    final draft = _activeDraft;
+    final pending = _pendingUpdate;
+    final photoErrors = <String, String>{
+      ...?draft?.photoErrors,
+      ...?pending?.photoErrors,
+    };
     if (photoErrors.isNotEmpty) {
       return 'Удалите или переснимите проблемные фото перед отправкой: '
           '${photoErrors.values.first}';
     }
-    final photoPaths = draft?.photoPaths ?? pending?.photoPaths ?? const [];
+    final photoPaths = <String>[
+      ...?draft?.photoPaths,
+      for (final path in pending?.photoPaths ?? const <String>[])
+        if (draft == null || !draft.photoPaths.contains(path)) path,
+    ];
     for (var i = 0; i < photoPaths.length; i++) {
       final read = await RepairPhotoFiles.readForUpload(photoPaths[i]);
       if (read.status == PhotoReadStatus.missing) {
@@ -1804,16 +1823,25 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           RepairPhotoView.local(path, rejectedReason: draft.photoErrors[path]),
       ];
     }
+    final linkedDraft = _linkedDraft;
     final pending = _pendingPhotos;
     final hidden = pending?.deletedPhotoUuids.toSet() ?? const <String>{};
+    final shownLocal = <String>{};
     return [
       for (final photo in _repair?.photos ?? const <RepairPhoto>[])
         if (!hidden.contains(photo.uuid)) RepairPhotoView.remote(photo),
+      for (final path in linkedDraft?.photoPaths ?? const <String>[])
+        if (shownLocal.add(path))
+          RepairPhotoView.local(
+            path,
+            rejectedReason: linkedDraft?.photoErrors[path],
+          ),
       for (final path in pending?.photoPaths ?? const <String>[])
-        RepairPhotoView.local(
-          path,
-          rejectedReason: pending?.photoErrors[path],
-        ),
+        if (shownLocal.add(path))
+          RepairPhotoView.local(
+            path,
+            rejectedReason: pending?.photoErrors[path],
+          ),
     ];
   }
 
@@ -1826,7 +1854,9 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     setState(() => _isPhotoBusy = true);
     final provider = GlobalState.dataProvider;
     try {
-      final draft = _draft;
+      final linked = _linkedDraft;
+      final draft = _draft ??
+          (linked != null && linked.photoPaths.contains(path) ? linked : null);
       if (draft != null) {
         var shouldSync = false;
         await provider.updatePendingRepair(
@@ -2233,7 +2263,9 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (!mounted) return;
     setState(() {
       _isUnsentBusy = false;
-      _repair = _draftRepair();
+      if (_isDraft) {
+        _repair = _draftRepair();
+      }
     });
   }
 
@@ -2257,7 +2289,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final provider = GlobalState.dataProvider;
     if (draft != null) {
       var targetDraftId = draft.localId;
-      if (_editable) {
+      if (_isDraft && _editable) {
         final formComment = _commentController.text.trim();
         final formConsumptions = List<RepairConsumption>.from(_consumptions);
         final formChanged = formComment != draft.comment.trim() ||
@@ -2302,17 +2334,25 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       }
       await provider.retryPendingRepair(targetDraftId);
       if (!mounted) return;
-      final left = _draft;
-      if (left == null) {
-        // Черновик уехал и стал настоящим ремонтом — на этой карточке его
-        // больше нет. В списке он уже с сервера.
-        GoRouter.of(context).backOr('/repairs');
+      if (_isDraft) {
+        final left = _draft;
+        if (left == null) {
+          // Черновик уехал и стал настоящим ремонтом — на этой карточке его
+          // больше нет. В списке он уже с сервера.
+          GoRouter.of(context).backOr('/repairs');
+          return;
+        }
+        // Об исходе повтора говорит сам блок «Не отправлено»: причина написана
+        // в плашке, а набор кнопок под ней меняется по виду отказа. Всплывающей
+        // плашки поверх этого не нужно — она повторяла тот же текст.
+        setState(() => _isUnsentBusy = false);
         return;
       }
-      // Об исходе повтора говорит сам блок «Не отправлено»: причина написана
-      // в плашке, а набор кнопок под ней меняется по виду отказа. Всплывающей
-      // плашки поверх этого не нужно — она повторяла тот же текст.
+      final delivered = _linkedDraft == null;
       setState(() => _isUnsentBusy = false);
+      if (delivered) {
+        await _load();
+      }
       return;
     }
     if (update != null && !update.photosOnly && _editable) {
@@ -2355,9 +2395,37 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       update.serverEtag != null &&
       update.serverState != null;
 
-  /// «Удалить неотправленное» у отклонённой правки: сервер её не принял, и
-  /// сама она не уйдёт (ремонт закрыли, передали, снимки после отправки на
-  /// проверку). С подтверждением — удаляются и файлы неотправленных снимков.
+  /// «Удалить черновик» / «Удалить неотправленное» прямо из карточки ремонта
+  /// (в том числе для привязанного черновика с `serverUuid != null`, который
+  /// скрыт из списка черновиков и виден только внутри карточки).
+  Future<void> _deleteDraft(PendingRepair draft) async {
+    final created = (draft.serverUuid ?? '').isNotEmpty;
+    final confirmed = await confirmRepairDelete(
+      context,
+      title: created
+          ? RepairStrings.draftDeleteCreatedTitle
+          : RepairStrings.draftDeleteTitle,
+      body: created
+          ? RepairStrings.draftDeleteCreatedBody(draft.equipmentName)
+          : RepairStrings.draftDeleteBody(draft.equipmentName),
+      note: created
+          ? RepairStrings.draftDeleteCreatedNote
+          : RepairStrings.deleteIrreversible,
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _isUnsentBusy = true);
+    await GlobalState.dataProvider.deletePendingRepair(draft.localId);
+    if (!mounted) return;
+    if (_isDraft) {
+      GoRouter.of(context).backOr('/repairs');
+      return;
+    }
+    setState(() => _isUnsentBusy = false);
+    await _load();
+  }
+
+  /// «Удалить неотправленное» у правки: сервер её не принял или она застряла
+  /// в очереди. С подтверждением — удаляются и файлы неотправленных снимков.
   Future<void> _deleteUnsentUpdate(PendingRepairUpdate update) async {
     final confirmed = await confirmRepairDelete(
       context,
@@ -2607,7 +2675,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// этой кнопки нет — и ремонт молча не уходил.
   List<Widget> _buildUnsentSection(ColorScheme cs) {
     final tt = Theme.of(context).textTheme;
-    final draft = _draft;
+    final draft = _activeDraft;
     final update = draft == null ? _pendingUpdate : null;
     if (draft == null && update == null) return const [];
     final rejected = draft?.isRejected ?? update!.isRejected;
@@ -2698,11 +2766,25 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           ),
         ),
         const SizedBox(height: AppConstants.spacingSM),
+      ] else if (draft != null) ...[
+        SizedBox(
+          width: double.infinity,
+          height: AppConstants.buttonHeight,
+          child: OutlinedButton.icon(
+            onPressed: busy ? null : () => _deleteDraft(draft),
+            icon: Icon(Icons.delete_outline_rounded, size: 20, color: cs.error),
+            label: Text(
+              (draft.serverUuid ?? '').isNotEmpty
+                  ? RepairCardStrings.deleteUnsent
+                  : RepairCardStrings.deleteDraft,
+              style: TextStyle(color: cs.error),
+            ),
+          ),
+        ),
+        const SizedBox(height: AppConstants.spacingSM),
       ]
-      // Прочие отказы правки — удалить: иначе окончательно отклонённая
-      // правка висела бы в «Не отправлено» навсегда, а окно синхронизации
-      // каждый раз писало бы «Ремонты не приняты сервером».
-      else if (update != null && rejected) ...[
+      // Удаление правки из «Не отправлено» (и отклонённой, и застрявшей).
+      else if (update != null) ...[
         SizedBox(
           width: double.infinity,
           height: AppConstants.buttonHeight,
@@ -2760,7 +2842,8 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // нет его неотправленной правки: её он должен иметь возможность
     // скопировать или удалить, а блок «Не отправлено» с причиной это даёт.
     if (_outOfScope &&
-        GlobalState.dataProvider.pendingUpdateFor(widget.repairUuid) == null) {
+        GlobalState.dataProvider.pendingUpdateFor(widget.repairUuid) == null &&
+        _linkedDraft == null) {
       return ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         children: [

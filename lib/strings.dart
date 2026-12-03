@@ -437,6 +437,7 @@ class RepairCardStrings {
   /// Удаление отклонённой правки существующего ремонта из блока «Не
   /// отправлено»: сервер её не принял, и сама она не уйдёт.
   static const String deleteUnsent = 'Удалить неотправленное';
+  static const String deleteDraft = 'Удалить черновик';
   static String deleteUnsentBody(String equipmentName) =>
       'Комментарий, расход ЗИП и снимки этой правки ремонта по оборудованию '
       '«$equipmentName» на сервер не попали и будут удалены с телефона. Сам '
@@ -1019,6 +1020,14 @@ class ScanConflictStrings {
   /// вместо перебора счётчиков. Обычно обходчику нужно ровно это.
   static const String reduceToAvailable = 'Уменьшить до остатка';
 
+  /// Отправить осмотр (фото, комментарий, закрытие задачи, расход ЗИП),
+  /// отбросив только показание наработки, которое сервер отклонил.
+  static const String sendWithoutUsage = 'Отправить без наработки';
+  static const String usageRefusedHint =
+      'Сервер не принял показание наработки. Вы можете отправить сам осмотр '
+      '(фотографии, комментарий и расход ЗИП) без наработки, а верное '
+      'показание внести позже.';
+
   static const String delete = 'Удалить осмотр';
   static const String deleteTitle = 'Удалить осмотр?';
   static const String deleteBody =
@@ -1336,6 +1345,15 @@ class DialogStrings {
       'Откройте полосу вверху главного экрана, чтобы посмотреть причину, '
       'повторить или удалить запись.';
   static const String syncResolveScans = 'Разобрать осмотры';
+  static const String syncResolveProblemReports = 'Разобрать заявки';
+  static const String resetScansTitle = 'Сбросить неотправленные осмотры?';
+  static String resetScansBody(int count) => count == 1
+      ? 'Из очереди будет удалён 1 неотправленный осмотр. Фотографии и '
+          'комментарии к нему не восстановятся.'
+      : 'Из очереди будут удалены неотправленные осмотры ($count). Фотографии '
+          'и комментарии к ним не восстановятся.';
+  static const String resetScansConfirm = 'Сбросить';
+  static const String resetScansEmpty = 'Неотправленных осмотров нет';
   /// Освободившихся задач нет в кэше: их удаляла прошлая версия при
   /// постановке осмотра в очередь (ревью 01.12.2026).
   static const String tasksReturnAfterSync =
@@ -1351,6 +1369,7 @@ class DialogStrings {
   static const String syncDataPartEquipment = 'оборудование';
   static const String syncDataPartTasks = 'задачи';
   static const String syncDataPartSpareParts = 'справочник ЗИП';
+  static const String syncDataPartRepairs = 'ремонты';
   static const String syncProblemReportsFailedTitle =
       'Не все заявки о проблеме отправлены';
 

@@ -68,6 +68,7 @@ bool isProblemReportSettled(Object error) =>
 /// фон её не трогает, а «Синхронизировать данные», смена доступа и лист на
 /// главной пробуют снова.
 bool isProblemReportRejected(Object error) {
+  if (error is FormatException) return true;
   if (error is! ServerFailureException) return false;
   final status = error.statusCode;
   if (status < 400 || status >= 500) return false;

@@ -353,6 +353,12 @@ const Map<String, String> _translations = {
   'Responsible role was not found in this company':
       'Должность не найдена в компании',
   'Repair photo not found': 'Фотография не найдена',
+  // Бэкенд `8ad882f`: 400 при отправке невалидной пачки фото ремонта (в том
+  // числе с Idempotency-Key) и 502, если ни один снимок не удалось сохранить.
+  'No valid repair photos were provided':
+      PhotoUploadRejectedException.defaultMessage,
+  'No repair photos could be saved':
+      'Не удалось сохранить фотографии на сервере. Повторим позже.',
 
   // Даты
   'Completion date cannot be earlier than start date':

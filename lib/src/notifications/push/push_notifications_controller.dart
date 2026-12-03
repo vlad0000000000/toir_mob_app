@@ -234,6 +234,16 @@ class PushNotificationsController {
     if (kIsWeb || !Platform.isAndroid) return;
     if (!GlobalState.isAuthorized || !Settings.pushEnabled) {
       _cancelWatchdog();
+      try {
+        if (await FlutterForegroundTask.isRunningService) {
+          debugPrint(
+            '[Push] ensureRunning: unauthorized or disabled, stopping service',
+          );
+          await stop();
+        }
+      } catch (e) {
+        debugPrint('[Push] ensureRunning stop error: $e');
+      }
       return;
     }
     try {

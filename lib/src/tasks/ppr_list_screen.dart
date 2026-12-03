@@ -253,7 +253,7 @@ class _PprTaskItem extends StatelessWidget {
       return;
     }
     // `from=ppr` — чтобы кнопка «назад» вернула на список ППР, а не на задачи.
-    GoRouter.of(context).go('/details/${records.first.id}?from=ppr');
+    GoRouter.of(context).push('/details/${records.first.id}?from=ppr');
   }
 
   @override

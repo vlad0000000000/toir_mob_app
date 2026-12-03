@@ -128,8 +128,15 @@ extension RepairApi on API {
     ).timeout(API._readTimeout);
 
     if (response.statusCode != 200 && response.statusCode != 201) {
-      // С кодом ответа: по 422 синхронизация узнаёт сервер, не знающий
-      // статуса `scheduled` (см. `_loadActiveRepairsWithCursor`).
+      // 422 на инкрементальном запросе (без фильтра статусов) означает, что
+      // сервер отклонил окно `updated_since` — нужен откат на полный проход.
+      // При запросе со списком статусов 422 остаётся `ServerFailureException`,
+      // чтобы `_loadActiveRepairsWithCursor` мог откатиться без `scheduled`.
+      if ((statuses == null || statuses.isEmpty) &&
+          isSyncWindowRejected(response.statusCode,
+              updatedSince: updatedSince)) {
+        throw const SyncWindowRejected();
+      }
       _throwServerError(response, 'Failed to load repairs');
     }
     const utf8Decoder = Utf8Decoder(allowMalformed: true);

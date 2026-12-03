@@ -163,10 +163,12 @@ class _QRActionsState extends State<QRActions> {
         ? Icons.report_gmailerrorred_rounded
         : Icons.sync_problem_rounded;
     final tone = rejected ? DialogTone.error : DialogTone.warning;
-    // Ремонты и отклонённые осмотры/наработка разбираются по кнопке прямо из
-    // окна синхронизации, а не только словами.
+    // Ремонты и отклонённые осмотры/наработка/заявки разбираются по кнопке
+    // прямо из окна синхронизации, а не только словами.
     final opensRepairs = troubles.any((trouble) => trouble.opensRepairs);
     final opensScans = troubles.any((trouble) => trouble.opensScans);
+    final opensProblemReports =
+        troubles.any((trouble) => trouble.opensProblemReports);
     // Работа версии ограничена (бэкенд `811c4dc`) — главная кнопка RuStore:
     // без обновления новых задач не будет. Итог отправки — строкой под
     // текстом, если всё ушло.
@@ -181,46 +183,63 @@ class _QRActionsState extends State<QRActions> {
       }
     }
 
-    Future<void> show({String? body, Widget? content, required String title}) async {
-      if (storeUri != null || (opensRepairs && opensScans)) {
+    final actionCount = (storeUri != null ? 1 : 0) +
+        (opensRepairs ? 1 : 0) +
+        (opensScans ? 1 : 0) +
+        (opensProblemReports ? 1 : 0);
+
+    Future<void> show(
+        {String? body, Widget? content, required String title}) async {
+      if (storeUri != null || actionCount > 1) {
         // Несколько целевых действий — показываем явные кнопки в одном окне.
         final choice = await showDialog<String>(
           context: context,
-          builder: (ctx) => InfoDialog(
-            icon: icon,
-            tone: tone,
-            title: title,
-            body: body,
-            content: content,
-            note: note,
-            actions: [
-              if (storeUri != null)
-                DialogPrimaryButton(
-                  label: MobileSupportStrings.openStore,
-                  icon: Icons.arrow_circle_up_rounded,
-                  onPressed: () => Navigator.of(ctx).pop('store'),
-                ),
-              if (opensRepairs)
-                storeUri == null
-                    ? DialogPrimaryButton(
-                        label: DialogStrings.syncOpenRepairs,
-                        onPressed: () => Navigator.of(ctx).pop('repairs'),
-                      )
-                    : DialogSecondaryButton(
-                        label: DialogStrings.syncOpenRepairs,
-                        onPressed: () => Navigator.of(ctx).pop('repairs'),
-                      ),
-              if (opensScans)
+          builder: (ctx) {
+            var primaryUsed = storeUri != null;
+            Widget makeButton(String label, String result) {
+              if (!primaryUsed) {
+                primaryUsed = true;
+                return DialogPrimaryButton(
+                  label: label,
+                  onPressed: () => Navigator.of(ctx).pop(result),
+                );
+              }
+              return DialogSecondaryButton(
+                label: label,
+                onPressed: () => Navigator.of(ctx).pop(result),
+              );
+            }
+
+            return InfoDialog(
+              icon: icon,
+              tone: tone,
+              title: title,
+              body: body,
+              content: content,
+              note: note,
+              actions: [
+                if (storeUri != null)
+                  DialogPrimaryButton(
+                    label: MobileSupportStrings.openStore,
+                    icon: Icons.arrow_circle_up_rounded,
+                    onPressed: () => Navigator.of(ctx).pop('store'),
+                  ),
+                if (opensRepairs)
+                  makeButton(DialogStrings.syncOpenRepairs, 'repairs'),
+                if (opensScans)
+                  makeButton(DialogStrings.syncResolveScans, 'scans'),
+                if (opensProblemReports)
+                  makeButton(
+                    DialogStrings.syncResolveProblemReports,
+                    'problem_reports',
+                  ),
                 DialogSecondaryButton(
-                  label: DialogStrings.syncResolveScans,
-                  onPressed: () => Navigator.of(ctx).pop('scans'),
+                  label: DialogStrings.syncGotIt,
+                  onPressed: () => Navigator.of(ctx).pop(),
                 ),
-              DialogSecondaryButton(
-                label: DialogStrings.syncGotIt,
-                onPressed: () => Navigator.of(ctx).pop(),
-              ),
-            ],
-          ),
+              ],
+            );
+          },
         );
         if (!mounted) return;
         if (choice == 'store' && storeUri != null) {
@@ -229,10 +248,12 @@ class _QRActionsState extends State<QRActions> {
           _onRepairs();
         } else if (choice == 'scans') {
           await openScansResolution();
+        } else if (choice == 'problem_reports') {
+          await _onRejectedProblemReports();
         }
         return;
       }
-      if (!opensRepairs && !opensScans) {
+      if (actionCount == 0) {
         await showInfoDialog(
           context,
           icon: icon,
@@ -244,6 +265,11 @@ class _QRActionsState extends State<QRActions> {
         );
         return;
       }
+      final confirmLabel = opensRepairs
+          ? DialogStrings.syncOpenRepairs
+          : opensScans
+              ? DialogStrings.syncResolveScans
+              : DialogStrings.syncResolveProblemReports;
       final open = await showConfirmDialog(
         context,
         icon: icon,
@@ -251,16 +277,16 @@ class _QRActionsState extends State<QRActions> {
         title: title,
         body: body,
         content: content,
-        confirmLabel: opensRepairs
-            ? DialogStrings.syncOpenRepairs
-            : DialogStrings.syncResolveScans,
+        confirmLabel: confirmLabel,
         cancelLabel: DialogStrings.syncGotIt,
       );
       if (open && mounted) {
         if (opensRepairs) {
           _onRepairs();
-        } else {
+        } else if (opensScans) {
           await openScansResolution();
+        } else if (opensProblemReports) {
+          await _onRejectedProblemReports();
         }
       }
     }
@@ -294,9 +320,34 @@ class _QRActionsState extends State<QRActions> {
   }
 
   Future<void> _onResetScans() async {
+    final provider = GlobalState.dataProvider;
+    final count = provider.myQueuedScansCount + provider.myStagedScansCount;
+    if (count == 0) {
+      showInfoDialog(
+        context,
+        icon: Icons.info_outline_rounded,
+        tone: DialogTone.info,
+        title: DialogStrings.resetScansEmpty,
+      );
+      return;
+    }
+    final confirmed = await showConfirmDialog(
+      context,
+      icon: Icons.delete_outline_rounded,
+      tone: DialogTone.error,
+      title: DialogStrings.resetScansTitle,
+      body: DialogStrings.resetScansBody(count),
+      note: RepairStrings.deleteIrreversible,
+      noteTinted: true,
+      confirmLabel: DialogStrings.resetScansConfirm,
+      confirmIcon: Icons.delete_outline_rounded,
+      destructive: true,
+      cancelLabel: RepairStrings.cancel,
+    );
+    if (!confirmed || !mounted) return;
     // Только свои: неотправленные осмотры другого аккаунта на этом телефоне
     // ждут его входа (п. 1.5 отчёта).
-    final waitSync = await GlobalState.dataProvider.deleteMyScans();
+    final waitSync = await provider.deleteMyScans();
     GlobalState.dataProvider.refreshRejectedScansCount();
     // Очередь опустела — задачи снова должны стать активными. Без сброса
     // кэша они остались бы скрытыми до первого захода в «Задачи».
@@ -525,13 +576,24 @@ class _QRActionsState extends State<QRActions> {
               Expanded(
                 child: ValueListenableBuilder<int>(
                   valueListenable: GlobalState.dataProvider.activeRepairsCount,
-                  builder: (context, count, _) => _SecondaryActionCard(
-                    icon: Icons.handyman_outlined,
-                    label: 'Ремонты',
-                    onTap: _onRepairs,
-                    badgeCount: count,
-                    lockedWhat: access.repairs ? null : AccessStrings.repairs,
-                  ),
+                  builder: (context, count, _) {
+                    final provider = GlobalState.dataProvider;
+                    final hasOwnUnsentRepairs =
+                        provider.pendingRepairs.isNotEmpty ||
+                            provider.myPendingRepairUpdates.isNotEmpty;
+                    return _SecondaryActionCard(
+                      icon: Icons.handyman_outlined,
+                      label: 'Ремонты',
+                      onTap: _onRepairs,
+                      badgeCount: count,
+                      // Если право на ремонты сняли, но у обходчика остались
+                      // собственные неотправленные черновики или правки,
+                      // оставляем плитку открытой для их разбора и удаления.
+                      lockedWhat: (access.repairs || hasOwnUnsentRepairs)
+                          ? null
+                          : AccessStrings.repairs,
+                    );
+                  },
                 ),
               ),
             ],

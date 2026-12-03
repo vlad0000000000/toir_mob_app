@@ -1242,6 +1242,7 @@ extension DataProviderOutbox on DataProvider {
       if ((task.description ?? '').length > 500) {
         continue;
       }
+      _periodicTaskFailureState.remove(entry.key.toString());
       await periodicTaskBox.put(entry.key, task.withRejection(null));
       cleared++;
     }
@@ -2012,9 +2013,20 @@ extension DataProviderOutbox on DataProvider {
         }
         if (await api.updateUsageParameter(usage)) {
           // Принята — только теперь её нет нигде.
+          _usageFailureState.remove(key);
           await scanUsagePendingBox.delete(key);
         } else {
-          await _returnUsageToQueue(key, usage);
+          if (_recordEscalatableOutboxFailure(_usageFailureState, key)) {
+            usage.lastError =
+                'Сервер длительное время не принимает показание наработки. '
+                'Повторите отправку позже или удалите запись.';
+            await _returnUsageToQueue(key, usage);
+            refreshRejectedUsageCount();
+            _outboxLog.severe(
+                'наработка $key эскалирована в отклонённые после серии неудач');
+          } else {
+            await _returnUsageToQueue(key, usage);
+          }
         }
       } catch (e) {
         // Аккаунт сменился или вышли, пока шёл запрос: отказ мог прийти на
@@ -2031,6 +2043,22 @@ extension DataProviderOutbox on DataProvider {
           continue;
         }
         if (isRetryableScanError(e)) {
+          // Временные 502/503/504/408/429 (например, перезапуск бэка при
+          // деплое) не эскалируем: иначе вся очередь наработки уйдёт в
+          // «отклонённые» и сломает порядок `hasEarlierUsage`. Эскалация —
+          // только на устойчивые 500 / FormatException за >= 30 минут.
+          if (_isEscalatableServerFailure(e) &&
+              _recordEscalatableOutboxFailure(_usageFailureState, key)) {
+            usage.lastError =
+                'Сервер длительное время не принимает показание наработки. '
+                'Повторите отправку позже или удалите запись.';
+            await _returnUsageToQueue(key, usage);
+            refreshRejectedUsageCount();
+            _outboxLog.severe(
+                'наработка $key эскалирована в отклонённые после устойчивых '
+                'ошибок 500: $e');
+            continue;
+          }
           await _returnUsageToQueue(key, usage);
           _outboxLog
               .warning('наработка $key не отправлена, осталась в очереди: $e');
@@ -2038,6 +2066,7 @@ extension DataProviderOutbox on DataProvider {
         }
         // Сервер ответил и отказал. Запоминаем причину и перестаём повторять,
         // иначе очередь ТО по этому оборудованию не сдвинется никогда.
+        _usageFailureState.remove(key);
         usage.lastError = scanErrorMessage(e);
         await _returnUsageToQueue(key, usage);
         refreshRejectedUsageCount();
@@ -2623,6 +2652,36 @@ extension DataProviderOutbox on DataProvider {
     invalidateScanTaskCache();
     await syncScansFresh();
   }
+
+  /// Отправляет отклонённый из-за наработки осмотр без поля `usage_updates`:
+  /// фотографии, комментарий, закрытие задачи и расход ЗИП доезжают на сервер,
+  /// а показание наработки обходчик сможет внести отдельно позже.
+  Future<void> resendScanWithoutUsage(String key) async {
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null ||
+          !scan.isRejected ||
+          !DataProvider._ownedBy(scan, stamp) ||
+          (scan.usageUpdates ?? '').isEmpty) {
+        return false;
+      }
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      final next = scan.withoutUsageUpdates()
+        ..lastError = null
+        ..lastShortages = null;
+      await scanBox.put(key, next);
+      return true;
+    });
+    if (!updated) return;
+    refreshRejectedScansCount();
+    invalidateScanTaskCache();
+    await syncScansFresh();
+  }
   /// Отправляет отклонённый осмотр заново с исправленным расходом ЗИП.
   ///
   /// Единственный случай, когда расход уже поставленного в очередь осмотра
@@ -2843,16 +2902,33 @@ extension DataProviderOutbox on DataProvider {
         if (switched()) continue;
         if (current.serverUuid == null) {
           final uuid = await api.createPeriodicTask(current);
-          // Успех без uuid — оставляем в pending, вернётся через 120 секунд;
-          // повтор с тем же ключом сервер узнает.
-          if (uuid == null) continue;
+          // Успех без uuid — эскалируем только после устойчивых неудач
+          // (>= 5 раз за >= 30 минут), чтобы не реагировать на краткие сбои.
+          if (uuid == null) {
+            if (_recordEscalatableOutboxFailure(
+                _periodicTaskFailureState, flightKey)) {
+              await periodicTaskBox.put(
+                flightKey,
+                current.withRejection(
+                  'Сервер длительное время не может создать заявку. '
+                  'Повторите позже или удалите запись.',
+                ),
+              );
+              await periodicTaskPendingBox.delete(flightKey);
+              await stringBox.delete(timestampKey);
+              refreshRejectedProblemReportsCount();
+            }
+            continue;
+          }
           if ((current.photos ?? const <String>[]).isEmpty) {
+            _periodicTaskFailureState.remove(flightKey);
             await periodicTaskPendingBox.delete(task.key());
             await stringBox.delete(timestampKey);
             continue;
           }
           // Задача есть — запоминаем до снимков: сорвись их загрузка, повтор
           // пойдёт сразу к ним, а не создаст вторую задачу.
+          _periodicTaskFailureState.remove(flightKey);
           current = current.withServerUuid(uuid);
           await periodicTaskPendingBox.put(task.key(), current);
         }
@@ -2866,6 +2942,7 @@ extension DataProviderOutbox on DataProvider {
           current.photos ?? const <String>[],
           idempotencyKey: current.photosIdempotencyKey,
         );
+        _periodicTaskFailureState.remove(flightKey);
         await periodicTaskPendingBox.delete(task.key());
         await stringBox.delete(timestampKey);
       } catch (e) {
@@ -2894,6 +2971,7 @@ extension DataProviderOutbox on DataProvider {
         // а отключённый компонент — заявку не выбрасываем, ждёт решения
         // обходчика: создать на всё оборудование или удалить (вариант А).
         if (!created && isProblemReportComponentRefusal(e)) {
+          _periodicTaskFailureState.remove(flightKey);
           await periodicTaskBox.put(task.key(),
               current.withRejection(problemReportRejectionReason(e)));
           await periodicTaskPendingBox.delete(task.key());
@@ -2909,6 +2987,7 @@ extension DataProviderOutbox on DataProvider {
         // Ждать нечего: убираем запись, причина — в журнал.
         if ((created && !isRetryableProblemPhotoError(e)) ||
             (!created && isProblemReportSettled(e))) {
+          _periodicTaskFailureState.remove(flightKey);
           await periodicTaskPendingBox.delete(task.key());
           await stringBox.delete(timestampKey);
           _outboxLog.severe(created
@@ -2918,10 +2997,11 @@ extension DataProviderOutbox on DataProvider {
           continue;
         }
         // Отказ по существу (оборудования не видно, нет права, данные не
-        // приняты) — повтор фоном бесполезен, а бросать нельзя: задачи
-        // «Проблема» тогда не будет вовсе. Возвращаем в основной бокс с
-        // причиной — до ручного повтора или смены доступа.
+        // приняты, невалидный ответ) — повтор фоном бесполезен, а бросать
+        // нельзя: задачи «Проблема» тогда не будет вовсе. Возвращаем в
+        // основной бокс с причиной — до ручного повтора или смены доступа.
         if (!created && isProblemReportRejected(e)) {
+          _periodicTaskFailureState.remove(flightKey);
           // Сначала сохраняем отклонённую копию в основной бокс, и только
           // потом убираем запись из pending: обрыв между шагами не потеряет
           // заявку, а `_requeuePendingPeriodicTask` не затрёт отказ.
@@ -2933,6 +3013,30 @@ extension DataProviderOutbox on DataProvider {
           refreshRejectedProblemReportsCount();
           _outboxLog.warning(
               'заявка ${task.key()} отклонена, ждёт ручного повтора: $e');
+          continue;
+        }
+        // Эскалируем только устойчивые внутренние ошибки сервера 500 или
+        // FormatException за >= 30 минут (и >= 5 попыток). Временные 502/503/504
+        // во время деплоя бэка и сетевые сбои очередь в «отклонённые» не переводят.
+        if (_isEscalatableServerFailure(e) &&
+            _recordEscalatableOutboxFailure(
+                _periodicTaskFailureState, flightKey)) {
+          await periodicTaskBox.put(
+            task.key(),
+            current.withRejection(
+              created
+                  ? 'Заявка создана, но сервер длительное время не '
+                      'принимает фотографии. Повторите позже или удалите запись.'
+                  : 'Сервер длительное время не принимает заявку. '
+                      'Повторите позже или удалите запись.',
+            ),
+          );
+          await periodicTaskPendingBox.delete(task.key());
+          await stringBox.delete(timestampKey);
+          refreshRejectedProblemReportsCount();
+          _outboxLog.severe(
+              'заявка ${task.key()} эскалирована в отклонённые после устойчивых '
+              'ошибок 500: $e');
           continue;
         }
         // Остальное — повторим: оставляем в pending с timestamp, вместе с
@@ -2948,5 +3052,32 @@ extension DataProviderOutbox on DataProvider {
         _inFlightQueueKeys.remove(flightKey);
       }
     }
+  }
+
+  /// Временные сбои шлюза/деплоя (`502`, `503`, `504`, `408`, `429`) сюда не
+  /// попадают: эскалируем только устойчивые внутренние ошибки `500` или
+  /// `FormatException`.
+  static bool _isEscalatableServerFailure(Object error) =>
+      error is FormatException ||
+      (error is ServerFailureException && error.statusCode == 500);
+
+  /// Фиксирует ошибку для [key] и возвращает `true`, только когда накопилось
+  /// >= [DataProvider.maxConsecutiveOutboxFailures] попыток И прошло >=
+  /// [DataProvider.minOutboxEscalationWindow] с первой ошибки.
+  bool _recordEscalatableOutboxFailure(
+    Map<String, ({int count, DateTime firstAt})> store,
+    String key,
+  ) {
+    final now = outboxClock();
+    final prev = store[key];
+    final count = (prev?.count ?? 0) + 1;
+    final firstAt = prev?.firstAt ?? now;
+    if (count >= DataProvider.maxConsecutiveOutboxFailures &&
+        now.difference(firstAt) >= DataProvider.minOutboxEscalationWindow) {
+      store.remove(key);
+      return true;
+    }
+    store[key] = (count: count, firstAt: firstAt);
+    return false;
   }
 }
