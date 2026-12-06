@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -52,6 +53,88 @@ bool shouldRequestNotificationPermission({
 }) =>
     askPermission && current != NotificationPermission.granted;
 
+/// Разрешено ли запускать Android foreground-сервис в текущем состоянии
+/// жизненного цикла приложения (A8).
+///
+/// На Android 15 (API 35) вызов `startForegroundService()` из фона (`paused`,
+/// `hidden`, `inactive`, `detached`) или из `RebootReceiver` может завершаться
+/// `ForegroundServiceStartNotAllowedException`. В этих состояниях старт
+/// откладывается до перехода приложения в `resumed`.
+bool canStartPushForegroundService(AppLifecycleState? state) =>
+    state == null || state == AppLifecycleState.resumed;
+
+/// Координатор отложенного старта и восстановления после отказа ОС (A8).
+///
+/// Выделен для прямой проверки логики отложенного старта, отказа ОС и
+/// повторного восстановления в unit-тестах без привязки к нативному каналу.
+class PushServiceStartCoordinator {
+  AppLifecycleState? _lifecycleState;
+  bool _deferredStartPending = false;
+  Object? _lastStartError;
+  Completer<void>? _resumedWaiter;
+
+  AppLifecycleState? get lifecycleState => _lifecycleState;
+  bool get deferredStartPending => _deferredStartPending;
+  Object? get lastStartError => _lastStartError;
+
+  void updateLifecycleState(AppLifecycleState? state) {
+    _lifecycleState = state;
+    if (canStartPushForegroundService(state)) {
+      final waiter = _resumedWaiter;
+      _resumedWaiter = null;
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.complete();
+      }
+    }
+  }
+
+  /// Кратко ждёт возврата приложения в `resumed` (например, сразу после
+  /// закрытия системного диалога запроса разрешения на уведомления Android 13+,
+  /// когда `Activity` на доли секунды ещё находится в `inactive`).
+  Future<bool> waitForResumed({
+    Duration timeout = const Duration(milliseconds: 600),
+  }) async {
+    if (canStartPushForegroundService(_lifecycleState)) return true;
+    final waiter = _resumedWaiter ??= Completer<void>();
+    try {
+      await waiter.future.timeout(timeout);
+    } on TimeoutException {
+      // Истекло время ожидания — вернём текущее состояние.
+    }
+    return canStartPushForegroundService(_lifecycleState);
+  }
+
+  void clearDeferred() {
+    _deferredStartPending = false;
+    _lastStartError = null;
+  }
+
+  /// Выполняет [attemptStart] только в разрешённом состоянии приложения и
+  /// перехватывает отказ ОС (`false` или исключение), помечая отложенный старт
+  /// для автоматического повтора при возврате в `resumed`.
+  Future<bool> runGuardedStart(Future<bool> Function() attemptStart) async {
+    if (!canStartPushForegroundService(_lifecycleState)) {
+      _deferredStartPending = true;
+      return false;
+    }
+    try {
+      final ok = await attemptStart();
+      if (ok) {
+        _deferredStartPending = false;
+        _lastStartError = null;
+      } else {
+        _deferredStartPending = true;
+      }
+      return ok;
+    } catch (error) {
+      _deferredStartPending = true;
+      _lastStartError = error;
+      debugPrint('[Push] OS refused service start: $error');
+      return false;
+    }
+  }
+}
+
 class PushNotificationsController {
   PushNotificationsController._();
 
@@ -66,6 +149,21 @@ class PushNotificationsController {
 
   bool _initialized = false;
   Timer? _watchdog;
+  final PushServiceStartCoordinator _startCoordinator =
+      PushServiceStartCoordinator();
+
+  /// Есть ли отложенный старт сервиса (из-за фона или отказа ОС).
+  bool get deferredStartPending => _startCoordinator.deferredStartPending;
+
+  /// Обновляет известное состояние жизненного цикла приложения. При переходе
+  /// в `resumed` автоматически повторяет отложенный старт сервиса (A8).
+  void onAppLifecycleStateChanged(AppLifecycleState state) {
+    _startCoordinator.updateLifecycleState(state);
+    if (state == AppLifecycleState.resumed &&
+        _startCoordinator.deferredStartPending) {
+      unawaited(ensureRunning());
+    }
+  }
 
   /// Хвост очереди запусков и остановок сервиса.
   ///
@@ -112,11 +210,14 @@ class PushNotificationsController {
       ),
       foregroundTaskOptions: ForegroundTaskOptions(
         eventAction: ForegroundTaskEventAction.nothing(),
-        // Поднимаем сервис обратно после ребута устройства и после
-        // обновления приложения — иначе пуши приходят только пока юзер
-        // не выключил телефон.
-        autoRunOnBoot: true,
-        autoRunOnMyPackageReplaced: true,
+        // Отключаем автозапуск из RebootReceiver (BOOT_COMPLETED /
+        // MY_PACKAGE_REPLACED): в flutter_foreground_task 8.17 RebootReceiver
+        // вызывает startForegroundService() без try/catch, что на Android 15
+        // (API 35) после остановки/переустановки может ронять процесс с
+        // ForegroundServiceStartNotAllowedException (A8). Вместо этого сервис
+        // поднимается при первом разрешённом состоянии приложения (resumed).
+        autoRunOnBoot: false,
+        autoRunOnMyPackageReplaced: false,
         allowWakeLock: true,
         allowWifiLock: true,
       ),
@@ -184,6 +285,9 @@ class PushNotificationsController {
         debugPrint('[Push] start aborted: user denied notifications');
         return false;
       }
+      // После закрытия системного диалога разрешения Android возвращает
+      // Activity из `inactive` в `resumed` с небольшой задержкой.
+      await _startCoordinator.waitForResumed();
     }
 
     // Прокидываем токен и base URL в изолят сервиса.
@@ -194,22 +298,25 @@ class PushNotificationsController {
       value: GlobalState.dataProvider.installationHeaderId ?? '',
     );
 
-    if (await FlutterForegroundTask.isRunningService) {
-      debugPrint('[Push] service already running — restart with new token');
-      final result = await FlutterForegroundTask.restartService();
-      return result is ServiceRequestSuccess;
-    }
+    final ok = await _startCoordinator.runGuardedStart(() async {
+      if (await FlutterForegroundTask.isRunningService) {
+        debugPrint('[Push] service already running — restart with new token');
+        final result = await FlutterForegroundTask.restartService();
+        return result is ServiceRequestSuccess;
+      }
 
-    debugPrint('[Push] starting foreground service…');
-    final result = await FlutterForegroundTask.startService(
-      serviceId: 736251,
-      notificationTitle: 'Уведомления активны',
-      notificationText: 'Слежу за новыми событиями',
-      notificationIcon: null,
-      callback: notificationsForegroundCallback,
-    );
-    final ok = result is ServiceRequestSuccess;
-    debugPrint('[Push] startService result: $result (ok=$ok)');
+      debugPrint('[Push] starting foreground service…');
+      final result = await FlutterForegroundTask.startService(
+        serviceId: 736251,
+        notificationTitle: 'Уведомления активны',
+        notificationText: 'Слежу за новыми событиями',
+        notificationIcon: null,
+        callback: notificationsForegroundCallback,
+      );
+      final started = result is ServiceRequestSuccess;
+      debugPrint('[Push] startService result: $result (ok=$started)');
+      return started;
+    });
 
     // Battery optimization автоматически НЕ просим — это раздражает и не
     // обязательно. Пользователь может явно разрешить из «Настройки уведомлений
@@ -269,9 +376,11 @@ class PushNotificationsController {
       );
       if (stale) {
         debugPrint('[Push] ensureRunning: stale url or token, restarting');
-        // Не поднялся с новыми (пуши выключены, нет разрешения) — гасим:
-        // со старыми адресом и токеном он только стучится в чужой сервер.
-        if (!await start()) await stop();
+        // Сначала гасим сервис со старыми адресом/токеном, а затем пробуем
+        // поднять с актуальными: так при отложенном старте из-за фона
+        // (`deferredStartPending == true`) stop() не сотрёт отложенный запуск.
+        await stop();
+        await start();
       } else {
         _ensureWatchdog();
       }
@@ -315,6 +424,7 @@ class PushNotificationsController {
     // Watchdog гасим сразу, не дожидаясь очереди: иначе он успел бы
     // поставить в неё лишний запуск уже вышедшего пользователя.
     _cancelWatchdog();
+    _startCoordinator.clearDeferred();
     return _serialized(_stop);
   }
 

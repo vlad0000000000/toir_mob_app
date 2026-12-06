@@ -423,8 +423,16 @@ class _NotificationsSettingsScreenState
     final ok =
         await PushNotificationsController.instance.start(askPermission: true);
     if (!mounted) return;
+    final deferred =
+        !ok && PushNotificationsController.instance.deferredStartPending;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(ok ? 'Сервис перезапущен' : 'Сервис не стартовал'),
+      content: Text(
+        ok
+            ? 'Сервис перезапущен'
+            : deferred
+                ? 'Запуск сервиса запланирован'
+                : 'Сервис не стартовал',
+      ),
     ));
     _refreshPushStatus();
   }
