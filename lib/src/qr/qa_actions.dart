@@ -19,8 +19,12 @@ import '../widgets/app_bottom_sheet.dart';
 import '../widgets/no_access.dart';
 import '../widgets/account_data_banner.dart';
 import '../widgets/support_status_banner.dart';
+import '../model/inventory_record.dart';
+import '../model/pending_repair.dart';
 import '../model/usage_update.dart';
+import '../repairs/repair_camera_draft.dart';
 import '../repairs/repair_delete_dialog.dart';
+import 'inspection_camera_draft.dart';
 import 'rejected_problem_reports_sheet.dart';
 import 'scan_conflict_screen.dart';
 
@@ -76,6 +80,7 @@ class _QRActionsState extends State<QRActions> {
           );
         }
         if (!mounted) return;
+        if (_resumeCameraDraftIfNeeded()) return;
         _openConflict();
       });
       _refreshPpr();
@@ -88,6 +93,81 @@ class _QRActionsState extends State<QRActions> {
         .removeListener(_onRejectedCountChanged);
     GlobalState.dataProvider.accessProfile.removeListener(_onAccessChanged);
     super.dispose();
+  }
+
+  bool _resumeCameraDraftIfNeeded() {
+    final dp = GlobalState.dataProvider;
+    final router = GoRouter.maybeOf(context);
+    if (router == null) return false;
+
+    final draft = InspectionCameraDraftStore.load(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+    );
+    if (draft != null) {
+      if (draft.removedEquipment) {
+        final machine = dp.removedTaskEquipmentByUuid(draft.equipmentUuid) ??
+            InventoryRecord(
+              id: 0,
+              uuid: draft.equipmentUuid,
+              name: draft.removedEquipmentName ?? '',
+              typeModel: null,
+              serialNumber: null,
+            );
+        router.push('/qr_result_removed', extra: machine);
+        return true;
+      }
+      final matches = dp.inventoryRecords
+          .where((r) => r.uuid == draft.equipmentUuid)
+          .toList();
+      if (matches.isEmpty) {
+        InspectionCameraDraftStore.clear(
+          dp.stringBox,
+          accountScope: dp.activeAccountScope,
+        );
+      } else {
+        // Возвращаемся именно в форму осмотра (/qr_result), а не в карточку
+        // оборудования (/details/:id), чтобы _restoreCameraDraftIfNeeded()
+        // подхватил кадр из retrieveLostData() и поля формы (A1).
+        router.push('/qr_result', extra: matches.first);
+        return true;
+      }
+    }
+
+    final repairDraft = RepairCameraDraftStore.load(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+    );
+    if (repairDraft != null) {
+      final draftLocalId = repairDraft.draftLocalId;
+      if (draftLocalId != null && draftLocalId.isNotEmpty) {
+        if (dp.pendingRepairBox.containsKey(draftLocalId)) {
+          router.push('/repair_draft/$draftLocalId');
+          return true;
+        }
+        final withoutComponentId =
+            PendingRepair.withoutComponentId(draftLocalId);
+        if (dp.pendingRepairBox.containsKey(withoutComponentId)) {
+          router.push('/repair_draft/$withoutComponentId');
+          return true;
+        }
+        final completedServerUuid = dp.completedDraftServerUuid(draftLocalId) ??
+            dp.completedDraftServerUuid(withoutComponentId);
+        if (completedServerUuid != null && completedServerUuid.isNotEmpty) {
+          router.push('/repairs/$completedServerUuid');
+          return true;
+        }
+      }
+      if (repairDraft.repairUuid.isNotEmpty) {
+        router.push('/repairs/${repairDraft.repairUuid}');
+        return true;
+      }
+      RepairCameraDraftStore.clear(
+        dp.stringBox,
+        accountScope: dp.activeAccountScope,
+      );
+    }
+    return false;
   }
 
   void _onAccessChanged() {

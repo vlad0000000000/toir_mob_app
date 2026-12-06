@@ -80,16 +80,30 @@ const int problemDescriptionLimit = 500;
 /// валидации, чтобы ошибочное/неподтверждённое показание не пропало молча.
 class UsageDraftCommitter {
   String? Function()? _commit;
+  VoidCallback? _commitValidOnly;
 
-  void attach(String? Function() handler) => _commit = handler;
+  void attach(
+    String? Function() handler, {
+    VoidCallback? commitValidOnly,
+  }) {
+    _commit = handler;
+    _commitValidOnly = commitValidOnly;
+  }
 
   void detach(String? Function() handler) {
-    if (_commit == handler) _commit = null;
+    if (_commit == handler) {
+      _commit = null;
+      _commitValidOnly = null;
+    }
   }
 
   /// Принимает несохранённый ввод во всех полях наработки. Возвращает текст
   /// ошибки валидации или `null`, если все поля корректны.
   String? commitPending() => _commit?.call();
+
+  /// Тихо переносит валидные набранные показания в `usageController` без
+  /// показа ошибок валидации (например, перед уходом в системную камеру A1).
+  void commitValidDrafts() => _commitValidOnly?.call();
 }
 
 class ResultControls extends StatefulWidget {
@@ -121,6 +135,16 @@ class ResultControls extends StatefulWidget {
   /// контроллера строки «Компонент» нет.
   final AnyController<EquipmentComponentItem>? componentController;
 
+  /// Вызывается перед открытием системной камеры, чтобы экран сохранил
+  /// черновик формы на случай пересоздания Android Activity.
+  final Future<void> Function(int slotIndex)? onBeforeCameraPick;
+
+  /// Вызывается после возврата из системной камеры (с результатом или отменой).
+  final Future<void> Function()? onAfterCameraPick;
+
+  /// Подменяемый источник байтов фото (для widget-тестов).
+  final Future<Uint8List?> Function()? photoBytesPicker;
+
   const ResultControls({
     super.key,
     required this.descController,
@@ -139,6 +163,9 @@ class ResultControls extends StatefulWidget {
     this.usageCommitter,
     this.allowProblem = true,
     this.componentController,
+    this.onBeforeCameraPick,
+    this.onAfterCameraPick,
+    this.photoBytesPicker,
   });
 
   @override
@@ -793,6 +820,9 @@ class _ResultControlsState extends State<ResultControls> {
                 widget.imageData2Controller,
                 widget.imageData3Controller,
               ],
+              onBeforePick: widget.onBeforeCameraPick,
+              onAfterPick: widget.onAfterCameraPick,
+              photoBytesPicker: widget.photoBytesPicker,
             ),
           ],
 
@@ -1261,6 +1291,7 @@ class _UsageListState extends State<_UsageList> {
   final Map<String, FocusNode> _focus = {};
   final Map<String, String?> _errors = {};
   String? _expanded;
+  bool _updatingController = false;
 
   double? _draftValueFor(UsageParameter p) {
     final list = widget.controller.value;
@@ -1269,6 +1300,30 @@ class _UsageListState extends State<_UsageList> {
       if (u.usageParameterUuid == p.uuid) return u.usageParameterValue;
     }
     return null;
+  }
+
+  void _onControllerChanged() {
+    if (_updatingController) return;
+    for (final p in widget.parameters) {
+      if (_expanded == p.uuid) continue;
+      final tc = _edit[p.uuid];
+      if (tc == null) continue;
+      final expected = formatQuantity(_draftValueFor(p) ?? p.currentValue);
+      if (tc.text != expected) {
+        tc.text = expected;
+      }
+      _errors.remove(p.uuid);
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _setControllerValue(List<UsageUpdate> list) {
+    _updatingController = true;
+    try {
+      widget.controller.value = list;
+    } finally {
+      _updatingController = false;
+    }
   }
 
   @override
@@ -1281,15 +1336,21 @@ class _UsageListState extends State<_UsageList> {
       _edit[p.uuid] = tc;
       _focus[p.uuid] = FocusNode();
     }
-    widget.committer?.attach(_commitPending);
+    widget.controller.valueNotifier.addListener(_onControllerChanged);
+    widget.committer?.attach(_commitPending, commitValidOnly: _commitValidOnly);
   }
 
   @override
   void didUpdateWidget(covariant _UsageList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.valueNotifier.removeListener(_onControllerChanged);
+      widget.controller.valueNotifier.addListener(_onControllerChanged);
+    }
     if (oldWidget.committer != widget.committer) {
       oldWidget.committer?.detach(_commitPending);
-      widget.committer?.attach(_commitPending);
+      widget.committer
+          ?.attach(_commitPending, commitValidOnly: _commitValidOnly);
     }
     for (final p in widget.parameters) {
       _edit.putIfAbsent(p.uuid, () {
@@ -1304,6 +1365,7 @@ class _UsageListState extends State<_UsageList> {
 
   @override
   void dispose() {
+    widget.controller.valueNotifier.removeListener(_onControllerChanged);
     widget.committer?.detach(_commitPending);
     for (final c in _edit.values) {
       c.dispose();
@@ -1312,6 +1374,35 @@ class _UsageListState extends State<_UsageList> {
       f.dispose();
     }
     super.dispose();
+  }
+
+  /// Тихо фиксирует валидные введённые значения без показа ошибок (A1).
+  void _commitValidOnly() {
+    final list = List<UsageUpdate>.from(widget.controller.value ?? const []);
+    var listChanged = false;
+    for (final p in widget.parameters) {
+      final tc = _edit[p.uuid];
+      if (tc == null) continue;
+      final draft = _draftValueFor(p);
+      final acceptedText = formatQuantity(draft ?? p.currentValue);
+      if (tc.text.trim() == acceptedText) continue;
+      final err = p.validate(tc.text, allowCurrentValue: true);
+      if (err != null) continue;
+      final v = parseQuantity(tc.text);
+      if (v == null || v == draft) continue;
+      list.removeWhere((u) => u.usageParameterUuid == p.uuid);
+      if (v != p.currentValue) {
+        list.add(UsageUpdate(
+          equipmentUuid: widget.machine.uuid,
+          usageParameterUuid: p.uuid,
+          usageParameterValue: v,
+        ));
+      }
+      listChanged = true;
+    }
+    if (listChanged) {
+      _setControllerValue(list);
+    }
   }
 
   /// Проверяет и принимает несохранённый ввод наработки при нажатии «Отправить».
@@ -1365,7 +1456,7 @@ class _UsageListState extends State<_UsageList> {
     }
 
     if (listChanged) {
-      widget.controller.value = list;
+      _setControllerValue(list);
     }
     if (errorParamUuid != null && _expanded != errorParamUuid) {
       _expanded = errorParamUuid;
@@ -1413,7 +1504,7 @@ class _UsageListState extends State<_UsageList> {
         usageParameterValue: v,
       ));
     }
-    widget.controller.value = list;
+    _setControllerValue(list);
     setState(() {
       _errors.remove(p.uuid);
       _expanded = null;
@@ -1426,7 +1517,7 @@ class _UsageListState extends State<_UsageList> {
     final list = (widget.controller.value ?? [])
         .where((u) => u.usageParameterUuid != p.uuid)
         .toList();
-    widget.controller.value = list;
+    _setControllerValue(list);
     setState(() {
       _errors.remove(p.uuid);
     });
@@ -1611,7 +1702,15 @@ class _UsageRow extends StatelessWidget {
 
 class _PhotoStrip extends StatefulWidget {
   final List<SelectImageButtonController> controllers;
-  const _PhotoStrip({required this.controllers});
+  final Future<void> Function(int slotIndex)? onBeforePick;
+  final Future<void> Function()? onAfterPick;
+  final Future<Uint8List?> Function()? photoBytesPicker;
+  const _PhotoStrip({
+    required this.controllers,
+    this.onBeforePick,
+    this.onAfterPick,
+    this.photoBytesPicker,
+  });
 
   @override
   State<_PhotoStrip> createState() => _PhotoStripState();
@@ -1656,17 +1755,24 @@ class _PhotoStripState extends State<_PhotoStrip> {
       ));
   }
 
-  Future<void> _pick(SelectImageButtonController target) async {
-    final picker = ImagePicker();
+  Future<void> _pick(int slotIndex, SelectImageButtonController target) async {
+    await widget.onBeforePick?.call(slotIndex);
     try {
-      final image = await picker.pickImage(
-        source: ImageSource.camera,
-        maxWidth: 1024,
-        maxHeight: 1024,
-        imageQuality: 80,
-      );
-      if (image == null) return;
-      final bytes = await image.readAsBytes();
+      final Uint8List? bytes;
+      final customPicker = widget.photoBytesPicker;
+      if (customPicker != null) {
+        bytes = await customPicker();
+      } else {
+        final picker = ImagePicker();
+        final image = await picker.pickImage(
+          source: ImageSource.camera,
+          maxWidth: 1024,
+          maxHeight: 1024,
+          imageQuality: 80,
+        );
+        bytes = image == null ? null : await image.readAsBytes();
+      }
+      if (bytes == null) return;
       final error = validatePhotoBytes(bytes);
       if (error != null) {
         _showPhotoError(error);
@@ -1677,6 +1783,8 @@ class _PhotoStripState extends State<_PhotoStrip> {
       _showPhotoError(
         'Не удалось получить фото — проверьте доступ к камере и попробуйте снова.',
       );
+    } finally {
+      await widget.onAfterPick?.call();
     }
   }
 
@@ -1772,7 +1880,7 @@ class _PhotoStripState extends State<_PhotoStrip> {
           side: BorderSide(color: cs.outlineVariant, width: 0.5),
         ),
         child: InkWell(
-          onTap: () => _pick(widget.controllers.first),
+          onTap: () => _pick(0, widget.controllers.first),
           child: SizedBox(
             height: 80,
             child: Row(
@@ -1804,7 +1912,7 @@ class _PhotoStripState extends State<_PhotoStrip> {
             Expanded(
               child: _PhotoSlot(
                 controller: widget.controllers[i],
-                onPick: () => _pick(widget.controllers[i]),
+                onPick: () => _pick(i, widget.controllers[i]),
                 onPreview: () => _preview(context, widget.controllers[i]),
               ),
             ),

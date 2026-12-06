@@ -104,3 +104,39 @@ flutter {
 dependencies {
 //    implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlin_version"
 }
+
+// Предохранитель от утечки integration_test / AndroidX runner / kxml2 в release APK:
+// на Android 35 + R8 наличие kxml2 в release ломает FileProvider до открытия камеры.
+tasks.register('verifyReleaseRuntimeClasspath') {
+    doLast {
+        def forbidden = [
+            'integration_test',
+            'androidx.test:',
+            'junit:junit',
+            'net.sf.kxml:kxml2',
+        ]
+        def cfg = configurations.named('releaseRuntimeClasspath').get()
+        def hits = []
+        cfg.incoming.resolutionResult.allComponents.each { comp ->
+            def id = comp.id.displayName
+            if (forbidden.any { token -> id.contains(token) }) {
+                hits << id
+            }
+        }
+        cfg.allDependencies.each { dep ->
+            def id = "${dep.group ?: ''}:${dep.name}"
+            if (forbidden.any { token -> id.contains(token) }) {
+                hits << id
+            }
+        }
+        if (!hits.isEmpty()) {
+            throw new GradleException(
+                "Forbidden test/XML-parser dependencies leaked into releaseRuntimeClasspath: ${hits.unique().join(', ')}"
+            )
+        }
+    }
+}
+
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach {
+    dependsOn 'verifyReleaseRuntimeClasspath'
+}

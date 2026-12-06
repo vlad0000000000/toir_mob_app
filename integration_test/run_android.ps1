@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)]
     [ValidatePattern('^emulator-[0-9]+$')]
     [string] $DeviceId,
@@ -24,6 +24,20 @@ try {
         'android/settings.gradle', 'android/gradle.properties', 'android/gradlew',
         'android/gradlew.bat', 'android/app/build.gradle') {
         Copy-Item -LiteralPath (Join-Path $project $file) -Destination (Join-Path $stage $file)
+    }
+
+    # Подключаем integration_test только в изолированной тестовой сборке:
+    # в основном pubspec.yaml его нет, чтобы плагин и kxml2 не попадали в release APK.
+    $pubspecPath = Join-Path $stage 'pubspec.yaml'
+    $pubspecText = Get-Content -LiteralPath $pubspecPath -Raw -Encoding UTF8
+    if ($pubspecText -notmatch '(?m)^\s*integration_test\s*:') {
+        $pubspecText = [regex]::Replace(
+            $pubspecText,
+            '(?m)^(dev_dependencies:\s*\r?\n)',
+            "`$1  integration_test:`n    sdk: flutter`n",
+            1
+        )
+        [System.IO.File]::WriteAllText($pubspecPath, $pubspecText, (New-Object System.Text.UTF8Encoding($false)))
     }
 
     @'
@@ -64,7 +78,13 @@ finally {
         $tempPrefix = $temp.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
         if ($resolvedStage.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase) -and
             (Split-Path -Leaf $resolvedStage) -match '^sampo-int-[0-9a-f]{32}$') {
-            Remove-Item -LiteralPath $resolvedStage -Recurse -Force -ErrorAction Continue
+            # У Android-плагинов (flutter_inappwebview_android) пути в build/
+            # превышают 260 символов, поэтому Remove-Item на Windows PS 5.1
+            # падает без префикса \\?\.
+            cmd /c "rmdir /s /q `"\\?\$resolvedStage`"" 2>$null
+            if (Test-Path -LiteralPath $resolvedStage) {
+                Remove-Item -LiteralPath $resolvedStage -Recurse -Force -ErrorAction Continue
+            }
         }
     }
 }

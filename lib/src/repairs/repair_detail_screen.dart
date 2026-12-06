@@ -31,8 +31,10 @@ import '../widgets/info_dialog.dart';
 import '../widgets/no_access.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
+import '../qr/inspection_camera_draft.dart';
 import 'equipment_component_picker.dart';
 import 'repair_access.dart';
+import 'repair_camera_draft.dart';
 import 'repair_clipboard.dart';
 import 'repair_delete_dialog.dart';
 import 'repair_edit_base.dart';
@@ -143,6 +145,9 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Обходчик что-то менял в форме с момента последней загрузки с сервера.
   bool _userEdited = false;
 
+  /// Текущая первичная загрузка карточки ремонта с сервера.
+  Future<void>? _initialLoadFuture;
+
   @override
   void initState() {
     super.initState();
@@ -150,6 +155,9 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       // У черновика нет ни серверной карточки, ни правок в очереди: он сам и
       // есть всё состояние. Грузить нечего.
       _applyRepair(_draftRepair());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _restoreRepairCameraDraftIfNeeded();
+      });
       return;
     }
     // Рисуем сразу то, что уже есть: переданный из списка объект, а если его
@@ -162,7 +170,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // Неотправленную правку накладываем сразу: если она есть, форма должна
     // открыться с цифрами обходчика, а не с серверными.
     _applyPendingUpdate();
-    _load();
+    _initialLoadFuture = _load();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _restoreRepairCameraDraftIfNeeded();
+    });
     // Каталог ЗИП нужен здесь для подбора позиций и остатков в расходе, а в
     // общей синхронизации его больше нет. В карточку попадают и напрямую —
     // из уведомления или после скана, минуя список ремонтов, — поэтому
@@ -1282,6 +1293,19 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     );
     if (source == null || !mounted) return;
 
+    final dp = GlobalState.dataProvider;
+    await RepairCameraDraftStore.save(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+      draft: RepairCameraDraft(
+        repairUuid: widget.repairUuid,
+        draftLocalId: _draftLocalId,
+        comment: _commentController.text,
+        userEdited: _userEdited,
+        consumptions: List<RepairConsumption>.from(_consumptions),
+        createdAt: InspectionCameraDraftStore.now(),
+      ),
+    );
     final XFile? picked;
     try {
       picked = await ImagePicker().pickImage(
@@ -1300,8 +1324,77 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         ok: false,
       );
       return;
+    } finally {
+      await RepairCameraDraftStore.clear(
+        dp.stringBox,
+        accountScope: dp.activeAccountScope,
+      );
     }
     if (picked == null || !mounted) return;
+    final Uint8List bytes;
+    try {
+      bytes = await picked.readAsBytes();
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack(message: _messageOf(e), ok: false);
+      return;
+    }
+    await _attachPhotoBytes(bytes, stamp: stamp);
+  }
+
+  /// Восстанавливает несохранённый ввод карточки ремонта и потерянный кадр
+  /// камеры, если Android выгрузил Activity/процесс во время съёмки фото (A1).
+  Future<void> _restoreRepairCameraDraftIfNeeded() async {
+    final dp = GlobalState.dataProvider;
+    final draft = RepairCameraDraftStore.load(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+    );
+    final draftId = draft?.draftLocalId;
+    final resolvedServerUuid = (draftId != null && draftId.isNotEmpty)
+        ? (dp.completedDraftServerUuid(draftId) ??
+            dp.completedDraftServerUuid(
+                PendingRepair.withoutComponentId(draftId)))
+        : null;
+    if (draft == null ||
+        !draft.matchesCard(
+          repairUuid: widget.repairUuid,
+          draftLocalId: _draftLocalId,
+          resolvedServerUuid: resolvedServerUuid,
+        )) {
+      return;
+    }
+    if (draft.userEdited) {
+      _commentController.text = draft.comment;
+      _consumptions = List<RepairConsumption>.from(draft.consumptions);
+      _userEdited = true;
+      if (mounted) setState(() {});
+    }
+    final lost = await InspectionCameraDraftStore.retrieveLostPhotoBytes();
+    await RepairCameraDraftStore.clear(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+    );
+    if (!mounted) return;
+    if (lost.errorMessage != null) {
+      _showSnack(message: lost.errorMessage!, ok: false);
+      return;
+    }
+    final bytes = lost.bytes;
+    if (bytes == null || bytes.isEmpty) return;
+    if (!_isDraft && (_repair == null || _detailsMissing)) {
+      await _initialLoadFuture;
+      if (!mounted) return;
+    }
+    await _attachPhotoBytes(bytes, stamp: dp.queueStamp());
+  }
+
+  Future<void> _attachPhotoBytes(
+    Uint8List bytes, {
+    required QueueStamp stamp,
+  }) async {
+    final repair = _repair;
+    if (!mounted || repair == null) return;
     if (_isPhotoBusy || !_stillEditable()) return;
     if (_photoViews.length >= maxRepairPhotos) {
       _showSnack(
@@ -1309,6 +1402,12 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
             'К ремонту можно прикрепить не более $maxRepairPhotos фотографий',
         ok: false,
       );
+      return;
+    }
+
+    final photoError = validatePhotoBytes(bytes);
+    if (photoError != null) {
+      _showSnack(message: photoError, ok: false);
       return;
     }
 
@@ -1322,14 +1421,6 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (draftLocalId != null && draftLocalId.isNotEmpty) {
       String? savedPath;
       try {
-        final bytes = await picked.readAsBytes();
-        final photoError = validatePhotoBytes(bytes);
-        if (photoError != null) {
-          if (!mounted) return;
-          setState(() => _isPhotoBusy = false);
-          _showSnack(message: photoError, ok: false);
-          return;
-        }
         savedPath = await RepairPhotoFiles.save(bytes);
         final provider = GlobalState.dataProvider;
         final result = await provider.attachPhotoToPendingRepair(
@@ -1384,17 +1475,8 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     // снятый у станка, пропадал. Теперь его довезёт очередь, а прямая
     // загрузка лишь делает это сразу. Ключ — от содержимого кадра, общий с
     // очередью: отправь кадр обе, сервер вернёт уже сохранённый снимок.
-    final Uint8List bytes;
     final String path;
     try {
-      bytes = await picked.readAsBytes();
-      final photoError = validatePhotoBytes(bytes);
-      if (photoError != null) {
-        if (!mounted) return;
-        setState(() => _isPhotoBusy = false);
-        _showSnack(message: photoError, ok: false);
-        return;
-      }
       path = await RepairPhotoFiles.save(bytes);
       await _queuePhotoChange(addPath: path, stamp: stamp);
     } catch (e) {

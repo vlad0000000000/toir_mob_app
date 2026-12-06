@@ -1,5 +1,12 @@
 include: package:flutter_lints/flutter.yaml
 
+analyzer:
+  exclude:
+    # integration_test подключается только во временной тестовой сборке
+    # (`integration_test/run_android.ps1`), чтобы нативная часть плагина
+    # (`androidx.test:runner`, `kxml2`) не попадала в release APK.
+    - integration_test/**
+
 linter:
   rules:
     # Ни одного из этих двух правил нет во flutter_lints 5 (там есть только

@@ -36,6 +36,7 @@ import '../widgets/session_sign_out_hold.dart';
 import '../../src/onboarding/demo_equipment.dart';
 import '../repairs/repair_unfinished.dart';
 import '../tasks/removed_equipment_banner.dart';
+import 'inspection_camera_draft.dart';
 import 'inspection_component_scope.dart';
 import 'result_controls.dart';
 
@@ -956,6 +957,8 @@ class _QRResultScreenState extends State<QRResultScreen>
               usageCommitter: usageCommitter,
               // Проблема по удалённому оборудованию создала бы заявку.
               allowProblem: !widget.removedEquipment,
+              onBeforeCameraPick: _saveCameraDraft,
+              onAfterCameraPick: _clearCameraDraft,
             ),
           ],
         ),
@@ -1266,6 +1269,7 @@ class _QRResultScreenState extends State<QRResultScreen>
       usageScans,
       onlyIfMissing: false,
     );
+    await _clearCameraDraft();
   }
 
   void _clearValidationHighlights() {
@@ -1392,7 +1396,240 @@ class _QRResultScreenState extends State<QRResultScreen>
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) setState(() {});
+      _restoreCameraDraftIfNeeded();
     });
+  }
+
+  Future<void> _saveCameraDraft(int slotIndex) async {
+    final dp = GlobalState.dataProvider;
+    // Тихо фиксируем валидный несохранённый ввод наработки в раскрытых полях,
+    // чтобы он попал в черновик камеры даже без промежуточного нажатия «✓» (A1).
+    usageCommitter.commitValidDrafts();
+    final problem = problemController.value;
+    String? problemKind;
+    String? problemUuid;
+    if (problem != null) {
+      if (problem == TypicalProblem.other) {
+        problemKind = 'other';
+      } else if (problem == TypicalProblem.empty) {
+        problemKind = 'empty';
+      } else {
+        problemKind = 'uuid';
+        problemUuid = problem.uuid;
+      }
+    }
+    final priority = priorityController.value;
+    final usageList = usageController.value ?? const <UsageUpdate>[];
+    final consumptionList =
+        consumptionController.value ?? const <ConsumptionLine>[];
+    await InspectionCameraDraftStore.save(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+      draft: InspectionCameraDraft(
+        equipmentUuid: widget.machine.uuid,
+        removedEquipment: widget.removedEquipment,
+        removedEquipmentName:
+            widget.removedEquipment ? widget.machine.name : null,
+        comment: descController.text,
+        photos: [
+          imageData1Controller.value,
+          imageData2Controller.value,
+          imageData3Controller.value,
+        ],
+        targetSlot: slotIndex,
+        selectedTaskUuids: [
+          for (final t in equipmentController.selectedTasks) t.uuid,
+        ],
+        problemKind: problemKind,
+        problemUuid: problemUuid,
+        priorityValue: priority?.value?.toString(),
+        componentUuid: componentController.value?.uuid,
+        componentName: componentController.value?.name,
+        componentKind: componentController.value?.kind,
+        componentPath: componentController.value?.path ?? const [],
+        usageUpdates: [
+          for (final u in usageList)
+            if (u.usageParameterUuid != null &&
+                u.usageParameterUuid!.isNotEmpty &&
+                u.usageParameterValue != null)
+              {
+                'usage_parameter_uuid': u.usageParameterUuid,
+                'usage_parameter_value': u.usageParameterValue,
+                'equipment_uuid': u.equipmentUuid ?? widget.machine.uuid,
+                if (u.createdAt != null) 'created_at': u.createdAt,
+              },
+        ],
+        consumptions: [
+          for (final c in consumptionList)
+            {
+              'spare_part_uuid': c.sparePartUuid,
+              'spare_part_name': c.sparePartName,
+              if (c.unitName != null) 'unit_name': c.unitName,
+              'quantity': c.quantity,
+              if (c.normQuantity != null) 'norm_quantity': c.normQuantity,
+            },
+        ],
+        createdAt: InspectionCameraDraftStore.now(),
+      ),
+    );
+  }
+
+  Future<void> _clearCameraDraft() async {
+    final dp = GlobalState.dataProvider;
+    await InspectionCameraDraftStore.clear(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+    );
+  }
+
+  Future<void> _restoreCameraDraftIfNeeded() async {
+    final dp = GlobalState.dataProvider;
+    final draft = InspectionCameraDraftStore.load(
+      dp.stringBox,
+      accountScope: dp.activeAccountScope,
+    );
+    if (draft == null || draft.equipmentUuid != widget.machine.uuid) return;
+    final controllers = [
+      imageData1Controller,
+      imageData2Controller,
+      imageData3Controller,
+    ];
+    _isProcessingConflict = true;
+    try {
+      if (equipmentController.selectedTasks.isEmpty &&
+          draft.selectedTaskUuids.isNotEmpty) {
+        final wanted = draft.selectedTaskUuids.toSet();
+        final available = dp.getTasksForMachine(widget.machine.uuid);
+        final matched = [
+          for (final task in available)
+            if (wanted.contains(task.uuid)) task,
+        ];
+        if (matched.isNotEmpty) {
+          equipmentController.selectedTasks
+            ..clear()
+            ..addAll(matched);
+          equipmentController.value = equipmentController.selectedTasks.toList();
+        }
+      }
+      if (equipmentController.selectedTasks.isEmpty &&
+          problemController.value == null &&
+          draft.problemKind != null) {
+        if (draft.problemKind == 'other') {
+          problemController.value = TypicalProblem.other;
+        } else if (draft.problemKind == 'empty') {
+          problemController.value = TypicalProblem.empty;
+        } else if (draft.problemKind == 'uuid' && draft.problemUuid != null) {
+          for (final tp in dp.typicalProblems) {
+            if (tp.uuid == draft.problemUuid) {
+              problemController.value = tp;
+              break;
+            }
+          }
+        }
+      }
+      if (priorityController.value == null &&
+          draft.priorityValue != null &&
+          draft.priorityValue!.isNotEmpty) {
+        for (final p in Priorities.ALL) {
+          if (p.value.toString() == draft.priorityValue) {
+            priorityController.value = p;
+            break;
+          }
+        }
+      }
+    } finally {
+      _isProcessingConflict = false;
+    }
+    if (componentController.value == null &&
+        draft.componentUuid != null &&
+        draft.componentUuid!.isNotEmpty) {
+      EquipmentComponentItem? restoredComponent;
+      final cached = dp.cachedEquipmentComponents(widget.machine.uuid);
+      if (cached != null) {
+        for (final item in activeEquipmentComponents(cached)) {
+          if (item.uuid == draft.componentUuid) {
+            restoredComponent = item;
+            break;
+          }
+        }
+      } else if (draft.componentName != null &&
+          draft.componentName!.isNotEmpty) {
+        restoredComponent = EquipmentComponentItem(
+          uuid: draft.componentUuid!,
+          kind: (draft.componentKind != null && draft.componentKind!.isNotEmpty)
+              ? draft.componentKind!
+              : 'node',
+          name: draft.componentName!,
+          isActive: true,
+          path: draft.componentPath,
+        );
+      }
+      if (restoredComponent != null) {
+        componentController.value = restoredComponent;
+      }
+    }
+    if ((usageController.value == null || usageController.value!.isEmpty) &&
+        draft.usageUpdates.isNotEmpty) {
+      final restoredUsage = <UsageUpdate>[];
+      for (final raw in draft.usageUpdates) {
+        final paramUuid = (raw['usage_parameter_uuid'] as String? ?? '').trim();
+        final val = raw['usage_parameter_value'];
+        if (paramUuid.isEmpty || val is! num) continue;
+        restoredUsage.add(
+          UsageUpdate(
+            usageParameterUuid: paramUuid,
+            usageParameterValue: val.toDouble(),
+            equipmentUuid:
+                (raw['equipment_uuid'] as String?) ?? widget.machine.uuid,
+            createdAt: raw['created_at'] as String?,
+          ),
+        );
+      }
+      if (restoredUsage.isNotEmpty) {
+        usageController.value = restoredUsage;
+      }
+    }
+    if ((consumptionController.value == null ||
+            consumptionController.value!.isEmpty) &&
+        draft.consumptions.isNotEmpty) {
+      final restoredConsumptions = <ConsumptionLine>[];
+      for (final raw in draft.consumptions) {
+        final spUuid = (raw['spare_part_uuid'] as String? ?? '').trim();
+        final spName = (raw['spare_part_name'] as String? ?? '').trim();
+        final qty = raw['quantity'];
+        if (spUuid.isEmpty || qty is! num) continue;
+        restoredConsumptions.add(
+          ConsumptionLine(
+            sparePartUuid: spUuid,
+            sparePartName: spName,
+            unitName: raw['unit_name'] as String?,
+            quantity: qty.toDouble(),
+            normQuantity: (raw['norm_quantity'] as num?)?.toDouble(),
+          ),
+        );
+      }
+      if (restoredConsumptions.isNotEmpty) {
+        consumptionController.value = restoredConsumptions;
+      }
+    }
+    if (descController.text.isEmpty && draft.comment.isNotEmpty) {
+      descController.text = draft.comment;
+    }
+    for (var i = 0; i < controllers.length && i < draft.photos.length; i++) {
+      if (controllers[i].value.isEmpty && draft.photos[i].isNotEmpty) {
+        controllers[i].value = draft.photos[i];
+      }
+    }
+    final lost = await InspectionCameraDraftStore.retrieveLostPhoto();
+    await _clearCameraDraft();
+    if (!mounted) return;
+    if (lost.base64Data != null && lost.base64Data!.isNotEmpty) {
+      final slot = draft.targetSlot.clamp(0, controllers.length - 1);
+      controllers[slot].value = lost.base64Data!;
+    } else if (lost.errorMessage != null) {
+      _showStateSnack(message: lost.errorMessage!, ok: false);
+    }
+    setState(() {});
   }
 
   @override
