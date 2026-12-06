@@ -84,6 +84,38 @@ part 'data_provider_outbox.dart';
 /// пришло сообщение.
 final _dataLog = Logger('DataProvider');
 
+/// Сводка по анонимным (бесхозным) записям прошлых версий на текущем сервере,
+/// для которых требуется явное подтверждение принадлежности пользователем (A4).
+class UnownedLegacyQueueSummary {
+  final int scans;
+  final int usage;
+  final int problemReports;
+  final int repairs;
+  final int repairEdits;
+
+  const UnownedLegacyQueueSummary({
+    this.scans = 0,
+    this.usage = 0,
+    this.problemReports = 0,
+    this.repairs = 0,
+    this.repairEdits = 0,
+  });
+
+  int get total => scans + usage + problemReports + repairs + repairEdits;
+  bool get requiresRecovery => total > 0;
+  String get statusLabel => 'Требуется восстановление';
+
+  String describeBreakdown() {
+    final parts = <String>[];
+    if (scans > 0) parts.add('осмотры: $scans');
+    if (usage > 0) parts.add('показания наработки: $usage');
+    if (problemReports > 0) parts.add('заявки о проблеме: $problemReports');
+    if (repairs > 0) parts.add('черновики ремонтов: $repairs');
+    if (repairEdits > 0) parts.add('правки ремонтов: $repairEdits');
+    return parts.join(', ');
+  }
+}
+
 /// Запись очереди отправки с владельцем [owner] — работа пользователя
 /// [userUuid] (п. 1.5 отчёта): её считают, показывают и отправляют только
 /// ему. Записи другого обходчика ждут, пока тот снова войдёт на этом
@@ -246,6 +278,7 @@ class DataProvider {
     refreshRejectedScansCount();
     refreshRejectedUsageCount();
     refreshRejectedProblemReportsCount();
+    refreshUnownedLegacyQueueCount();
     _users = userBox.values.toList();
     _loadAccountMemory();
   }
@@ -1301,6 +1334,11 @@ class DataProvider {
       // остаётся ничьей: отдать её первому вошедшему нельзя.
       var owner = (stringBox.get(_accountScopeKey) ?? '').trim();
       if (owner.isEmpty) owner = _currentUserUuid ?? '';
+      // Достоверная связь: если на этом сервере в `userBox` ровно один
+      // локальный профиль с известным uuid (никакой двусмысленности между A и B),
+      // привязываем к нему идемпотентно. При 0 или 2+ профилях оставляем
+      // запись ничьей — для неё нужен явный процесс восстановления A4.
+      if (owner.isEmpty) owner = _uniqueReliableServerUserUuid(ownerServer) ?? '';
       if (owner.isNotEmpty) await _assignOwners(owner);
       await _assignOwnerServers(ownerServer);
       // Отметка — после проставления: оборвись процесс посередине, следующий
@@ -1317,6 +1355,157 @@ class DataProvider {
     // Ключи записей с владельцем и сервером — другие (оба входят в ключ, см.
     // [Scan.key]): переносим записи под них.
     await _rekeyQueues();
+    refreshUnownedLegacyQueueCount();
+  }
+
+  /// Неназначенные (бесхозные) записи прошлых версий на текущем сервере,
+  /// которым требуется явное восстановление владельца (A4).
+  final ValueNotifier<int> unownedLegacyQueueCount = ValueNotifier<int>(0);
+
+  static bool _isOwnerless(QueueOwned record) =>
+      (record.ownerUuid ?? '').trim().isEmpty;
+
+  UnownedLegacyQueueSummary unownedLegacyQueueSummary({String? server}) {
+    final targetServer = server ?? API.baseUrl;
+    int uniqueOwnerless<T extends QueueOwned>(Box<T> primary, Box<T> pending) {
+      final keys = <String>{};
+      for (final box in [primary, pending]) {
+        for (final entry in box.toMap().entries) {
+          final r = entry.value;
+          if (_isOwnerless(r) &&
+              isQueueRecordForServer(r.ownerServer, targetServer)) {
+            keys.add(entry.key.toString());
+          }
+        }
+      }
+      return keys.length;
+    }
+
+    int countOwnerless<T extends QueueOwned>(Box<T> box) => box.values
+        .where(
+          (r) =>
+              _isOwnerless(r) &&
+              isQueueRecordForServer(r.ownerServer, targetServer),
+        )
+        .length;
+
+    return UnownedLegacyQueueSummary(
+      scans: uniqueOwnerless(scanBox, scanPendingBox),
+      usage: uniqueOwnerless(scanUsageBox, scanUsagePendingBox),
+      problemReports: uniqueOwnerless(periodicTaskBox, periodicTaskPendingBox),
+      repairs: countOwnerless(pendingRepairBox),
+      repairEdits: countOwnerless(pendingRepairUpdateBox),
+    );
+  }
+
+  void refreshUnownedLegacyQueueCount() {
+    unownedLegacyQueueCount.value = unownedLegacyQueueSummary().total;
+  }
+
+  /// Возвращает uuid единственного локального профиля в `userBox` для [server],
+  /// если он ровно один и имеет непустой `uuid`. Иначе — `null`.
+  String? _uniqueReliableServerUserUuid(String server) {
+    final usersOnServer = _serverUsersInBox(server);
+    if (usersOnServer.length != 1) return null;
+    final uuid = usersOnServer.single.uuid.trim();
+    return uuid.isEmpty ? null : uuid;
+  }
+
+  /// Локальные профили (кроме `auth_user`), относящиеся к [server].
+  List<User> _serverUsersInBox(String server) {
+    final seenKeys = <String>{};
+    final result = <User>[];
+    for (final entry in userBox.toMap().entries) {
+      final rawKey = entry.key.toString();
+      if (rawKey == 'auth_user') continue;
+      final scoped = parseScopedUserBoxKey(rawKey);
+      if (scoped != null) {
+        if (!isSameServer(stored: scoped.server, current: server)) continue;
+      } else {
+        final userSrv = userServer(entry.value.username);
+        if (userSrv != null &&
+            !isSameServer(stored: userSrv, current: server)) {
+          continue;
+        }
+      }
+      final dedupKey = entry.value.uuid.trim().isNotEmpty
+          ? 'uuid:${entry.value.uuid.trim()}'
+          : 'login:${entry.value.username.trim().toLowerCase()}';
+      if (seenKeys.add(dedupKey)) {
+        result.add(entry.value);
+      }
+    }
+    return result;
+  }
+
+  /// Идемпотентно привязывает бесхозные (`ownerUuid == null`) записи [server]
+  /// к [uuid], сохраняя ключи идемпотентности и пути к файлам вложений.
+  Future<int> _bindOwnerlessRecordsForServer(String uuid, String server) async {
+    final normalizedUuid = uuid.trim();
+    if (normalizedUuid.isEmpty) return 0;
+    await recoverPendingInspectionSubmissionsSafely();
+
+    var bound = 0;
+    final adoptedUsageKeys = <String, String>{};
+    Future<void> bindBox<T extends QueueOwned>(Box<T> box) async {
+      for (final entry in box.toMap().entries) {
+        final record = entry.value;
+        if (!_isOwnerless(record)) continue;
+        if (!isQueueRecordForServer(record.ownerServer, server)) continue;
+        if (_inFlightQueueKeys.contains(entry.key.toString())) continue;
+        final oldKey = entry.key.toString();
+        final oldRecordKey = record is UsageUpdate ? record.key() : null;
+        _setOwner(record, normalizedUuid, server: false);
+        if ((record.ownerServer ?? '').trim().isEmpty) {
+          _setOwner(record, server, server: true);
+        }
+        if (record is UsageUpdate) {
+          final newKey = record.key();
+          if (oldKey != newKey) adoptedUsageKeys[oldKey] = newKey;
+          if (oldRecordKey != null && oldRecordKey != newKey) {
+            adoptedUsageKeys[oldRecordKey] = newKey;
+          }
+        }
+        await box.put(entry.key, record);
+        bound++;
+      }
+    }
+
+    await _draftSwap.runExclusive(() => _scanQueueLock.run(() async {
+          await bindBox<Scan>(scanBox);
+          await bindBox<Scan>(scanPendingBox);
+          await bindBox<UsageUpdate>(scanUsageBox);
+          await bindBox<UsageUpdate>(scanUsagePendingBox);
+          await bindBox<PeriodicTaskRequest>(periodicTaskBox);
+          await bindBox<PeriodicTaskRequest>(periodicTaskPendingBox);
+          await bindBox<PendingRepair>(pendingRepairBox);
+          await bindBox<PendingRepairUpdate>(pendingRepairUpdateBox);
+          if (bound > 0 || adoptedUsageKeys.isNotEmpty) {
+            await _rekeyQueues(extraUsageKeyMap: adoptedUsageKeys);
+          }
+        }));
+
+    if (bound > 0) {
+      refreshQueueCounters();
+    } else {
+      refreshUnownedLegacyQueueCount();
+    }
+    return bound;
+  }
+
+  /// Явное восстановление анонимных записей прошлой версии с подтверждением
+  /// принадлежности текущим пользователем (A4).
+  ///
+  /// Одного входа пользователя недостаточно: без [confirmedByUser] == `true`
+  /// метод ничего не меняет. Чужие записи (с уже заполненным `ownerUuid`) и
+  /// записи другого сервера не затрагиваются никогда.
+  Future<int> claimUnownedLegacyQueueRecords({
+    required bool confirmedByUser,
+  }) async {
+    if (!confirmedByUser) return 0;
+    final owner = (_currentUserUuid ?? '').trim();
+    if (owner.isEmpty) return 0;
+    return _bindOwnerlessRecordsForServer(owner, API.baseUrl);
   }
 
   /// Отметка «владельцы записям прошлых версий проставлены» —
@@ -1386,15 +1575,33 @@ class DataProvider {
         }
       }
     }
-    if (matchedLogins.isEmpty) return;
-    for (final localLogin in matchedLogins) {
-      await stringBox.put(_queueAdoptionKey(localLogin, API.baseUrl), uuid);
+    if (matchedLogins.isNotEmpty) {
+      for (final localLogin in matchedLogins) {
+        await stringBox.put(_queueAdoptionKey(localLogin, API.baseUrl), uuid);
+      }
+      for (final staleKey in staleKeysToRemove) {
+        await userBox.delete(staleKey);
+      }
+      _hasQueueAdoptions = true;
+      await resumeQueueAdoptions();
     }
-    for (final staleKey in staleKeysToRemove) {
-      await userBox.delete(staleKey);
+
+    // Достоверная привязка бесхозных записей (ownerUuid == null) на текущем
+    // сервере: срабатывает ТОЛЬКО если в userBox на этом сервере был ровно один
+    // домиграционный профиль прошлой версии (без uuid — профили с uuid уже
+    // обрабатываются на старте в assignQueueOwners до любого входа) и `sub` его
+    // токена совпадает с `sub` нового входа. Это исключает захват анонимных
+    // записей чужим пользователем B при повторном входе после того, как первый
+    // вход B сохранил его профиль с uuid в userBox (A4).
+    final serverUsers = _serverUsersInBox(API.baseUrl);
+    if (serverUsers.length == 1 &&
+        serverUsers.single.uuid.trim().isEmpty &&
+        jwtSubject(serverUsers.single.JWTToken) == incomingSubject &&
+        unownedLegacyQueueSummary(server: API.baseUrl).requiresRecovery) {
+      await _bindOwnerlessRecordsForServer(uuid, API.baseUrl);
+    } else {
+      refreshUnownedLegacyQueueCount();
     }
-    _hasQueueAdoptions = true;
-    await resumeQueueAdoptions();
   }
 
   /// Записи, отправка которых идёт прямо сейчас: от перекладки «в полёт» до
@@ -2596,6 +2803,7 @@ class DataProvider {
     refreshRejectedScansCount();
     refreshRejectedUsageCount();
     refreshRejectedProblemReportsCount();
+    refreshUnownedLegacyQueueCount();
     invalidateScanTaskCache();
     _refreshActiveRepairsCount();
   }

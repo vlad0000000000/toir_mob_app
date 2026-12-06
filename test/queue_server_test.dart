@@ -1,10 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/data/repair_photo_files.dart';
+import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/model/access_profile.dart';
+import 'package:qr_scan_industry/src/model/pending_repair.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/task.dart';
 import 'package:qr_scan_industry/src/model/task_access.dart';
@@ -785,5 +791,285 @@ void main() {
       expect(isQueueRecordForServer(null, testServer), isTrue);
       expect(isQueueRecordForServer(serverA, null), isTrue);
     });
+  });
+
+  group('миграция бесхозной очереди (A4)', () {
+    late Directory dir;
+    late Directory photosDir;
+    late String previousBaseUrl;
+
+    setUpAll(() {
+      Hive
+        ..registerAdapter(ScanAdapter(), override: true)
+        ..registerAdapter(UsageUpdateAdapter(), override: true)
+        ..registerAdapter(UserAdapter(), override: true)
+        ..registerAdapter(PendingRepairAdapter(), override: true);
+    });
+
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('queue_a4_hive_');
+      photosDir = await Directory.systemTemp.createTemp('queue_a4_photos_');
+      Hive.init(dir.path);
+      RepairPhotoFiles.dirOverrideForTest = photosDir;
+      previousBaseUrl = API.baseUrl;
+      dotenv.testLoad(fileInput: 'API_ENDPOINT=$testServer');
+      API.baseUrl = testServer;
+      API.retryConnectionNow();
+    });
+
+    tearDown(() async {
+      RepairPhotoFiles.dirOverrideForTest = null;
+      API.baseUrl = previousBaseUrl;
+      API.retryConnectionNow();
+      GlobalState.authUser = null;
+      await Hive.close();
+      if (await dir.exists()) await dir.delete(recursive: true);
+      if (await photosDir.exists()) await photosDir.delete(recursive: true);
+    });
+
+    test(
+      'анонимные записи и их фото переживают закрытие/открытие Hive, повторный '
+      'backfill, вход чужого B, сброс чужим, смену сервера и уходят одним '
+      'событием после явного подтверждения владельцем A',
+      () async {
+        final photoBytes = Uint8List.fromList([0xFF, 0xD8, 1, 2, 3, 4, 0xFF, 0xD9]);
+        final photoPath = await RepairPhotoFiles.save(photoBytes);
+
+        // Полностью обезличенные записи прошлой версии (без auth_user и account_scope).
+        final legacyScan = Scan(
+          equipmentUuid: 'eq-1',
+          resultStatus: 'closed',
+          taskUuid: 'task-legacy-1',
+          comment: 'Старый осмотр',
+          eventId: 'evt-legacy-1',
+          ownerUuid: null,
+          ownerServer: null,
+        );
+        final legacyDraft = PendingRepair(
+          localId: 'draft-legacy-1',
+          equipmentUuid: 'eq-1',
+          equipmentName: 'Насос',
+          startedAt: DateTime.utc(2026, 12, 1, 9),
+          createdAt: DateTime.utc(2026, 12, 1, 9),
+          comment: 'Старый черновик',
+          photoPaths: [photoPath],
+          ownerUuid: null,
+          ownerServer: null,
+        );
+
+        var provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+        await provider.scanBox.put(legacyScan.legacyKey(), legacyScan);
+        await provider.pendingRepairBox.put(legacyDraft.localId, legacyDraft);
+
+        // Первый backfill после обновления.
+        await provider.assignQueueOwners();
+        expect(provider.unownedLegacyQueueSummary().requiresRecovery, isTrue);
+        expect(provider.unownedLegacyQueueSummary().total, 2);
+        expect(provider.unownedLegacyQueueCount.value, 2);
+
+        // Уборка фото не удаляет снимок бесхозного черновика.
+        expect(
+          await RepairPhotoFiles.deleteOrphans(provider.referencedPhotoPaths),
+          0,
+        );
+        expect(await File(photoPath).readAsBytes(), photoBytes);
+
+        // Физическое закрытие и повторное открытие Hive + повторный backfill.
+        await Hive.close();
+        Hive.init(dir.path);
+        provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+        await provider.assignQueueOwners();
+        expect(provider.scanBox.length, 1);
+        expect(provider.pendingRepairBox.length, 1);
+        expect(provider.unownedLegacyQueueCount.value, 2);
+
+        // Вход пользователя B сам по себе НЕ присваивает анонимные записи.
+        final userB = User(username: 'walkerB', role: 'walker')
+          ..uuid = 'user-b'
+          ..JWTToken = jwt('user-b');
+        GlobalState.authUser = userB;
+        await provider.userBox.put('auth_user', userB);
+        await provider.adoptLoginQueueRecords(
+          'walkerB',
+          'user-b',
+          accessToken: userB.JWTToken,
+        );
+        expect(provider.myQueuedScansCount, 0);
+        expect(provider.unownedLegacyQueueCount.value, 2);
+
+        // Сброс осмотров чужим пользователем B НЕ удаляет бесхозный осмотр.
+        await provider.deleteMyScans();
+        expect(provider.scanBox.length, 1);
+        expect(provider.unownedLegacyQueueCount.value, 2);
+
+        // Переключение на другой сервер: записи testServer недоступны для захвата.
+        API.baseUrl = serverA;
+        expect(provider.unownedLegacyQueueSummary().total, 0);
+        expect(
+          await provider.claimUnownedLegacyQueueRecords(confirmedByUser: true),
+          0,
+        );
+        expect(provider.unownedLegacyQueueSummary(server: testServer).total, 2);
+
+        // Возвращаемся на testServer (с локальным HTTP-сервером для проверки
+        // однократной отправки) и входим под A.
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final sentEventIds = <String>[];
+        server.listen((req) async {
+          final body = await utf8.decoder.bind(req).join();
+          final idemp = req.headers.value('idempotency-key');
+          if (idemp != null && idemp.isNotEmpty) {
+            sentEventIds.add(idemp);
+          } else if (body.contains('evt-legacy-1')) {
+            sentEventIds.add('evt-legacy-1');
+          }
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'uuid': 'srv-1', 'status': 'closed'}));
+          await req.response.close();
+        });
+        final liveUrl = 'http://127.0.0.1:${server.port}';
+        // Приводим сервер записи к liveUrl для реальной отправки.
+        final storedScan = provider.scanBox.values.single;
+        storedScan.ownerServer = liveUrl;
+        await provider.scanBox.put(provider.scanBox.keys.single, storedScan);
+        final storedDraft = provider.pendingRepairBox.values.single;
+        storedDraft.ownerServer = liveUrl;
+        await provider.pendingRepairBox.put(storedDraft.localId, storedDraft);
+        API.baseUrl = liveUrl;
+
+        final userA = User(username: 'walkerA', role: 'walker')
+          ..uuid = 'user-a'
+          ..JWTToken = jwt('user-a');
+        GlobalState.authUser = userA;
+        await provider.userBox.put('auth_user', userA);
+        provider.startAccessSession();
+
+        // Без явного подтверждения восстановление ничего не привязывает.
+        expect(
+          await provider.claimUnownedLegacyQueueRecords(confirmedByUser: false),
+          0,
+        );
+        expect(provider.unownedLegacyQueueCount.value, 2);
+
+        // После явного подтверждения A записи привязаны идемпотентно.
+        final claimed = await provider.claimUnownedLegacyQueueRecords(
+          confirmedByUser: true,
+        );
+        expect(claimed, 2);
+        expect(provider.unownedLegacyQueueCount.value, 0);
+        expect(provider.myQueuedScansCount, 1);
+        expect(
+          await provider.claimUnownedLegacyQueueRecords(confirmedByUser: true),
+          0,
+        );
+        // Файл снимка по-прежнему на месте и ссылается из черновика A.
+        expect(await File(photoPath).readAsBytes(), photoBytes);
+        expect(provider.pendingRepairBox.values.single.ownerUuid, 'user-a');
+        expect(provider.pendingRepairBox.values.single.photoPaths, [photoPath]);
+
+        // Отправка уходит ровно одним событием с исходным eventId.
+        await provider.syncScansFresh();
+        expect(sentEventIds, ['evt-legacy-1']);
+        expect(provider.myQueuedScansCount, 0);
+      },
+    );
+
+    test(
+      'достоверная связь по единственному профилю с тем же JWT sub привязывает '
+      'идемпотентно, а при двух профилях A/B — оставляет на подтверждение',
+      () async {
+        // 1. Один профиль на сервере, JWT sub совпадает -> автоматическая привязка.
+        final provider1 = await testDataProvider();
+        GlobalState.dataProvider = provider1;
+        await provider1.userBox.put(
+          'walkerA',
+          User(username: 'walkerA', role: 'walker')..JWTToken = jwt('user-a'),
+        );
+        await provider1.scanBox.put(
+          'legacy-1',
+          scan(owner: null, server: testServer, task: 'task-rel-1'),
+        );
+        await provider1.assignQueueOwners();
+        expect(provider1.unownedLegacyQueueCount.value, 1);
+
+        await provider1.adoptLoginQueueRecords(
+          'walkerA',
+          'user-a',
+          accessToken: jwt('user-a'),
+        );
+        expect(provider1.unownedLegacyQueueCount.value, 0);
+        expect(provider1.scanBox.values.single.ownerUuid, 'user-a');
+
+        // 2. Два профиля на сервере (A и B) -> неоднозначность, вход A НЕ
+        //    привязывает анонимную запись без подтверждения.
+        await provider1.scanBox.clear();
+        await provider1.userBox.put(
+          'walkerB',
+          User(username: 'walkerB', role: 'walker')..JWTToken = jwt('user-b'),
+        );
+        await provider1.scanBox.put(
+          'legacy-2',
+          scan(owner: null, server: testServer, task: 'task-amb-2'),
+        );
+        provider1.refreshUnownedLegacyQueueCount();
+        expect(provider1.unownedLegacyQueueCount.value, 1);
+
+        await provider1.adoptLoginQueueRecords(
+          'walkerA',
+          'user-a',
+          accessToken: jwt('user-a'),
+        );
+        expect(provider1.unownedLegacyQueueCount.value, 1);
+        expect(provider1.scanBox.values.single.ownerUuid, isNull);
+      },
+    );
+
+    test(
+      'повторный вход чужого пользователя B после сохранения его профиля в '
+      'userBox НЕ присваивает бесхозные записи без подтверждения',
+      () async {
+        final provider = await testDataProvider();
+        GlobalState.dataProvider = provider;
+        await provider.scanBox.put(
+          'legacy-anon',
+          scan(owner: null, server: testServer, task: 'task-anon-relogin'),
+        );
+        await provider.assignQueueOwners();
+        expect(provider.unownedLegacyQueueCount.value, 1);
+
+        final userB = User(username: 'walkerB', role: 'walker')
+          ..uuid = 'user-b'
+          ..JWTToken = jwt('user-b');
+
+        // 1-й вход B: userBox пуст -> записи остаются бесхозными, addUser
+        // сохраняет профиль B (с непустым uuid) в userBox.
+        await provider.adoptLoginQueueRecords(
+          userB.username,
+          userB.uuid,
+          accessToken: userB.JWTToken,
+        );
+        await provider.addUser(userB);
+        GlobalState.authUser = userB;
+        expect(provider.unownedLegacyQueueCount.value, 1);
+        expect(provider.scanBox.values.single.ownerUuid, isNull);
+
+        // Выход и 2-й вход B: в userBox ровно один профиль B, но с uuid —
+        // записи по-прежнему НЕ привязываются автоматически.
+        await provider.userBox.delete('auth_user');
+        GlobalState.authUser = null;
+        await provider.adoptLoginQueueRecords(
+          userB.username,
+          userB.uuid,
+          accessToken: userB.JWTToken,
+        );
+        expect(provider.unownedLegacyQueueCount.value, 1);
+        expect(provider.scanBox.values.single.ownerUuid, isNull);
+      },
+    );
   });
 }

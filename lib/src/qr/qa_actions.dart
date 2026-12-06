@@ -503,6 +503,42 @@ class _QRActionsState extends State<QRActions> {
     );
   }
 
+  Future<void> _onUnownedLegacyQueue() async {
+    final dp = GlobalState.dataProvider;
+    final summary = dp.unownedLegacyQueueSummary();
+    if (!summary.requiresRecovery) return;
+    final breakdown = summary.describeBreakdown();
+    final confirmed = await showConfirmDialog(
+      context,
+      icon: Icons.restore_page_outlined,
+      tone: DialogTone.warning,
+      title: 'Требуется восстановление очереди',
+      body: 'Найдены неотправленные записи прошлой версии без указанного '
+          'владельца ($breakdown).\n\n'
+          'Они не отправляются автоматически, чтобы чужие данные не ушли от '
+          'вашего имени. Подтвердите принадлежность, только если эти записи '
+          'создавали вы на этом устройстве.',
+      confirmLabel: 'Это мои записи — восстановить',
+      confirmIcon: Icons.check_circle_outline_rounded,
+      cancelLabel: 'Оставить',
+    );
+    if (!confirmed || !mounted) return;
+    final claimed = await dp.claimUnownedLegacyQueueRecords(
+      confirmedByUser: true,
+    );
+    if (!mounted) return;
+    if (claimed > 0) {
+      await showInfoDialog(
+        context,
+        icon: Icons.check_circle_outline_rounded,
+        tone: DialogTone.success,
+        title: 'Записи восстановлены',
+        body: 'Привязано к вашему аккаунту: $claimed. Они будут отправлены '
+            'при следующей синхронизации.',
+      );
+    }
+  }
+
   void _onRejectedCountChanged() => _openConflict();
 
   /// Открывает разбор конфликта, если он есть и мы сейчас на главной.
@@ -648,6 +684,23 @@ class _QRActionsState extends State<QRActions> {
                       count: count,
                       countLabel: ProblemReportStrings.rejectedCount,
                       onTap: _onRejectedProblemReports,
+                    ),
+                  ),
+          ),
+          // Четвёртая — неназначенные записи прошлой версии (A4): требуют
+          // явного подтверждения принадлежности перед отправкой.
+          ValueListenableBuilder<int>(
+            valueListenable: GlobalState.dataProvider.unownedLegacyQueueCount,
+            builder: (context, count, _) => count == 0
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding:
+                        const EdgeInsets.only(bottom: AppConstants.spacingMD),
+                    child: _RejectedScansBanner(
+                      title: 'Требуется восстановление очереди',
+                      count: count,
+                      countLabel: (n) => 'Неназначенных записей: $n',
+                      onTap: _onUnownedLegacyQueue,
                     ),
                   ),
           ),
