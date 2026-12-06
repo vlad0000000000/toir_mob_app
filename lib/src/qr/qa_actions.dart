@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:go_router/go_router.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:qr_scan_industry/src/update_manager.dart';
 import '../../global_state.dart';
 import '../../src/data/data_provider.dart';
@@ -586,10 +587,17 @@ class _QRActionsState extends State<QRActions> {
   }
 
   Future<void> _onInfo() async {
-    final info = await GlobalState.buildInfo();
+    PackageInfo? packageInfo;
+    try {
+      packageInfo = await PackageInfo.fromPlatform();
+    } catch (_) {}
+    final serverAccess =
+        (await GlobalState.hasConnectionToServer) ? 'доступен' : 'не доступен';
+    GlobalState.dataProvider.refreshQueueIndicators();
     if (!mounted) return;
-    // Сводка — markdown-список «параметр: значение»; читается слева
-    // направо, поэтому не по центру, как остальной текст окна.
+    // Сводка строится реактивно из единого источника `queueIndicators` (A6):
+    // при добавлении, переходе «в полёт», отказе сети или доставке окно
+    // обновляется прямо на глазах, без повторного входа в раздел.
     showInfoDialog(
       context,
       icon: Icons.info_outline_rounded,
@@ -597,7 +605,19 @@ class _QRActionsState extends State<QRActions> {
       title: DialogStrings.infoTitle,
       content: Align(
         alignment: Alignment.centerLeft,
-        child: MarkdownBody(data: info),
+        child: ValueListenableBuilder<QueueIndicatorsSnapshot>(
+          valueListenable: GlobalState.dataProvider.queueIndicators,
+          builder: (context, snapshot, _) => MarkdownBody(
+            data: GlobalState.buildInfoFromSnapshot(
+              snapshot: snapshot,
+              serverAccess: serverAccess,
+              appName: packageInfo?.appName ?? '',
+              packageName: packageInfo?.packageName ?? '',
+              version: packageInfo?.version ?? '',
+              buildNumber: packageInfo?.buildNumber ?? '',
+            ),
+          ),
+        ),
       ),
     );
   }

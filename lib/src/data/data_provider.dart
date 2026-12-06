@@ -116,6 +116,73 @@ class UnownedLegacyQueueSummary {
   }
 }
 
+/// Единый реактивный снимок счётчиков очередей текущего пользователя (A6).
+///
+/// Его одновременно читают нижняя строка состояния (`GlobalState.debug`) и
+/// раздел «Сервис → Информация» (`GlobalState.buildInfoFromSnapshot`), чтобы
+/// индикаторы всегда совпадали и обновлялись без повторного входа в раздел.
+class QueueIndicatorsSnapshot {
+  final int scansTotal;
+  final int scansInFlight;
+  final int scansRejected;
+  final int usageTotal;
+  final int usageInFlight;
+  final int usageRejected;
+  final int repairsTotal;
+  final int repairsRejected;
+  final int repairEditsTotal;
+  final int repairEditsRejected;
+  final int problemReportsPending;
+  final int problemReportsRejected;
+
+  const QueueIndicatorsSnapshot({
+    this.scansTotal = 0,
+    this.scansInFlight = 0,
+    this.scansRejected = 0,
+    this.usageTotal = 0,
+    this.usageInFlight = 0,
+    this.usageRejected = 0,
+    this.repairsTotal = 0,
+    this.repairsRejected = 0,
+    this.repairEditsTotal = 0,
+    this.repairEditsRejected = 0,
+    this.problemReportsPending = 0,
+    this.problemReportsRejected = 0,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      other is QueueIndicatorsSnapshot &&
+      other.scansTotal == scansTotal &&
+      other.scansInFlight == scansInFlight &&
+      other.scansRejected == scansRejected &&
+      other.usageTotal == usageTotal &&
+      other.usageInFlight == usageInFlight &&
+      other.usageRejected == usageRejected &&
+      other.repairsTotal == repairsTotal &&
+      other.repairsRejected == repairsRejected &&
+      other.repairEditsTotal == repairEditsTotal &&
+      other.repairEditsRejected == repairEditsRejected &&
+      other.problemReportsPending == problemReportsPending &&
+      other.problemReportsRejected == problemReportsRejected;
+
+  @override
+  int get hashCode => Object.hash(
+        scansTotal,
+        scansInFlight,
+        scansRejected,
+        usageTotal,
+        usageInFlight,
+        usageRejected,
+        repairsTotal,
+        repairsRejected,
+        repairEditsTotal,
+        repairEditsRejected,
+        problemReportsPending,
+        problemReportsRejected,
+      );
+}
+
 /// Запись очереди отправки с владельцем [owner] — работа пользователя
 /// [userUuid] (п. 1.5 отчёта): её считают, показывают и отправляют только
 /// ему. Записи другого обходчика ждут, пока тот снова войдёт на этом
@@ -279,6 +346,8 @@ class DataProvider {
     refreshRejectedUsageCount();
     refreshRejectedProblemReportsCount();
     refreshUnownedLegacyQueueCount();
+    _watchQueueBoxes();
+    refreshQueueIndicators();
     _users = userBox.values.toList();
     _loadAccountMemory();
   }
@@ -973,8 +1042,19 @@ class DataProvider {
     return staged.length;
   }
 
-  /// Осмотры вошедшего обходчика, ожидающие повтора в `scanPendingBox`.
-  int get myInFlightScansCount => countMine(scanPendingBox.values);
+  /// Осмотры вошедшего обходчика, ожидающие повтора в `scanPendingBox`
+  /// (исключая временные дубликаты ключей, уже помеченных отклонёнными в
+  /// основном `scanBox`).
+  int get myInFlightScansCount {
+    var count = 0;
+    for (final entry in scanPendingBox.toMap().entries) {
+      if (!isMine(entry.value)) continue;
+      final primary = scanBox.get(entry.key);
+      if (primary != null && primary.isRejected) continue;
+      count++;
+    }
+    return count;
+  }
 
   /// Неотправленные (не отклонённые) осмотры вошедшего обходчика — без
   /// двойного подсчёта и без учёта дубликата в pending для уже отклонённого.
@@ -1288,8 +1368,18 @@ class DataProvider {
   int get myQueuedUsageCount =>
       _countUniqueMine(scanUsageBox, scanUsagePendingBox);
 
-  /// Наработка вошедшего обходчика в `scanUsagePendingBox`.
-  int get myInFlightUsageCount => countMine(scanUsagePendingBox.values);
+  /// Наработка вошедшего обходчика в `scanUsagePendingBox` (исключая
+  /// временные дубликаты ключей, уже помеченных отклонёнными в `scanUsageBox`).
+  int get myInFlightUsageCount {
+    var count = 0;
+    for (final entry in scanUsagePendingBox.toMap().entries) {
+      if (!isMine(entry.value)) continue;
+      final primary = scanUsageBox.get(entry.key);
+      if (primary != null && primary.isRejected) continue;
+      count++;
+    }
+    return count;
+  }
 
   /// Неотправленная (не отклонённая) наработка вошедшего обходчика — без
   /// двойного подсчёта и без учёта pending-дубликата уже отклонённой записи.
@@ -2799,6 +2889,97 @@ class DataProvider {
   /// Пересчитывает плашки и счётчики очередей — после входа и выхода: они
   /// считают только записи вошедшего обходчика ([isMine]), а сами очереди
   /// при смене аккаунта не меняются, и без пересчёта под B висели бы цифры A.
+  /// Единый реактивный источник всех счётчиков очередей для нижней строки
+  /// статуса и экрана «Сервис → Информация» (A6).
+  final ValueNotifier<QueueIndicatorsSnapshot> queueIndicators =
+      ValueNotifier<QueueIndicatorsSnapshot>(const QueueIndicatorsSnapshot());
+
+  final List<StreamSubscription<BoxEvent>> _queueWatchers = [];
+
+  static bool _isBoxOpenSafe(BoxBase<dynamic> box) {
+    try {
+      return box.isOpen;
+    } on NoSuchMethodError {
+      return true;
+    }
+  }
+
+  void _watchQueueBoxes() {
+    final boxes = <BoxBase<dynamic>>[
+      userBox,
+      scanBox,
+      scanPendingBox,
+      scanUsageBox,
+      scanUsagePendingBox,
+      periodicTaskBox,
+      periodicTaskPendingBox,
+      pendingRepairBox,
+      pendingRepairUpdateBox,
+    ];
+    for (final box in boxes) {
+      if (!_isBoxOpenSafe(box)) continue;
+      try {
+        _queueWatchers.add(box.watch().listen((_) {
+          refreshQueueIndicators();
+        }));
+      } on NoSuchMethodError {
+        // Тестовая заглушка Box без реализации watch().
+      }
+    }
+    if (_isBoxOpenSafe(stringBox)) {
+      try {
+        _queueWatchers.add(stringBox.watch().listen((event) {
+          final key = event.key;
+          if (key is String &&
+              key.startsWith(inspectionSubmissionBundlePrefix)) {
+            refreshQueueIndicators();
+          }
+        }));
+      } on NoSuchMethodError {
+        // Тестовая заглушка Box без реализации watch().
+      }
+    }
+  }
+
+  /// Актуальный снимок счётчиков очередей текущего вошедшего пользователя.
+  QueueIndicatorsSnapshot computeQueueIndicatorsSnapshot() {
+    if (!_isBoxOpenSafe(userBox) ||
+        !_isBoxOpenSafe(scanBox) ||
+        !_isBoxOpenSafe(scanPendingBox) ||
+        !_isBoxOpenSafe(scanUsageBox) ||
+        !_isBoxOpenSafe(scanUsagePendingBox) ||
+        !_isBoxOpenSafe(periodicTaskBox) ||
+        !_isBoxOpenSafe(periodicTaskPendingBox) ||
+        !_isBoxOpenSafe(pendingRepairBox) ||
+        !_isBoxOpenSafe(pendingRepairUpdateBox)) {
+      return queueIndicators.value;
+    }
+    final stagedScans = _isBoxOpenSafe(stringBox) ? myStagedScansCount : 0;
+    final drafts = pendingRepairs;
+    final edits = myPendingRepairUpdates;
+    final rejectedReports = rejectedProblemReports.length;
+    final pendingReports = myQueuedProblemReportsCount - rejectedReports;
+    return QueueIndicatorsSnapshot(
+      scansTotal: myQueuedScansCount + stagedScans,
+      scansInFlight: myInFlightScansCount,
+      scansRejected: rejectedScans.length,
+      usageTotal: myQueuedUsageCount,
+      usageInFlight: myInFlightUsageCount,
+      usageRejected: rejectedUsage.length,
+      repairsTotal: drafts.length,
+      repairsRejected: drafts.where((d) => d.isRejected).length,
+      repairEditsTotal: edits.length,
+      repairEditsRejected: edits.where((e) => e.isRejected).length,
+      problemReportsPending: pendingReports < 0 ? 0 : pendingReports,
+      problemReportsRejected: rejectedReports,
+    );
+  }
+
+  /// Пересчитывает [queueIndicators] из живых боксов и оповещает подписчиков.
+  void refreshQueueIndicators() {
+    queueIndicators.value = computeQueueIndicatorsSnapshot();
+  }
+
   void refreshQueueCounters() {
     refreshRejectedScansCount();
     refreshRejectedUsageCount();
@@ -2806,6 +2987,7 @@ class DataProvider {
     refreshUnownedLegacyQueueCount();
     invalidateScanTaskCache();
     _refreshActiveRepairsCount();
+    refreshQueueIndicators();
   }
 
   void _refreshActiveRepairsCount() {

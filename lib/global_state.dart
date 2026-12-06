@@ -11,7 +11,48 @@ import '../../src/http/api.dart';
 import '../../src/model/user.dart';
 
 class GlobalState {
-  static late DataProvider dataProvider;
+  static DataProvider? _dataProvider;
+
+  static DataProvider get dataProvider {
+    final dp = _dataProvider;
+    if (dp == null) {
+      throw StateError('GlobalState.dataProvider has not been initialized');
+    }
+    return dp;
+  }
+
+  static set dataProvider(DataProvider value) {
+    _dataProvider?.queueIndicators.removeListener(_onQueueIndicatorsChanged);
+    _dataProvider = value;
+    value.queueIndicators.addListener(_onQueueIndicatorsChanged);
+    _syncDebugFromIndicators();
+  }
+
+  static void _onQueueIndicatorsChanged() {
+    _syncDebugFromIndicators();
+  }
+
+  static String _currentServerAccessLabel() {
+    if (API.simulateOffline || API.isServerKnownUnreachable) {
+      return 'не доступен';
+    }
+    if (_cachedResult == false) return 'не доступен';
+    return 'доступен';
+  }
+
+  /// Обновляет нижнюю строку состояния синхронно из единого снимка
+  /// [DataProvider.queueIndicators] при каждом изменении очереди (A6).
+  static void _syncDebugFromIndicators({String? serverAccessOverride}) {
+    final dp = _dataProvider;
+    if (dp == null || !dp.userBox.isOpen) return;
+    final snapshot = dp.queueIndicators.value;
+    final serverAccess = serverAccessOverride ?? _currentServerAccessLabel();
+    final db = 'Осмотров не отправлено: ${snapshot.scansTotal}';
+    final user = dp.userBox.get('auth_user');
+    final loggedUser = user?.username ?? '';
+    GlobalState.debug.value =
+        'Сервер: $serverAccess  |  $db  |  Пользователь: $loggedUser';
+  }
 
   static String digest(String input) {
     return md5.convert(utf8.encode(input)).toString();
@@ -94,61 +135,42 @@ class GlobalState {
     return '$total (${details.join(', ')})';
   }
 
-  static Future<String> buildInfo() async {
-    PackageInfo packageInfo = await PackageInfo.fromPlatform();
-
-    String appName = packageInfo.appName;
-    String packageName = packageInfo.packageName;
-    String version = packageInfo.version;
-    String buildNumber = packageInfo.buildNumber;
-
-    String serverAccess = "доступен";
-    if (!(await GlobalState.hasConnectionToServer)) {
-      serverAccess = "не доступен";
-    }
-    // Только записи вошедшего обходчика: очереди другого аккаунта на этом
-    // телефоне ему не принадлежат (п. 1.5 отчёта).
-    String pendingScans = formatQueueSummary(
-      dataProvider.myQueuedScansCount,
-      inFlight: dataProvider.myInFlightScansCount,
-      rejected: dataProvider.rejectedScans.length,
+  /// Собирает текст раздела «Сервис → Информация» из единого реактивного
+  /// снимка [snapshot] — того же, которым обновляется нижняя строка
+  /// [GlobalState.debug] (A6).
+  static String buildInfoFromSnapshot({
+    required QueueIndicatorsSnapshot snapshot,
+    required String serverAccess,
+    String appName = '',
+    String packageName = '',
+    String version = '',
+    String buildNumber = '',
+  }) {
+    final pendingScans = formatQueueSummary(
+      snapshot.scansTotal,
+      inFlight: snapshot.scansInFlight,
+      rejected: snapshot.scansRejected,
     );
-    String pendingUsageUpdates = formatQueueSummary(
-      dataProvider.myQueuedUsageCount,
-      inFlight: dataProvider.myInFlightUsageCount,
-      rejected: dataProvider.rejectedUsage.length,
+    final pendingUsageUpdates = formatQueueSummary(
+      snapshot.usageTotal,
+      inFlight: snapshot.usageInFlight,
+      rejected: snapshot.usageRejected,
     );
-    // String problems = dataProvider.typicalProblemBox.length.toString();
-    String inventory = dataProvider.inventoryRecords.length.toString();
-
-    String loggedUser = "";
-    if (GlobalState.isAuthorized) {
-      loggedUser = GlobalState.authUser!.username;
-    }
-
-    var lastSyncDate = dataProvider.getLastSyncDate();
-
-    // Ремонты: черновики создания и неотправленные правки. Очередь работает в
-    // фоне, поэтому «Сервис» — единственное место, где видно её состояние
-    // целиком, включая истёкший токен.
-    final drafts = dataProvider.pendingRepairs;
-    final edits = dataProvider.myPendingRepairUpdates;
-    String pendingRepairs = formatQueueSummary(
-      drafts.length,
-      rejected: drafts.where((d) => d.isRejected).length,
+    final inventory = dataProvider.inventoryRecords.length.toString();
+    final loggedUser =
+        GlobalState.isAuthorized ? GlobalState.authUser!.username : '';
+    final lastSyncDate = dataProvider.getLastSyncDate();
+    final pendingRepairs = formatQueueSummary(
+      snapshot.repairsTotal,
+      rejected: snapshot.repairsRejected,
     );
-    String pendingRepairEdits = formatQueueSummary(
-      edits.length,
-      rejected: edits.where((e) => e.isRejected).length,
+    final pendingRepairEdits = formatQueueSummary(
+      snapshot.repairEditsTotal,
+      rejected: snapshot.repairEditsRejected,
     );
-    // Заявки «Проблема»: ждущие отправки (вместе с «в полёте») и отклонённые
-    // отдельно — отклонённые сами не уйдут, и по этой строке видно, что
-    // застряло именно у сервера.
-    final rejectedReports = dataProvider.rejectedProblemReports.length;
-    String pendingProblemReports =
-        (dataProvider.myQueuedProblemReportsCount - rejectedReports).toString();
-    String rejectedProblemReports = rejectedReports.toString();
-    String authState = dataProvider.authExpired.value
+    final pendingProblemReports = snapshot.problemReportsPending.toString();
+    final rejectedProblemReports = snapshot.problemReportsRejected.toString();
+    final authState = dataProvider.authExpired.value
         ? "сессия истекла, нужно войти заново"
         : "в порядке";
 
@@ -182,23 +204,31 @@ class GlobalState {
     """;
   }
 
+  static Future<String> buildInfo() async {
+    PackageInfo? packageInfo;
+    try {
+      packageInfo = await PackageInfo.fromPlatform();
+    } catch (_) {}
+
+    final serverAccess =
+        (await GlobalState.hasConnectionToServer) ? "доступен" : "не доступен";
+    dataProvider.refreshQueueIndicators();
+    _syncDebugFromIndicators(serverAccessOverride: serverAccess);
+    return buildInfoFromSnapshot(
+      snapshot: dataProvider.queueIndicators.value,
+      serverAccess: serverAccess,
+      appName: packageInfo?.appName ?? '',
+      packageName: packageInfo?.packageName ?? '',
+      version: packageInfo?.version ?? '',
+      buildNumber: packageInfo?.buildNumber ?? '',
+    );
+  }
+
   static Future<void> updateDebug() async {
-    String serverAccess = "доступен";
-    if (!(await GlobalState.hasConnectionToServer)) {
-      serverAccess = "не доступен";
-    }
-    String pendingChecks = dataProvider.myQueuedScansCount.toString();
-    // String db =
-    //     "Локальные данные: (оборудование: ${dataProvider.inventoryBox.length.toString()}, пользователи: ${dataProvider.users.length.toString()}, осмотры: ${pendingChecks}, проблемы: ${problems})";
-    String db = "Осмотров не отправлено: ${pendingChecks}";
-
-    String loggedUser = "";
-    if (GlobalState.isAuthorized) {
-      loggedUser = GlobalState.authUser!.username;
-    }
-
-    GlobalState.debug.value =
-        "Сервер: ${serverAccess}  |  ${db}  |  Пользователь: ${loggedUser}";
+    final serverAccess =
+        (await GlobalState.hasConnectionToServer) ? "доступен" : "не доступен";
+    dataProvider.refreshQueueIndicators();
+    _syncDebugFromIndicators(serverAccessOverride: serverAccess);
   }
 
   static bool? _cachedResult;
