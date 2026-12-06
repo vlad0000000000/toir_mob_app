@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
@@ -55,11 +56,15 @@ class QRResultScreen extends StatefulWidget {
   /// пользователя от 08.11.2026.
   final bool removedEquipment;
 
+  /// Подменяемый источник байтов фото (для widget-тестов формы A7).
+  final Future<Uint8List?> Function()? photoBytesPicker;
+
   const QRResultScreen(
     this.machine, {
     super.key,
     required this.openDateTime,
     this.removedEquipment = false,
+    this.photoBytesPicker,
   });
 
   @override
@@ -959,6 +964,7 @@ class _QRResultScreenState extends State<QRResultScreen>
               allowProblem: !widget.removedEquipment,
               onBeforeCameraPick: _saveCameraDraft,
               onAfterCameraPick: _clearCameraDraft,
+              photoBytesPicker: widget.photoBytesPicker,
             ),
           ],
         ),

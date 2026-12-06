@@ -268,6 +268,12 @@ class _ResultControlsState extends State<ResultControls> {
   /// Задача, под которую собран текущий расход.
   String? _lastConsumptionTaskUuid;
 
+  List<SelectImageButtonController> get _photoControllers => [
+        widget.imageData1Controller,
+        widget.imageData2Controller,
+        widget.imageData3Controller,
+      ];
+
   @override
   void initState() {
     super.initState();
@@ -276,6 +282,9 @@ class _ResultControlsState extends State<ResultControls> {
     widget.equipmentDetailController.valueNotifier.addListener(_onTaskChanged);
     widget.consumptionController.valueNotifier.addListener(_onValueChanged);
     widget.componentController?.valueNotifier.addListener(_onValueChanged);
+    for (final c in _photoControllers) {
+      c.valueNotifier.addListener(_onValueChanged);
+    }
     // Каталог ЗИП грузится на входе в экран и не мгновенно. Пока он не приехал,
     // `_unitOf` и остатки отдают пустоту: строки расхода стоят без единиц
     // измерения, а предупреждения о нехватке на складе не показываются вовсе.
@@ -291,6 +300,23 @@ class _ResultControlsState extends State<ResultControls> {
   }
 
   @override
+  void didUpdateWidget(covariant ResultControls oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldPhotos = [
+      oldWidget.imageData1Controller,
+      oldWidget.imageData2Controller,
+      oldWidget.imageData3Controller,
+    ];
+    final newPhotos = _photoControllers;
+    for (var i = 0; i < oldPhotos.length; i++) {
+      if (oldPhotos[i] != newPhotos[i]) {
+        oldPhotos[i].valueNotifier.removeListener(_onValueChanged);
+        newPhotos[i].valueNotifier.addListener(_onValueChanged);
+      }
+    }
+  }
+
+  @override
   void dispose() {
     widget.problemController.valueNotifier.removeListener(_onValueChanged);
     widget.priorityController.valueNotifier.removeListener(_onValueChanged);
@@ -298,6 +324,9 @@ class _ResultControlsState extends State<ResultControls> {
         .removeListener(_onTaskChanged);
     widget.consumptionController.valueNotifier.removeListener(_onValueChanged);
     widget.componentController?.valueNotifier.removeListener(_onValueChanged);
+    for (final c in _photoControllers) {
+      c.valueNotifier.removeListener(_onValueChanged);
+    }
     GlobalState.dataProvider.sparePartsRevision.removeListener(_onValueChanged);
     GlobalState.dataProvider.inventoryRevision
         .removeListener(_onInventoryChanged);
@@ -805,21 +834,14 @@ class _ResultControlsState extends State<ResultControls> {
             _SectionLabel(
               'Фото',
               trailing: _CountChip(
-                count: [
-                  widget.imageData1Controller,
-                  widget.imageData2Controller,
-                  widget.imageData3Controller,
-                ].where((c) => c.value.isNotEmpty).length,
-                total: 3,
+                count:
+                    _photoControllers.where((c) => c.value.isNotEmpty).length,
+                total: _photoControllers.length,
                 label: 'из',
               ),
             ),
             _PhotoStrip(
-              controllers: [
-                widget.imageData1Controller,
-                widget.imageData2Controller,
-                widget.imageData3Controller,
-              ],
+              controllers: _photoControllers,
               onBeforePick: widget.onBeforeCameraPick,
               onAfterPick: widget.onAfterCameraPick,
               photoBytesPicker: widget.photoBytesPicker,
@@ -1722,6 +1744,19 @@ class _PhotoStripState extends State<_PhotoStrip> {
     super.initState();
     for (final c in widget.controllers) {
       c.valueNotifier.addListener(_onChange);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _PhotoStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controllers, widget.controllers)) {
+      for (final c in oldWidget.controllers) {
+        c.valueNotifier.removeListener(_onChange);
+      }
+      for (final c in widget.controllers) {
+        c.valueNotifier.addListener(_onChange);
+      }
     }
   }
 
