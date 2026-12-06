@@ -789,6 +789,47 @@ void main() {
     },
   );
 
+  test(
+    'подтверждённый deleteMyScans удаляет только свои записи, а завершение '
+    'фоновой отправки с 503 не воскрешает удалённый осмотр (A5)',
+    () async {
+      final requestStarted = Completer<void>();
+      final releaseServer = Completer<void>();
+      server.listen((req) async {
+        await req.drain<void>();
+        if (!requestStarted.isCompleted) requestStarted.complete();
+        await releaseServer.future;
+        req.response
+          ..statusCode = 503
+          ..write('Service Unavailable');
+        await req.response.close();
+      });
+
+      final own = _scan(taskUuid: 'task-a5-inflight', ownerUuid: 'user-1');
+      final foreign = _scan(taskUuid: 'task-a5-foreign', ownerUuid: 'user-2');
+      await provider.scanBox.put(own.key(), own);
+      await provider.scanBox.put(foreign.key(), foreign);
+
+      final syncFuture = provider.syncScansFresh();
+      await requestStarted.future;
+      expect(provider.myInFlightScansCount, 1);
+
+      await provider.deleteMyScans();
+      expect(provider.myQueuedScansCount, 0);
+      expect(provider.myInFlightScansCount, 0);
+      expect(provider.scanBox.containsKey(foreign.key()), isTrue);
+
+      releaseServer.complete();
+      await syncFuture;
+
+      expect(provider.myQueuedScansCount, 0);
+      expect(provider.myInFlightScansCount, 0);
+      expect(provider.scanBox.containsKey(own.key()), isFalse);
+      expect(provider.scanPendingBox.containsKey(own.key()), isFalse);
+      expect(provider.scanBox.containsKey(foreign.key()), isTrue);
+    },
+  );
+
   group('карантин фото ремонтов при восстановлении Hive (A2)', () {
     late Directory hiveDir;
     late Directory photosDir;
