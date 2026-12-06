@@ -242,18 +242,18 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     _showDetail(n);
   }
 
-  void _showDetail(AppNotification n) {
+  void _showDetail(AppNotification initial) {
     InventoryRecord? equipment;
-    if (n.equipmentUuid != null) {
+    if (initial.equipmentUuid != null) {
       final matches = GlobalState.dataProvider.inventoryRecords
-          .where((r) => r.uuid == n.equipmentUuid)
+          .where((r) => r.uuid == initial.equipmentUuid)
           .toList();
       if (matches.isNotEmpty) equipment = matches.first;
     }
     Task? task;
-    if (n.inspectionUuid != null) {
+    if (initial.inspectionUuid != null) {
       for (final t in GlobalState.dataProvider.taskBox.values) {
-        if (t.uuid == n.inspectionUuid) {
+        if (t.uuid == initial.inspectionUuid) {
           task = t;
           break;
         }
@@ -268,108 +268,124 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       showDragHandle: true,
       builder: (ctx) {
         final maxHeight = MediaQuery.of(ctx).size.height * 0.85;
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: maxHeight),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(AppConstants.spacingMD, 0,
-                  AppConstants.spacingMD, AppConstants.spacingMD),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    NotificationFormatters.typeLabel(n).toUpperCase(),
-                    style: tt.labelSmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                      letterSpacing: 0.8,
-                    ),
-                  ),
-                  const SizedBox(height: AppConstants.spacingSM),
-                  Text(
-                    n.title.isEmpty ? '—' : n.title,
-                    style: tt.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: AppConstants.spacingMD),
-                  Builder(builder: (_) {
-                    final summary = NotificationFormatters.summaryDescription(n,
-                        multiline: true);
-                    final desc = summary ??
-                        NotificationFormatters.effectiveDescription(n);
-                    if (desc.isEmpty) return const SizedBox.shrink();
-                    return Padding(
-                      padding:
-                          const EdgeInsets.only(bottom: AppConstants.spacingMD),
-                      child: Text(desc, style: tt.bodyMedium),
-                    );
-                  }),
-                  Wrap(
-                    spacing: AppConstants.spacingSM,
-                    runSpacing: AppConstants.spacingSM,
+        return ValueListenableBuilder<List<AppNotification>>(
+          valueListenable: _service.notifications,
+          builder: (ctx, items, _) {
+            // Всегда читаем живой снимок из единого списка службы: так статус
+            // «Новая» / «Просмотрена» в уже открытом листе обновляется тем же
+            // событием прочтения, что список и счётчик (A9).
+            AppNotification n = initial;
+            for (final item in items) {
+              if (item.uuid == initial.uuid) {
+                n = item;
+                break;
+              }
+            }
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxHeight),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(AppConstants.spacingMD, 0,
+                      AppConstants.spacingMD, AppConstants.spacingMD),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      _statusChip(n),
-                      if (n.priorityDisplay != null &&
-                          n.priorityDisplay!.isNotEmpty)
-                        _priorityChip(n),
+                      Text(
+                        NotificationFormatters.typeLabel(n).toUpperCase(),
+                        style: tt.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          letterSpacing: 0.8,
+                        ),
+                      ),
+                      const SizedBox(height: AppConstants.spacingSM),
+                      Text(
+                        n.title.isEmpty ? '—' : n.title,
+                        style: tt.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: AppConstants.spacingMD),
+                      Builder(builder: (_) {
+                        final summary = NotificationFormatters.summaryDescription(
+                            n,
+                            multiline: true);
+                        final desc = summary ??
+                            NotificationFormatters.effectiveDescription(n);
+                        if (desc.isEmpty) return const SizedBox.shrink();
+                        return Padding(
+                          padding: const EdgeInsets.only(
+                              bottom: AppConstants.spacingMD),
+                          child: Text(desc, style: tt.bodyMedium),
+                        );
+                      }),
+                      Wrap(
+                        spacing: AppConstants.spacingSM,
+                        runSpacing: AppConstants.spacingSM,
+                        children: [
+                          _statusChip(n),
+                          if (n.priorityDisplay != null &&
+                              n.priorityDisplay!.isNotEmpty)
+                            _priorityChip(n),
+                        ],
+                      ),
+                      const SizedBox(height: AppConstants.spacingMD),
+                      // «Исполнитель» в сводке по задачам не имеет смысла —
+                      // скрываем по просьбе заказчика.
+                      if (n.notificationType != NotificationTypes.summaryTask)
+                        _metaRow(Icons.person_outline,
+                            NotificationFormatters.executorLabel(n)),
+                      Builder(builder: (_) {
+                        // Для уведомлений о назначении осмотра: показываем дату
+                        // создания самого осмотра (приходит в payload), а ниже
+                        // — когда нам это уведомление прислали.
+                        final src = NotificationFormatters.sourceCreatedAt(n);
+                        final isInspection = n.notificationType ==
+                                NotificationTypes.assignedInspection ||
+                            n.notificationType ==
+                                NotificationTypes.inspectionHighPriority;
+                        if (src != null && isInspection) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _metaRow(
+                                Icons.event_available_rounded,
+                                'Осмотр создан ${NotificationFormatters.formatDateTime(src)}',
+                              ),
+                              _metaRow(
+                                Icons.schedule_rounded,
+                                'Уведомление ${NotificationFormatters.formatDateTime(n.createdAt)}',
+                              ),
+                            ],
+                          );
+                        }
+                        return _metaRow(
+                          Icons.schedule_rounded,
+                          'Создано ${NotificationFormatters.formatDateTime(n.createdAt)}',
+                        );
+                      }),
+                      if (task != null) ...[
+                        const SizedBox(height: AppConstants.spacingLG),
+                        _sectionDivider('Задача'),
+                        ..._buildTaskInfo(
+                          task,
+                          hideComment: n.notificationType ==
+                                  NotificationTypes.assignedInspection ||
+                              n.notificationType ==
+                                  NotificationTypes.inspectionHighPriority,
+                        ),
+                      ],
+                      if (equipment != null) ...[
+                        const SizedBox(height: AppConstants.spacingLG),
+                        _sectionDivider('Оборудование'),
+                        ..._buildEquipmentInfo(equipment),
+                      ],
                     ],
                   ),
-                  const SizedBox(height: AppConstants.spacingMD),
-                  // «Исполнитель» в сводке по задачам не имеет смысла —
-                  // скрываем по просьбе заказчика.
-                  if (n.notificationType != NotificationTypes.summaryTask)
-                    _metaRow(Icons.person_outline,
-                        NotificationFormatters.executorLabel(n)),
-                  Builder(builder: (_) {
-                    // Для уведомлений о назначении осмотра: показываем дату
-                    // создания самого осмотра (приходит в payload), а ниже
-                    // — когда нам это уведомление прислали.
-                    final src = NotificationFormatters.sourceCreatedAt(n);
-                    final isInspection = n.notificationType ==
-                            NotificationTypes.assignedInspection ||
-                        n.notificationType ==
-                            NotificationTypes.inspectionHighPriority;
-                    if (src != null && isInspection) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _metaRow(
-                            Icons.event_available_rounded,
-                            'Осмотр создан ${NotificationFormatters.formatDateTime(src)}',
-                          ),
-                          _metaRow(
-                            Icons.schedule_rounded,
-                            'Уведомление ${NotificationFormatters.formatDateTime(n.createdAt)}',
-                          ),
-                        ],
-                      );
-                    }
-                    return _metaRow(
-                      Icons.schedule_rounded,
-                      'Создано ${NotificationFormatters.formatDateTime(n.createdAt)}',
-                    );
-                  }),
-                  if (task != null) ...[
-                    const SizedBox(height: AppConstants.spacingLG),
-                    _sectionDivider('Задача'),
-                    ..._buildTaskInfo(
-                      task,
-                      hideComment: n.notificationType ==
-                              NotificationTypes.assignedInspection ||
-                          n.notificationType ==
-                              NotificationTypes.inspectionHighPriority,
-                    ),
-                  ],
-                  if (equipment != null) ...[
-                    const SizedBox(height: AppConstants.spacingLG),
-                    _sectionDivider('Оборудование'),
-                    ..._buildEquipmentInfo(equipment),
-                  ],
-                ],
+                ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );

@@ -152,8 +152,12 @@ class AnnouncementCard extends StatelessWidget {
 /// пилюли уведомлений (`_StatusPill`, `_PriorityPill`).
 class _AnnouncementPills extends StatelessWidget {
   final Announcement announcement;
+  final List<Widget> leadingPills;
 
-  const _AnnouncementPills({required this.announcement});
+  const _AnnouncementPills({
+    required this.announcement,
+    this.leadingPills = const [],
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -165,6 +169,7 @@ class _AnnouncementPills extends StatelessWidget {
       runSpacing: 6,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
+        ...leadingPills,
         _Pill(
           label: active
               ? AnnouncementStrings.statusActive
@@ -234,14 +239,19 @@ class _Pill extends StatelessWidget {
 /// Окно объявления снизу — устроено как подробности уведомления: подпись
 /// типа прописными, заголовок, полный текст, пилюли, строки со сроком
 /// показа. У объявления о новой версии со ссылкой — кнопка RuStore.
-/// Открытие — это и есть прочтение.
-Future<void> showAnnouncementDetail(BuildContext context, Announcement a) {
-  if (!a.isRead) unawaited(AnnouncementsService.instance.markRead(a.uuid));
+/// Открытие — это и есть прочтение; уже открытый лист подписан на
+/// [AnnouncementsService.current], чтобы метка прочтения и данные обновлялись
+/// синхронно со списком и счётчиком (A9).
+Future<void> showAnnouncementDetail(
+  BuildContext context,
+  Announcement initial, {
+  bool autoMarkRead = true,
+}) {
+  if (autoMarkRead && !initial.isRead) {
+    unawaited(AnnouncementsService.instance.markRead(initial.uuid));
+  }
   final cs = Theme.of(context).colorScheme;
   final tt = Theme.of(context).textTheme;
-  final uri = a.safeUpdateUri;
-  final from = a.visibleFrom;
-  final until = a.visibleUntil;
 
   Widget metaRow(IconData icon, String text) => Padding(
         padding: const EdgeInsets.only(bottom: 4),
@@ -263,67 +273,92 @@ Future<void> showAnnouncementDetail(BuildContext context, Announcement a) {
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (ctx) => SafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(ctx).size.height * 0.85,
-        ),
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(
-            AppConstants.spacingMD,
-            0,
-            AppConstants.spacingMD,
-            AppConstants.spacingMD,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                AnnouncementStrings.typeLabel(a.isRelease).toUpperCase(),
-                style: tt.labelSmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                  letterSpacing: 0.8,
-                ),
+    builder: (ctx) => ValueListenableBuilder<List<Announcement>>(
+      valueListenable: AnnouncementsService.instance.current,
+      builder: (ctx, items, _) {
+        Announcement a = initial;
+        for (final item in items) {
+          if (item.uuid == initial.uuid) {
+            a = item;
+            break;
+          }
+        }
+        final uri = a.safeUpdateUri;
+        final from = a.visibleFrom;
+        final until = a.visibleUntil;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(ctx).size.height * 0.85,
+            ),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(
+                AppConstants.spacingMD,
+                0,
+                AppConstants.spacingMD,
+                AppConstants.spacingMD,
               ),
-              const SizedBox(height: AppConstants.spacingSM),
-              Text(
-                a.title.isEmpty ? '—' : a.title,
-                style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
-              ),
-              if (a.body.isNotEmpty) ...[
-                const SizedBox(height: AppConstants.spacingMD),
-                Text(a.body, style: tt.bodyMedium),
-              ],
-              const SizedBox(height: AppConstants.spacingMD),
-              _AnnouncementPills(announcement: a),
-              const SizedBox(height: AppConstants.spacingMD),
-              if (from != null)
-                metaRow(
-                  Icons.event_available_rounded,
-                  AnnouncementStrings.visibleFrom(_formatDate(from)),
-                ),
-              if (until != null)
-                metaRow(
-                  Icons.schedule_rounded,
-                  AnnouncementStrings.visibleUntil(_formatDate(until)),
-                ),
-              if (a.isRelease && uri != null) ...[
-                const SizedBox(height: AppConstants.spacingLG),
-                SizedBox(
-                  width: double.infinity,
-                  height: AppConstants.buttonHeight,
-                  child: ElevatedButton.icon(
-                    onPressed: () => openStoreLink(ctx, uri),
-                    icon: const Icon(Icons.arrow_circle_up_rounded, size: 20),
-                    label: const Text(MobileSupportStrings.update),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    AnnouncementStrings.typeLabel(a.isRelease).toUpperCase(),
+                    style: tt.labelSmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                      letterSpacing: 0.8,
+                    ),
                   ),
-                ),
-              ],
-            ],
+                  const SizedBox(height: AppConstants.spacingSM),
+                  Text(
+                    a.title.isEmpty ? '—' : a.title,
+                    style:
+                        tt.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  if (a.body.isNotEmpty) ...[
+                    const SizedBox(height: AppConstants.spacingMD),
+                    Text(a.body, style: tt.bodyMedium),
+                  ],
+                  const SizedBox(height: AppConstants.spacingMD),
+                  _AnnouncementPills(
+                    announcement: a,
+                    leadingPills: [
+                      _Pill(
+                        label: a.isRead ? 'Просмотрена' : 'Новая',
+                        color: a.isRead ? cs.info : cs.primary,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: AppConstants.spacingMD),
+                  if (from != null)
+                    metaRow(
+                      Icons.event_available_rounded,
+                      AnnouncementStrings.visibleFrom(_formatDate(from)),
+                    ),
+                  if (until != null)
+                    metaRow(
+                      Icons.schedule_rounded,
+                      AnnouncementStrings.visibleUntil(_formatDate(until)),
+                    ),
+                  if (a.isRelease && uri != null) ...[
+                    const SizedBox(height: AppConstants.spacingLG),
+                    SizedBox(
+                      width: double.infinity,
+                      height: AppConstants.buttonHeight,
+                      child: ElevatedButton.icon(
+                        onPressed: () => openStoreLink(ctx, uri),
+                        icon: const Icon(Icons.arrow_circle_up_rounded,
+                            size: 20),
+                        label: const Text(MobileSupportStrings.update),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     ),
   );
 }
