@@ -70,6 +70,8 @@ import 'src/data/data_provider.dart';
 import 'src/data/hive_storage_location.dart';
 import 'src/data/session_server.dart';
 import 'src/data/repair_photo_files.dart';
+import 'src/data/repair_photo_quarantine.dart';
+import 'src/data/storage_recovery_journal.dart';
 import 'src/design/app_constants.dart';
 import 'src/design/app_theme.dart';
 import 'src/http/api.dart';
@@ -181,18 +183,58 @@ Future<void> _bootstrapAndRun() async {
 
     _registerHiveAdapters();
 
-    final recoveredQueues = <String>{};
+    Box<String>? openedStringBox;
     Future<Box<T>> openQueueOrGlobalBox<T>(
       String name, {
       String? queueLabel,
+      String? quarantineScope,
     }) async {
+      String? pendingEventId;
       final result = await openGlobalBox<T>(
         name,
         backupDir: hiveDir,
         allowInMemory: false,
+        onBeforeRecovery: (backupPath) async {
+          if (queueLabel != null) {
+            final event =
+                await StorageRecoveryJournal.recordPendingBeforeRecovery(
+              boxName: name,
+              storageArea: queueLabel,
+              backupPath: backupPath,
+              hiveDir: hiveDir,
+              stringBox: openedStringBox,
+            );
+            pendingEventId = event.id;
+          }
+          if (RepairPhotoQuarantine.repairQueueBoxNames
+              .contains(name.toLowerCase())) {
+            await RepairPhotoQuarantine.activateForBox(
+              boxName: name,
+              backupPath: backupPath,
+              accountScope: quarantineScope,
+              serverUrl: API.baseUrl,
+            );
+          }
+        },
       );
-      if (result.hasConfirmedLoss && queueLabel != null) {
-        recoveredQueues.add(queueLabel);
+      if (queueLabel != null) {
+        await StorageRecoveryJournal.finalizeAfterOpen(
+          boxName: name,
+          storageArea: queueLabel,
+          result: result,
+          pendingEventId: pendingEventId,
+          hiveDir: hiveDir,
+          stringBox: openedStringBox,
+        );
+      }
+      if (RepairPhotoQuarantine.repairQueueBoxNames
+              .contains(name.toLowerCase()) &&
+          (result.repaired || result.recreated)) {
+        await RepairPhotoQuarantine.finalizeAfterOpen(
+          boxName: name,
+          hasConfirmedLoss: result.hasConfirmedLoss,
+          backupPath: result.backupPath,
+        );
       }
       return result.box;
     }
@@ -203,6 +245,11 @@ Future<void> _bootstrapAndRun() async {
     final stringBox = await openQueueOrGlobalBox<String>(
       'strings',
       queueLabel: 'служебные настройки и журнал отправки',
+    );
+    openedStringBox = stringBox;
+    await StorageRecoveryJournal.syncMirrors(
+      hiveDir: hiveDir,
+      stringBox: stringBox,
     );
     final accountStore = AccountDataStore.besides(stringBox);
     // Общие справочники прошлой версии — в папку учётки, чьи они были, до
@@ -240,14 +287,18 @@ Future<void> _bootstrapAndRun() async {
       'pending_usage_scans',
       queueLabel: 'показания наработки',
     );
+    final effectiveQuarantineScope =
+        accountScope == 'none' ? null : accountScope;
     final pendingRepairBox = await openQueueOrGlobalBox<PendingRepair>(
       'pending_repairs',
       queueLabel: 'черновики ремонтов',
+      quarantineScope: effectiveQuarantineScope,
     );
     final pendingRepairUpdateBox =
         await openQueueOrGlobalBox<PendingRepairUpdate>(
       'pending_repair_updates',
       queueLabel: 'правки ремонтов',
+      quarantineScope: effectiveQuarantineScope,
     );
     final periodicTaskBox = await openQueueOrGlobalBox<PeriodicTaskRequest>(
       'periodic_tasks',
@@ -285,16 +336,8 @@ Future<void> _bootstrapAndRun() async {
         periodicTaskBox: periodicTaskBox,
         periodicTaskPendingBox: periodicTaskPendingBox,
         activeAccountScope: accountScope,
-        accountStore: accountStore);
-
-    if (recoveredQueues.isNotEmpty) {
-      dataProvider.pendingStorageRecoveryNotice =
-          'На устройстве обнаружено повреждение локального хранилища '
-          '(${recoveredQueues.join(', ')}). Читаемые записи восстановлены, '
-          'а резервная копия повреждённого файла сохранена на устройстве. '
-          'Проверьте неотправленные данные и при необходимости внесите их '
-          'повторно.';
-    }
+        accountStore: accountStore,
+        storageRecoveryDir: hiveDir);
 
   // Справочникам, из которых при открытии выброшены нечитаемые записи, —
   // полный проход при следующей синхронизации: дельта «что изменилось с тех
@@ -364,8 +407,10 @@ Future<void> _bootstrapAndRun() async {
   // Осиротеть файл может по-разному: сбой посреди отправки, чистка Hive,
   // переустановка базы. Каталог со снимками переживает всё это, и без уборки
   // они копились бы вечно (п. 4.1.5 отчёта).
-  unawaited(RepairPhotoFiles.deleteOrphans(dataProvider.referencedPhotoPaths)
-      .then((removed) {
+  unawaited(RepairPhotoFiles.deleteOrphans(
+    dataProvider.referencedPhotoPaths,
+    hiveDir: hiveDir,
+  ).then((removed) {
     if (removed > 0)
       debugPrint('[Photos] удалено осиротевших файлов: $removed');
   }));

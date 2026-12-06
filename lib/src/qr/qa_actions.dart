@@ -43,6 +43,9 @@ class _QRActionsState extends State<QRActions> {
   /// Экран разрешения конфликта уже открыт — второй поверх не открываем.
   bool _conflictOpen = false;
 
+  /// Диалог предупреждения о восстановлении хранилища уже открыт.
+  static bool _recoveryDialogOpen = false;
+
   /// Осмотры, разбор которых обходчик уже открывал и закрыл не решив.
   /// Хранится за сессию экрана: после перезапуска конфликт покажется снова.
   final Set<String> _seenConflicts = {};
@@ -66,18 +69,28 @@ class _QRActionsState extends State<QRActions> {
         // уведомлений, а здесь без разрешения сервис просто не стартует.
         PushNotificationsController.instance.ensureRunning();
         // Сначала показываем предупреждение о потере записей очереди (если
-        // было), и только после его закрытия — разбор конфликта осмотра,
-        // чтобы два окна не открылись друг поверх друга.
-        final recoveryNotice =
-            GlobalState.dataProvider.consumeStorageRecoveryNotice();
-        if (recoveryNotice != null && mounted) {
-          await showInfoDialog(
-            context,
-            icon: Icons.warning_amber_rounded,
-            tone: DialogTone.warning,
-            title: 'Хранилище очередей восстановлено',
-            body: recoveryNotice,
-          );
+        // было), и только после его явного подтверждения — снимаем отметку
+        // (не трогая карантин вложений A2) и открываем разбор конфликта.
+        final dp = GlobalState.dataProvider;
+        final recoveryEvents = dp.pendingStorageRecoveryEvents;
+        final recoveryNotice = dp.peekStorageRecoveryNotice();
+        if (recoveryNotice != null && mounted && !_recoveryDialogOpen) {
+          _recoveryDialogOpen = true;
+          try {
+            await showInfoDialog(
+              context,
+              icon: Icons.warning_amber_rounded,
+              tone: DialogTone.warning,
+              title: 'Хранилище очередей восстановлено',
+              body: recoveryNotice,
+              barrierDismissible: false,
+            );
+            await dp.acknowledgeStorageRecoveryEvents(
+              recoveryEvents.map((e) => e.id),
+            );
+          } finally {
+            _recoveryDialogOpen = false;
+          }
         }
         if (!mounted) return;
         if (_resumeCameraDraftIfNeeded()) return;

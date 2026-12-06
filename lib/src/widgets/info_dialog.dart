@@ -292,9 +292,11 @@ Future<void> showInfoDialog(
   Widget? content,
   String? note,
   String? buttonLabel,
+  bool barrierDismissible = true,
 }) {
   return showDialog<void>(
     context: context,
+    barrierDismissible: barrierDismissible,
     builder: (context) => InfoDialog(
       icon: icon,
       tone: tone,

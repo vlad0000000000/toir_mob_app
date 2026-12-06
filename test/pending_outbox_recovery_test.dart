@@ -1,13 +1,19 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:qr_scan_industry/global_state.dart';
+import 'package:qr_scan_industry/src/data/cache_box_opener.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/data/repair_photo_files.dart';
+import 'package:qr_scan_industry/src/data/repair_photo_quarantine.dart';
 import 'package:qr_scan_industry/src/data/serial_lock.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
+import 'package:qr_scan_industry/src/model/pending_repair.dart';
 import 'package:qr_scan_industry/src/model/periodic_task_request.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
@@ -782,4 +788,207 @@ void main() {
       expect(recreated.createIdempotencyKey, isNot('evt-r'));
     },
   );
+
+  group('карантин фото ремонтов при восстановлении Hive (A2)', () {
+    late Directory hiveDir;
+    late Directory photosDir;
+
+    setUp(() async {
+      Hive.registerAdapter(PendingRepairAdapter(), override: true);
+      hiveDir = await Directory.systemTemp.createTemp('a2_hive_');
+      photosDir = await Directory.systemTemp.createTemp('a2_photos_');
+      RepairPhotoFiles.dirOverrideForTest = photosDir;
+    });
+
+    tearDown(() async {
+      RepairPhotoFiles.dirOverrideForTest = null;
+      if (await hiveDir.exists()) await hiveDir.delete(recursive: true);
+      if (await photosDir.exists()) await photosDir.delete(recursive: true);
+      // Внешний tearDown вызывает `GlobalState.authUser = null`, который читает
+      // `GlobalState.dataProvider.pendingRepairBox`. Подставляем свежеоткрытый
+      // provider с живым боксом.
+      if (!provider.pendingRepairBox.isOpen) {
+        GlobalState.dataProvider = await testDataProvider();
+      }
+    });
+
+    test(
+      'повреждение pending_repairs не даёт deleteOrphans удалить последний снимок '
+      'ни сразу, ни после перезапуска, ни при повторной уборке',
+      () async {
+        final photoBytes = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 0xFF, 0xD9]);
+        final foreignBytes = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 9, 8, 7, 6, 0xFF, 0xD9]);
+        final photoPath = await RepairPhotoFiles.save(photoBytes);
+        final foreignPhotoPath = await RepairPhotoFiles.save(foreignBytes);
+
+        // Закрываем дефолтный бокс из внешнего setUp, чтобы открыть настоящий
+        // файловый бокс pending_repairs в отдельном каталоге.
+        if (Hive.isBoxOpen('pending_repairs')) {
+          await Hive.box<PendingRepair>('pending_repairs').close();
+        }
+        final box = await Hive.openBox<PendingRepair>(
+          'pending_repairs',
+          path: hiveDir.path,
+        );
+        await box.put(
+          'draft-1',
+          PendingRepair(
+            localId: 'draft-1',
+            equipmentUuid: 'eq-1',
+            equipmentName: 'Компрессор',
+            startedAt: DateTime.utc(2026, 12, 1, 10),
+            createdAt: DateTime.utc(2026, 12, 1, 10),
+            comment: 'Сальник',
+            photoPaths: [photoPath],
+            ownerUuid: 'user-1',
+            ownerServer: 'https://srv-a.example',
+          ),
+        );
+        await box.close();
+
+        // Портим байт в середине кадра, чтобы запись не прошла CRC и отбросилась.
+        final hiveFile = File('${hiveDir.path}${Platform.pathSeparator}pending_repairs.hive');
+        final raw = await hiveFile.readAsBytes();
+        final corrupted = Uint8List.fromList(raw);
+        corrupted[corrupted.length ~/ 2] ^= 0xFF;
+        await hiveFile.writeAsBytes(corrupted, flush: true);
+
+        // Восстанавливаем бокс через openGlobalBox с onBeforeRecovery -> карантин.
+        // В hive_ce неудачное openBox оставляет неподписанный Completer с
+        // HiveError в зоне теста — глушим именно его, как в prod_audit_fixes_test.
+        final openedCompleter = Completer<CacheBoxOpenResult<PendingRepair>>();
+        runZonedGuarded(
+          () async {
+            try {
+              openedCompleter.complete(
+                await openGlobalBox<PendingRepair>(
+                  'pending_repairs',
+                  path: hiveDir.path,
+                  backupDir: hiveDir.path,
+                  allowInMemory: false,
+                  onBeforeRecovery: (backupPath) =>
+                      RepairPhotoQuarantine.activateForBox(
+                    boxName: 'pending_repairs',
+                    backupPath: backupPath,
+                    photosDir: photosDir,
+                    accountScope: 'scope-a',
+                    serverUrl: 'https://srv-a.example',
+                  ),
+                ),
+              );
+            } catch (e, st) {
+              if (!openedCompleter.isCompleted) {
+                openedCompleter.completeError(e, st);
+              }
+            }
+          },
+          (error, stack) {
+            if (error is HiveError) return;
+            if (!openedCompleter.isCompleted) {
+              openedCompleter.completeError(error, stack);
+            }
+          },
+        );
+        final opened = await openedCompleter.future;
+        expect(opened.hasConfirmedLoss, isTrue);
+        expect(opened.box.isEmpty, isTrue);
+
+        // Первая уборка сразу после восстановления — ни один файл не удалён.
+        final removedFirst = await RepairPhotoFiles.deleteOrphans(
+          {foreignPhotoPath},
+          hiveDir: hiveDir.path,
+        );
+        expect(removedFirst, 0);
+        expect(await File(photoPath).exists(), isTrue);
+        expect(await File(photoPath).readAsBytes(), photoBytes);
+        expect(await File(foreignPhotoPath).exists(), isTrue);
+
+        // Имитация перезапуска: закрываем и заново открываем уже чистый бокс.
+        await opened.box.close();
+        final reopened = await openGlobalBox<PendingRepair>(
+          'pending_repairs',
+          path: hiveDir.path,
+          backupDir: hiveDir.path,
+          allowInMemory: false,
+        );
+        expect(reopened.hasConfirmedLoss, isFalse);
+
+        // Повторная уборка после перезапуска всё равно удерживает снимок!
+        final removedSecond = await RepairPhotoFiles.deleteOrphans(
+          {foreignPhotoPath},
+          hiveDir: hiveDir.path,
+        );
+        expect(removedSecond, 0);
+        expect(await File(photoPath).exists(), isTrue);
+        expect(await File(photoPath).readAsBytes(), photoBytes);
+
+        // Чужой аккаунт или сервер НЕ может завершить карантин и удалить файл.
+        final wrongAccountRemoved = await RepairPhotoQuarantine.completeRecovery(
+          boxName: 'pending_repairs',
+          liveReferencedPaths: {foreignPhotoPath},
+          photosDir: photosDir,
+          hiveDir: hiveDir.path,
+          expectedAccountScope: 'scope-b',
+          expectedServerUrl: 'https://srv-a.example',
+          removeVerifiedOriginals: true,
+        );
+        expect(wrongAccountRemoved, 0);
+        expect(await File(photoPath).exists(), isTrue);
+
+        // Свой аккаунт и сервер завершает восстановление: копия проверяется по
+        // SHA-256, неупомянутый оригинал можно снять, а чужое вложение цело.
+        final ownRemoved = await RepairPhotoQuarantine.completeRecovery(
+          boxName: 'pending_repairs',
+          liveReferencedPaths: {foreignPhotoPath},
+          photosDir: photosDir,
+          hiveDir: hiveDir.path,
+          expectedAccountScope: 'scope-a',
+          expectedServerUrl: 'https://srv-a.example',
+          removeVerifiedOriginals: true,
+        );
+        expect(ownRemoved, 1);
+        expect(await File(photoPath).exists(), isFalse);
+        expect(await File(foreignPhotoPath).exists(), isTrue);
+        expect(await File(foreignPhotoPath).readAsBytes(), foreignBytes);
+        await reopened.box.close();
+      },
+    );
+
+    test(
+      'прерывание между созданием копии и завершением восстановления удерживает '
+      'все оригиналы до штатного завершения',
+      () async {
+        final photo1Bytes = Uint8List.fromList([0xFF, 0xD8, 11, 22, 33, 0xFF, 0xD9]);
+        final photo2Bytes = Uint8List.fromList([0xFF, 0xD8, 44, 55, 66, 0xFF, 0xD9]);
+        final photo1 = await RepairPhotoFiles.save(photo1Bytes);
+        final photo2 = await RepairPhotoFiles.save(photo2Bytes);
+
+        // Обрыв процесса сразу после копирования первого файла (.pending остался).
+        final interrupted = await RepairPhotoQuarantine.activateForBox(
+          boxName: 'pending_repairs',
+          photosDir: photosDir,
+          accountScope: 'scope-a',
+          serverUrl: 'https://srv-a.example',
+          interruptAfterCopyCountForTest: 1,
+        );
+        expect(interrupted, isNull);
+        expect(
+          await RepairPhotoQuarantine.shouldHoldAllExisting(
+            photosDir: photosDir,
+            hiveDir: hiveDir.path,
+          ),
+          isTrue,
+        );
+
+        // Уборка после прерванного шага не смеет удалить ни первый, ни второй файл.
+        final removed = await RepairPhotoFiles.deleteOrphans(
+          const <String>{},
+          hiveDir: hiveDir.path,
+        );
+        expect(removed, 0);
+        expect(await File(photo1).readAsBytes(), photo1Bytes);
+        expect(await File(photo2).readAsBytes(), photo2Bytes);
+      },
+    );
+  });
 }

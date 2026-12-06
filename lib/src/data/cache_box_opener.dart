@@ -214,7 +214,14 @@ Future<CacheBoxOpenResult<T>> openCacheBox<T>(
       '${readable.firstError == null ? '' : ', первая — ${readable.firstError}'}');
 
   try {
-    await _rewrite<T>(store, name, restoreName, path, readable.records);
+    await _rewrite<T>(
+      store,
+      name,
+      restoreName,
+      path,
+      readable.records,
+      droppedRecords: readable.dropped,
+    );
     return CacheBoxOpenResult(
       await store.openBox<T>(name, path: path, crashRecovery: false),
       droppedRecords: readable.dropped,
@@ -252,6 +259,7 @@ Future<CacheBoxOpenResult<T>> openGlobalBox<T>(
   String? path,
   String? backupDir,
   bool allowInMemory = true,
+  Future<void> Function(String? backupPath)? onBeforeRecovery,
 }) async {
   final store = hive ?? Hive;
   final restoreName = _restoreNameOf(name);
@@ -263,12 +271,16 @@ Future<CacheBoxOpenResult<T>> openGlobalBox<T>(
   }
   if (await store.boxExists(doneName, path: path)) {
     try {
+      final meta = await _readRestoreDoneMeta(store, doneName, path);
       await _finishRestore<T>(store, name, restoreName, path);
       debugPrint('[Hive] глобальный бокс "$name": пересборка прошлого запуска '
           'завершена');
       return CacheBoxOpenResult(
         await store.openBox<T>(name, path: path, crashRecovery: false),
+        droppedRecords: meta.dropped,
         repaired: true,
+        truncatedLoss: meta.truncated,
+        backupPath: meta.backupPath,
       );
     } catch (error) {
       debugPrint('[Hive] глобальный бокс "$name": не удалось завершить '
@@ -314,6 +326,13 @@ Future<CacheBoxOpenResult<T>> openGlobalBox<T>(
     requireSuccess: !allowInMemory,
   );
 
+  // До обрезки, пересоздания или перезаписи бокса уведомляем вызывающего
+  // (например, чтобы поставить вложения ремонтов в карантин A2 и/или
+  // сохранить журнал события восстановления A3 до модификации файла).
+  if (onBeforeRecovery != null) {
+    await onBeforeRecovery(backup);
+  }
+
   final _ReadableRecords<T> readable;
   try {
     readable = await _readReadableRecords<T>(
@@ -350,7 +369,16 @@ Future<CacheBoxOpenResult<T>> openGlobalBox<T>(
       '${readable.firstError == null ? '' : ', первая — ${readable.firstError}'}');
 
   try {
-    await _rewrite<T>(store, name, restoreName, path, readable.records);
+    await _rewrite<T>(
+      store,
+      name,
+      restoreName,
+      path,
+      readable.records,
+      droppedRecords: readable.dropped,
+      truncatedLoss: truncatedLoss,
+      backupPath: backup,
+    );
     final reopened =
         await store.openBox<T>(name, path: path, crashRecovery: false);
     // При любой обрезке файла или отброшенных записях резервную копию НЕ
@@ -629,6 +657,31 @@ Future<_ReadableRecords<T>> _readReadableRecords<T>(
   }
 }
 
+Future<({int dropped, bool truncated, String? backupPath})> _readRestoreDoneMeta(
+  HiveInterface store,
+  String doneName,
+  String? path,
+) async {
+  try {
+    final done = await store.openBox<String>(doneName, path: path);
+    try {
+      final dropped = int.tryParse(done.get('dropped') ?? '') ?? 0;
+      final truncated = done.get('truncated') == '1';
+      final backupPath = done.get('backup_path');
+      return (
+        dropped: dropped,
+        truncated: truncated,
+        backupPath:
+            (backupPath == null || backupPath.isEmpty) ? null : backupPath,
+      );
+    } finally {
+      await done.close();
+    }
+  } catch (_) {
+    return (dropped: 0, truncated: false, backupPath: null);
+  }
+}
+
 /// Пересобирает бокс [name] из [records]: временный бокс → удалить исходный →
 /// наполнить исходный → удалить временный. До удаления исходного любой сбой
 /// оставляет его как был.
@@ -637,8 +690,11 @@ Future<void> _rewrite<T>(
   String name,
   String restoreName,
   String? path,
-  Map<dynamic, T> records,
-) async {
+  Map<dynamic, T> records, {
+  int droppedRecords = 0,
+  bool truncatedLoss = false,
+  String? backupPath,
+}) async {
   final restore = await store.openBox<T>(restoreName, path: path);
   try {
     await restore.clear();
@@ -647,9 +703,17 @@ Future<void> _rewrite<T>(
     await restore.close();
   }
   // Временный записан целиком — только теперь исходный можно удалять.
+  // Сохраняем итоги восстановления в маркер готовности, чтобы при гибели
+  // процесса между этой точкой и возвратом из openGlobalBox следующий запуск
+  // знал точное число утраченных записей и путь бэкапа (A3).
   final done =
       await store.openBox<String>(_restoreDoneNameOf(name), path: path);
   await done.put('done', '1');
+  await done.put('dropped', '$droppedRecords');
+  await done.put('truncated', truncatedLoss ? '1' : '0');
+  if (backupPath != null && backupPath.isNotEmpty) {
+    await done.put('backup_path', backupPath);
+  }
   await done.close();
   await _finishRestore<T>(store, name, restoreName, path);
 }

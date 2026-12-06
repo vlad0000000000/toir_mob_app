@@ -58,6 +58,7 @@ import 'generation_pass.dart';
 import 'mobile_installation.dart';
 import 'pending_repair_swap_coordinator.dart';
 import 'repair_photo_files.dart';
+import 'storage_recovery_journal.dart';
 import '../repairs/repair_delivery.dart';
 import '../repairs/repair_edit_base.dart';
 import 'section_access.dart';
@@ -207,6 +208,10 @@ class DataProvider {
   String get activeAccountScope =>
       _activeScope ??= AccountDataStore.storedScope(stringBox, API.baseUrl);
 
+  /// Каталог Hive, где рядом с боксами лежит устойчивый журнал событий
+  /// восстановления ([StorageRecoveryJournal]).
+  final String? storageRecoveryDir;
+
   DataProvider(
       {required this.api,
       required this.userBox,
@@ -233,7 +238,8 @@ class DataProvider {
       required this.periodicTaskPendingBox,
       this.equipmentComponentBox,
       String? activeAccountScope,
-      AccountDataStore? accountStore})
+      AccountDataStore? accountStore,
+      this.storageRecoveryDir})
       : _activeScope = activeAccountScope,
         _accountStoreOverride = accountStore {
     _loadSupersededDraftIds();
@@ -5034,9 +5040,41 @@ class DataProvider {
   final Map<String, ({int count, DateTime firstAt})> _periodicTaskFailureState =
       {};
 
-  /// Одноразовое предупреждение для обходчика, если при старте пришлось
-  /// восстанавливать или пересоздавать повреждённый бокс очереди отправки.
+  /// Устаревшее поле в памяти — сохранено только для совместимости с тестами;
+  /// в бою события восстановления хранятся на диске ([StorageRecoveryJournal]).
   String? pendingStorageRecoveryNotice;
+
+  /// Неподтверждённые пользователем события восстановления хранилища (A3).
+  List<StorageRecoveryEvent> get pendingStorageRecoveryEvents =>
+      StorageRecoveryJournal.loadUnacknowledged(
+        hiveDir: storageRecoveryDir,
+        stringBox: stringBox,
+      );
+
+  /// Текст предупреждения о неподтверждённых событиях восстановления (не
+  /// сбрасывает статус — снятие происходит только после явного подтверждения
+  /// через [acknowledgeStorageRecoveryEvents]).
+  String? peekStorageRecoveryNotice() {
+    final events = pendingStorageRecoveryEvents;
+    if (events.isNotEmpty) {
+      return StorageRecoveryJournal.formatNotice(events);
+    }
+    return pendingStorageRecoveryNotice;
+  }
+
+  /// Подтверждает показ предупреждения пользователю и сохраняет отметку на
+  /// диске. Карантин вложений ремонтов A2 (`RepairPhotoQuarantine`) при этом
+  /// не снимается.
+  Future<void> acknowledgeStorageRecoveryEvents(
+    Iterable<String> eventIds,
+  ) async {
+    pendingStorageRecoveryNotice = null;
+    await StorageRecoveryJournal.acknowledge(
+      eventIds,
+      hiveDir: storageRecoveryDir,
+      stringBox: stringBox,
+    );
+  }
 
   String? consumeStorageRecoveryNotice() {
     final notice = pendingStorageRecoveryNotice;

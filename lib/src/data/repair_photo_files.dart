@@ -4,6 +4,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'repair_photo_quarantine.dart';
+
 /// Исход чтения локального файла фотографии перед отправкой в очереди.
 enum PhotoReadStatus {
   /// Файл успешно прочитан.
@@ -55,7 +57,18 @@ class RepairPhotoFiles {
 
   static Directory? _cachedDir;
 
-  static Future<Directory> _dir() async {
+  /// Подмена каталога снимков для тестов с настоящими временными файлами.
+  @visibleForTesting
+  static Directory? dirOverrideForTest;
+
+  static Future<Directory> resolveDirectory() async {
+    final override = dirOverrideForTest;
+    if (override != null) {
+      if (!await override.exists()) {
+        await override.create(recursive: true);
+      }
+      return override;
+    }
     final cached = _cachedDir;
     if (cached != null) return cached;
     final docs = await getApplicationDocumentsDirectory();
@@ -66,6 +79,8 @@ class RepairPhotoFiles {
     _cachedDir = dir;
     return dir;
   }
+
+  static Future<Directory> _dir() => resolveDirectory();
 
   /// Сохраняет снимок и возвращает абсолютный путь к файлу.
   ///
@@ -171,17 +186,41 @@ class RepairPhotoFiles {
   /// [referenced] — все пути, упомянутые в очередях **на момент вызова**.
   /// Вызывать только на старте, до того как обходчик успеет снять новый
   /// кадр: иначе гонка удалит только что сохранённый файл.
-  static Future<int> deleteOrphans(Set<String> referenced) async {
+  ///
+  /// При активном карантине восстановления Hive ([RepairPhotoQuarantine]) или
+  /// наличии `.hive.bak*` для боксов ремонтов уборка удерживает существующие
+  /// снимки и не удаляет вложения до завершения процедуры восстановления (A2).
+  static Future<int> deleteOrphans(
+    Set<String> referenced, {
+    String? hiveDir,
+  }) async {
     var removed = 0;
     try {
+      final dir = await _dir();
+      if (await RepairPhotoQuarantine.shouldHoldAllExisting(
+        photosDir: dir,
+        hiveDir: hiveDir,
+      )) {
+        debugPrint(
+          '[Photos] уборка осиротевших отложена: активен карантин восстановления',
+        );
+        return 0;
+      }
       // Сверяем по именам файлов, а не по полным путям: после переустановки
       // каталог мог переехать, и уцелевший снимок с «старым» путём в очереди
       // иначе выглядел бы осиротевшим и был бы удалён.
-      final keep = referenced.map(_basename).toSet();
-      final dir = await _dir();
+      final keep = <String>{
+        ...referenced.map(_basename),
+        ...await RepairPhotoQuarantine.protectedBasenames(
+          photosDir: dir,
+          hiveDir: hiveDir,
+        ),
+      };
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is! File) continue;
-        if (keep.contains(_basename(entity.path))) continue;
+        final name = _basename(entity.path);
+        if (name.startsWith('.')) continue;
+        if (keep.contains(name)) continue;
         await entity.delete();
         removed++;
       }
