@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:logging/logging.dart';
 import 'package:provider/provider.dart';
@@ -63,6 +65,13 @@ class _AppLifecycleObserverState extends State<AppLifecycleObserver>
       // свёрнуто. Не чаще раза в минуту — `resumed` приходит и после камеры,
       // и после системных окон.
       if (GlobalState.isAuthorized) {
+        if (GlobalState.dataProvider.isInstallationRegistrationPending) {
+          unawaited(
+            GlobalState.dataProvider.registerInstallationIfPending(
+              probeConnection: true,
+            ),
+          );
+        }
         GlobalState.dataProvider.refreshSupportStatus(
           maxAge: const Duration(minutes: 1),
         );

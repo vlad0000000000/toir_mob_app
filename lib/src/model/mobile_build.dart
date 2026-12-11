@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:package_info_plus/package_info_plus.dart';
 
 /// Сборка приложения, которой сервер помечает установку
@@ -57,6 +58,13 @@ class MobileBuild {
   static MobileBuild? get known => _known;
 
   static MobileBuild? _known;
+
+  /// Подмена текущей сборки в unit-тестах (без platform channel `PackageInfo`).
+  @visibleForTesting
+  static void setCurrentForTesting(MobileBuild? build) {
+    _known = build;
+    _current = build == null ? null : Future.value(build);
+  }
 
   static Future<MobileBuild?> _read() async {
     final info = await PackageInfo.fromPlatform();

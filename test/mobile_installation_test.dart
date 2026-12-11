@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -279,6 +281,182 @@ void main() {
       expect(decodeStoredSupportStatus('{"status":"obsolete"}', 'b'), isNull);
       expect(decodeStoredSupportStatus('{битое', 'b'), isNull);
       expect(decodeStoredSupportStatus(null, 'b'), isNull);
+    });
+  });
+
+  group('немедленная регистрация после обновления и повтор при возврате сети',
+      () {
+    late Directory dir;
+    late HttpServer server;
+    late String prevBaseUrl;
+    late List<Map<String, dynamic>> putBodies;
+    late int pingCount;
+    Completer<void>? putGate;
+
+    setUpAll(() => Hive.registerAdapter(UserAdapter(), override: true));
+
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('installation_immediate');
+      Hive.init(dir.path);
+      putBodies = [];
+      pingCount = 0;
+      putGate = null;
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        if (request.uri.path == '/v1/system/ping') {
+          pingCount++;
+          request.response
+            ..statusCode = 200
+            ..write('ok');
+          await request.response.close();
+          return;
+        }
+        if (request.method == 'PUT' &&
+            request.uri.path.startsWith('/v1/mobile/installations/')) {
+          final raw = await utf8.decoder.bind(request).join();
+          putBodies.add(jsonDecode(raw) as Map<String, dynamic>);
+          if (putGate != null) {
+            await putGate!.future;
+          }
+          request.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({
+              'status': 'ending_soon',
+              'version_name': '1.1.0',
+              'support_ends_at': '2026-12-31T00:00:00Z',
+              'work_blocked': false,
+            }));
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = 404;
+        await request.response.close();
+      });
+      prevBaseUrl = API.baseUrl;
+      API.baseUrl = 'http://${server.address.address}:${server.port}';
+      API.retryConnectionNow();
+      API.simulateOffline = false;
+      API.onServerReachable = null;
+    });
+
+    tearDown(() async {
+      API.onServerReachable = null;
+      API.simulateOffline = false;
+      API.retryConnectionNow();
+      API.baseUrl = prevBaseUrl;
+      MobileBuild.setCurrentForTesting(null);
+      await server.close(force: true);
+      await Hive.close();
+      await dir.delete(recursive: true);
+    });
+
+    test(
+        'после обновления с 1.0 на 1.1 регистрирует новую сборку и сразу '
+        'применяет статус поддержки без повторного входа', () async {
+      final provider = await testDataProvider();
+      GlobalState.dataProvider = provider;
+      await provider.userBox.put(
+        'auth_user',
+        User(username: 'walker', role: 'walker')
+          ..uuid = 'user-1'
+          ..JWTToken = 'jwt-1',
+      );
+      await provider.ensureInstallationId();
+      await provider.stringBox.put(
+        installationMarkKey('user-1', API.baseUrl),
+        encodeInstallationMark(
+          'android|pakgroup.qr.scanner.prod|1061|1.0.0',
+          DateTime.now(),
+        ),
+      );
+      MobileBuild.setCurrentForTesting(
+        const MobileBuild(
+          platform: 'android',
+          packageName: 'pakgroup.qr.scanner.prod',
+          buildNumber: 1062,
+          versionName: '1.1.0',
+        ),
+      );
+
+      expect(provider.isInstallationRegistrationPending, isTrue);
+
+      await provider.registerInstallation();
+
+      expect(putBodies, hasLength(1));
+      expect(putBodies.single['build_number'], 1062);
+      expect(putBodies.single['version_name'], '1.1.0');
+      expect(provider.isInstallationRegistrationPending, isFalse);
+      expect(provider.supportStatus.value?.status, 'ending_soon');
+      expect(provider.supportStatus.value?.versionName, '1.1.0');
+    });
+
+    test('параллельные вызовы в одной сессии делят один PUT-запрос', () async {
+      final provider = await testDataProvider();
+      GlobalState.dataProvider = provider;
+      await provider.userBox.put(
+        'auth_user',
+        User(username: 'walker', role: 'walker')
+          ..uuid = 'user-1'
+          ..JWTToken = 'jwt-1',
+      );
+      await provider.ensureInstallationId();
+      MobileBuild.setCurrentForTesting(
+        const MobileBuild(
+          platform: 'android',
+          packageName: 'pakgroup.qr.scanner.prod',
+          buildNumber: 1062,
+          versionName: '1.1.0',
+        ),
+      );
+
+      putGate = Completer<void>();
+      final first = provider.registerInstallation();
+      final second = provider.registerInstallation();
+      putGate!.complete();
+      await Future.wait([first, second]);
+
+      expect(putBodies, hasLength(1));
+    });
+
+    test(
+        'при старте без сети повторяет регистрацию сразу после восстановления '
+        'связи', () async {
+      final provider = await testDataProvider();
+      GlobalState.dataProvider = provider;
+      await provider.userBox.put(
+        'auth_user',
+        User(username: 'walker', role: 'walker')
+          ..uuid = 'user-1'
+          ..JWTToken = 'jwt-1',
+      );
+      await provider.ensureInstallationId();
+      MobileBuild.setCurrentForTesting(
+        const MobileBuild(
+          platform: 'android',
+          packageName: 'pakgroup.qr.scanner.prod',
+          buildNumber: 1062,
+          versionName: '1.1.0',
+        ),
+      );
+
+      // Старт без сети: попытка не удаётся, флаг ожидания остаётся.
+      API.simulateOffline = true;
+      API.markServerUnreachable();
+      await provider.registerInstallation();
+      expect(putBodies, isEmpty);
+      expect(provider.isInstallationRegistrationPending, isTrue);
+      expect(provider.supportStatus.value, isNull);
+
+      // Связь вернулась: пинг снимает окно недоступности и сразу уходит PUT.
+      API.simulateOffline = false;
+      await provider.registerInstallationIfPending(probeConnection: true);
+
+      expect(pingCount, 1);
+      expect(putBodies, hasLength(1));
+      expect(putBodies.single['build_number'], 1062);
+      expect(provider.isInstallationRegistrationPending, isFalse);
+      expect(provider.supportStatus.value?.status, 'ending_soon');
     });
   });
 }

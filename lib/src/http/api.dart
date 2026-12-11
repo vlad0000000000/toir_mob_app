@@ -372,10 +372,15 @@ class API {
     _unreachableUntil = DateTime.now().add(offlineWindow);
   }
 
+  /// Сервер ответил (включая пинг живости). Ставит `main.dart`, чтобы
+  /// повторить отложенную регистрацию сборки после старта в офлайне.
+  static void Function()? onServerReachable;
+
   /// Сервер ответил — неважно чем: связь есть, окно снимаем.
   static void markServerReachable() {
     _unreachableUntil = null;
     GlobalState.invalidateConnectionCache();
+    onServerReachable?.call();
   }
 
   /// Забыть отметку недоступности перед действием, которое обходчик запустил

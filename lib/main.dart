@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -140,6 +141,7 @@ bool _pushRouterInitialized = false;
 bool _hiveInitialized = false;
 String? _resolvedHiveDir;
 bool _debugLoopStarted = false;
+bool _connectivityListenerStarted = false;
 
 Future<void> _bootstrapAndRun() async {
   if (_bootstrapping) return;
@@ -488,6 +490,10 @@ Future<void> _bootstrapAndRun() async {
   // 426 — работа версии ограничена: статус с сервера сразу, плашка на
   // главной появится, не дожидаясь сигнала `mobile_support_changed`.
   API.onWorkBlocked = () => unawaited(dataProvider.refreshSupportStatus());
+  // После старта в офлайне первый живой ответ сервера (или пинг) сразу
+  // досылает регистрацию текущей сборки, не дожидаясь 60-секундной синхронизации.
+  API.onServerReachable =
+      () => unawaited(dataProvider.registerInstallationIfPending());
   dataProvider.onInstallationRegistered = () {
     unawaited(PushNotificationsController.instance.ensureRunning());
     // Лента без карточек 1.0, поток с заголовком, объявления — свои.
@@ -582,6 +588,26 @@ Future<void> _bootstrapAndRun() async {
 
     // Фоновые циклы запускаем строго после успешного `runApp`, чтобы при
     // ошибке старта и нажатии «Повторить запуск» они никогда не задвоились.
+    // При восстановленной сессии сразу отправляем номер текущей сборки без
+    // полной синхронизации и без ожидания 60-секундного таймера `startSyncing`.
+    if (GlobalState.isAuthorized) {
+      unawaited(dataProvider.registerInstallation());
+    }
+    if (!kIsWeb && !_connectivityListenerStarted) {
+      _connectivityListenerStarted = true;
+      Connectivity().onConnectivityChanged.listen((results) {
+        final hasTransport = results.any((r) => r != ConnectivityResult.none);
+        if (!hasTransport) return;
+        if (!GlobalState.dataProvider.isInstallationRegistrationPending) {
+          return;
+        }
+        unawaited(
+          GlobalState.dataProvider.registerInstallationIfPending(
+            probeConnection: true,
+          ),
+        );
+      });
+    }
     dataProvider.startSyncing();
     dataProvider.startScanSyncing();
 

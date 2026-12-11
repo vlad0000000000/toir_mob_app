@@ -4666,17 +4666,59 @@ class DataProvider {
   /// `main.dart`: догрузить то, что не загрузилось без связи (объявления).
   void Function()? onMainSyncDone;
 
+  Future<void>? _installationRegistrationInFlight;
+  int? _installationRegistrationSession;
+
+  /// Установка ещё не зарегистрирована в текущей сессии входа (сразу после
+  /// старта/обновления APK или после неудачной попытки без сети).
+  bool get isInstallationRegistrationPending =>
+      GlobalState.isAuthorized && _installationSession != _accessSession;
+
   /// Регистрирует установку на сервере (`PUT /v1/mobile/installations/{uuid}`)
-  /// — после входа, при старте и при появлении связи: зовётся из
-  /// `mainSync`. Не чаще [installationRefreshInterval] для той же сборки:
-  /// по этим запросам сервер считает время последнего подключения.
+  /// — после входа, при старте, при восстановлении связи и в `mainSync`.
+  /// Не чаще [installationRefreshInterval] для той же сборки: по этим запросам
+  /// сервер считает время последнего подключения.
   ///
   /// Ошибки не бросает: без регистрации приложение работает как 1.0, а
-  /// следующая попытка — со следующим проходом синхронизации.
+  /// следующая попытка — при появлении связи или на следующем проходе
+  /// синхронизации.
   ///
   /// Первый раз в сессии входа ([_installationSession]) регистрирует без
-  /// оглядки на интервал.
-  Future<void> registerInstallation({DateTime? now}) async {
+  /// оглядки на интервал. Параллельные вызовы в рамках одной сессии делят
+  /// один идущий запрос.
+  Future<void> registerInstallation({DateTime? now}) {
+    final session = _accessSession;
+    final inFlight = _installationRegistrationInFlight;
+    if (inFlight != null && _installationRegistrationSession == session) {
+      return inFlight;
+    }
+    late final Future<void> run;
+    run = _registerInstallationImpl(now: now).whenComplete(() {
+      if (identical(_installationRegistrationInFlight, run)) {
+        _installationRegistrationInFlight = null;
+        _installationRegistrationSession = null;
+      }
+    });
+    _installationRegistrationInFlight = run;
+    _installationRegistrationSession = session;
+    return run;
+  }
+
+  /// Повторяет регистрацию установки, если в этой сессии она ещё не прошла
+  /// (например, приложение обновили и открыли без сети). При [probeConnection]
+  /// сначала проверяет доступность сервера пингом, минуя окно недоступности.
+  Future<void> registerInstallationIfPending({
+    bool probeConnection = false,
+  }) async {
+    if (!isInstallationRegistrationPending) return;
+    if (probeConnection) {
+      if (!await api.isAlive()) return;
+    }
+    if (!isInstallationRegistrationPending) return;
+    await registerInstallation();
+  }
+
+  Future<void> _registerInstallationImpl({DateTime? now}) async {
     // Пользователь и сессия — до первого ожидания: вышли или вошёл другой за
     // это время — регистрация и отметка относились бы к разным аккаунтам.
     final user = GlobalState.authUser;
