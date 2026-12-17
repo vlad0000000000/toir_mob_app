@@ -209,6 +209,19 @@ class _ResultControlsState extends State<ResultControls> {
     final componentController = widget.componentController;
     if (componentController == null) return;
     final selectedTasks = widget.equipmentDetailController.selectedTasks;
+    final taskScopes = [
+      for (final task in selectedTasks) task.issuedTargetComponentUuid,
+    ];
+    // Выбрана задача на конкретный компонент (блок или узел): поле выбора
+    // компонента скрыто, осмотр идёт по компоненту из задачи. Сбрасываем ранее
+    // выбранный вручную компонент, чтобы он не перекрыл цель задачи.
+    if (hasComponentTargetedTask(taskScopes)) {
+      _lastComponentTasksSignature = selectedTasks.map((t) => t.uuid).join('|');
+      if (componentController.value != null) {
+        componentController.value = null;
+      }
+      return;
+    }
     final signature = selectedTasks.map((t) => t.uuid).join('|');
     final tasksChanged = signature != _lastComponentTasksSignature;
     final allowed = _allowedComponents;

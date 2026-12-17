@@ -784,12 +784,14 @@ class _QRResultScreenState extends State<QRResultScreen>
         .cachedEquipmentComponents(widget.machine.uuid);
     if (cached == null) return true;
     final active = activeEquipmentComponents(cached);
+    final taskScopes = [
+      for (final task in equipmentController.selectedTasks)
+        task.issuedTargetComponentUuid,
+    ];
+    if (hasComponentTargetedTask(taskScopes)) return false;
     final allowed = allowedInspectionComponents(
       active: active,
-      taskScopes: [
-        for (final task in equipmentController.selectedTasks)
-          task.issuedTargetComponentUuid,
-      ],
+      taskScopes: taskScopes,
     );
     return allowed.any((item) => item.uuid == chosen.uuid);
   }
@@ -813,12 +815,31 @@ class _QRResultScreenState extends State<QRResultScreen>
 
     // Компонент — один на весь пакет, зафиксированный до окна подтверждения:
     // осмотры и заявка «Проблема» ложатся на него (бэкенд `c5d685d`).
+    // Если выбраны задачи на конкретный компонент (поле выбора скрыто и
+    // `component == null`), сами задачи закрываются по своей цели на сервере,
+    // а привязанная к пакету проблема/прямой осмотр наследует общий компонент
+    // этих задач.
+    final inheritedTaskComponent = component == null
+        ? commonTaskComponent([
+            for (final task in equipmentController.selectedTasks)
+              (
+                targetUuid: task.targetComponentUuid,
+                issuedUuid: task.issuedTargetComponentUuid,
+                path: task.nodeLabel,
+              ),
+          ])
+        : null;
     for (var scan in scans) {
       if ((scan.eventId ?? '').trim().isEmpty) {
         scan.eventId = Scan.newEventId();
       }
+      final isDirectScan = scan.taskUuid == null || scan.taskUuid!.isEmpty;
+      final directUuid = component?.uuid ?? inheritedTaskComponent?.uuid;
+      final directPath = component?.pathLabel ?? inheritedTaskComponent?.path;
       if (component != null) {
         scan = scan.withComponent(component.uuid, component.pathLabel);
+      } else if (isDirectScan && directUuid != null) {
+        scan = scan.withComponent(directUuid, directPath);
       }
       if (scan.resultStatus == 'open') {
         scan.resultStatus = 'closed';
@@ -838,8 +859,8 @@ class _QRResultScreenState extends State<QRResultScreen>
           },
           // Ключ события — один на все повторы отправки этой заявки.
           eventId: Scan.newEventId(),
-          componentUuid: component?.uuid,
-          componentPath: component?.pathLabel,
+          componentUuid: directUuid,
+          componentPath: directPath,
           linkedScanEventId: scan.eventId,
         ));
       }
@@ -1546,7 +1567,12 @@ class _QRResultScreenState extends State<QRResultScreen>
     } finally {
       _isProcessingConflict = false;
     }
+    final restoredScopes = [
+      for (final task in equipmentController.selectedTasks)
+        task.issuedTargetComponentUuid,
+    ];
     if (componentController.value == null &&
+        !hasComponentTargetedTask(restoredScopes) &&
         draft.componentUuid != null &&
         draft.componentUuid!.isNotEmpty) {
       EquipmentComponentItem? restoredComponent;

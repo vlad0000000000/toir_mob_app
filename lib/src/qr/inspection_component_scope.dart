@@ -59,21 +59,60 @@ List<EquipmentComponentItem> allowedInspectionComponents({
   ];
 }
 
+/// Есть ли среди выбранных задач хотя бы одна, выданная на конкретный
+/// компонент (блок или узел). Для таких задач выбор компонента в форме осмотра
+/// скрывается, а осмотр проводится по компоненту самой задачи.
+bool hasComponentTargetedTask(Iterable<String?> taskScopes) =>
+    taskScopes.any((scope) => scope != null && scope.isNotEmpty);
+
+/// Общий компонент выбранных задач — для прямого осмотра/заявки «Проблема»,
+/// созданных в том же пакете, когда выбор компонента скрыт. Возвращает запись,
+/// только если выбрана хотя бы одна задача и **все** выбранные задачи имеют
+/// один и тот же непустой компонент (блок или узел).
+({String uuid, String? path})? commonTaskComponent(
+  Iterable<({String? targetUuid, String? issuedUuid, String? path})> tasks,
+) {
+  String? commonUuid;
+  String? commonPath;
+  var count = 0;
+  for (final task in tasks) {
+    count++;
+    final candidate =
+        (task.targetUuid != null && task.targetUuid!.isNotEmpty)
+            ? task.targetUuid
+            : task.issuedUuid;
+    if (candidate == null || candidate.isEmpty) return null;
+    if (commonUuid == null) {
+      commonUuid = candidate;
+      commonPath =
+          (task.path != null && task.path!.isNotEmpty) ? task.path : null;
+    } else if (commonUuid != candidate) {
+      return null;
+    } else if (commonPath == null &&
+        task.path != null &&
+        task.path!.isNotEmpty) {
+      commonPath = task.path;
+    }
+  }
+  if (count == 0 || commonUuid == null) return null;
+  return (uuid: commonUuid, path: commonPath);
+}
+
 /// Есть ли смысл показывать выбор компонента в форме осмотра.
 ///
-/// Для прямого осмотра достаточно непустого [allowed]. Для задач выбор нужен,
-/// если есть более одного варианта или единственный вариант сужает цель хотя
-/// бы одной выбранной задачи (например, задача на всё оборудование при одном
-/// компоненте у станка). Когда все выбранные задачи уже выданы ровно на этот
-/// единственный узел или блок без активных подузлов — уточнять некуда.
-/// Исключение — [hasRefinedRework]: на доработке со старым уточнением
-/// обходчику может понадобиться сбросить его обратно к цели задачи.
+/// Для прямого осмотра достаточно непустого [allowed]. Если среди выбранных
+/// задач есть хотя бы одна, выданная на конкретный компонент (блок или узел),
+/// поле выбора компонента не показывается — осмотр проводится по компоненту
+/// из задачи. Для задач на всё оборудование (`''`) выбор показывается, если
+/// есть хотя бы один доступный компонент (или на доработке с прежним
+/// уточнением нужно дать возможность сбросить его к цели задачи).
 bool canRefineInspectionComponent({
   required List<EquipmentComponentItem> allowed,
   required List<String?> taskScopes,
   bool hasRefinedRework = false,
 }) {
   if (allowed.isEmpty) return false;
+  if (hasComponentTargetedTask(taskScopes)) return false;
   if (taskScopes.isEmpty || hasRefinedRework) return true;
   if (allowed.length > 1) return true;
   final singleUuid = allowed.single.uuid;

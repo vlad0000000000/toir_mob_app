@@ -117,8 +117,11 @@ void main() {
       expect(_allowed(const ['b-1', 'b-2']), isEmpty);
     });
 
-    test('canRefineInspectionComponent скрывает выбор, когда уточнять некуда',
-        () {
+    test(
+        'canRefineInspectionComponent скрывает выбор при задаче на компонент '
+        '(блок или узел) и оставляет для прямого осмотра и задач на всё '
+        'оборудование', () {
+      // Прямой осмотр — показываем выбор.
       expect(
         canRefineInspectionComponent(
           allowed: _tree,
@@ -126,6 +129,7 @@ void main() {
         ),
         isTrue,
       );
+      // Задача на всё оборудование — показываем выбор.
       expect(
         canRefineInspectionComponent(
           allowed: [_item('b-1', kind: 'block')],
@@ -133,17 +137,19 @@ void main() {
         ),
         isTrue,
       );
+      // Задача на блок (даже с подузлами) — выбор скрыт.
+      expect(
+        canRefineInspectionComponent(
+          allowed: _tree.sublist(0, 3),
+          taskScopes: const ['b-1'],
+        ),
+        isFalse,
+      );
+      // Задача на узел — выбор скрыт (в том числе на доработке).
       expect(
         canRefineInspectionComponent(
           allowed: [_item('n-3')],
           taskScopes: const ['n-3'],
-        ),
-        isFalse,
-      );
-      expect(
-        canRefineInspectionComponent(
-          allowed: [_item('b-1', kind: 'block')],
-          taskScopes: const ['b-1'],
         ),
         isFalse,
       );
@@ -153,14 +159,56 @@ void main() {
           taskScopes: const ['n-3'],
           hasRefinedRework: true,
         ),
+        isFalse,
+      );
+      // Доработка задачи на всё оборудование с прежним уточнением — выбор виден.
+      expect(
+        canRefineInspectionComponent(
+          allowed: [_item('n-3')],
+          taskScopes: const [''],
+          hasRefinedRework: true,
+        ),
         isTrue,
       );
+      // Мультивыбор с хотя бы одной задачей на компонент — выбор скрыт.
       expect(
         canRefineInspectionComponent(
           allowed: [_item('n-2', parent: 'b-1')],
           taskScopes: const ['', 'b-1', 'n-2'],
         ),
-        isTrue,
+        isFalse,
+      );
+    });
+
+    test('commonTaskComponent возвращает общий компонент задач пакета', () {
+      expect(commonTaskComponent(const []), isNull);
+      expect(
+        commonTaskComponent(const [
+          (targetUuid: 'b-1', issuedUuid: 'b-1', path: 'Первый блок'),
+        ]),
+        (uuid: 'b-1', path: 'Первый блок'),
+      );
+      expect(
+        commonTaskComponent(const [
+          (targetUuid: 'n-1', issuedUuid: 'b-1', path: 'Первый блок › узел 1'),
+          (targetUuid: 'n-1', issuedUuid: 'n-1', path: 'Первый блок › узел 1'),
+        ]),
+        (uuid: 'n-1', path: 'Первый блок › узел 1'),
+      );
+      // Разные компоненты или задача на всё оборудование — общего компонента нет.
+      expect(
+        commonTaskComponent(const [
+          (targetUuid: 'b-1', issuedUuid: 'b-1', path: 'Первый блок'),
+          (targetUuid: 'b-2', issuedUuid: 'b-2', path: 'Второй блок'),
+        ]),
+        isNull,
+      );
+      expect(
+        commonTaskComponent(const [
+          (targetUuid: 'b-1', issuedUuid: 'b-1', path: 'Первый блок'),
+          (targetUuid: '', issuedUuid: '', path: null),
+        ]),
+        isNull,
       );
     });
 
@@ -171,13 +219,25 @@ void main() {
           cached: null,
           allowComponentPicker: true,
           selectedTaskCount: 1,
-          issuedTargetComponentUuid: 'b-1',
+          issuedTargetComponentUuid: '',
           targetComponentUuid: 'n-1',
           selectedComponent: null,
         ),
         isFalse,
       );
-      // Активное уточнение при 1 задаче и видимом выборе — явный сброс.
+      // Активное уточнение при 1 задаче на всё оборудование и видимом выборе — явный сброс.
+      expect(
+        shouldResetReworkComponent(
+          cached: _tree,
+          allowComponentPicker: true,
+          selectedTaskCount: 1,
+          issuedTargetComponentUuid: '',
+          targetComponentUuid: 'n-1',
+          selectedComponent: null,
+        ),
+        isTrue,
+      );
+      // Задача на конкретный блок: поле выбора скрыто, активное уточнение не сбрасываем молча.
       expect(
         shouldResetReworkComponent(
           cached: _tree,
@@ -187,7 +247,7 @@ void main() {
           targetComponentUuid: 'n-1',
           selectedComponent: null,
         ),
-        isTrue,
+        isFalse,
       );
       // Активное уточнение при мультивыборе или удалённом оборудовании — не сбрасываем.
       expect(
@@ -195,7 +255,7 @@ void main() {
           cached: _tree,
           allowComponentPicker: true,
           selectedTaskCount: 2,
-          issuedTargetComponentUuid: 'b-1',
+          issuedTargetComponentUuid: '',
           targetComponentUuid: 'n-1',
           selectedComponent: null,
         ),
@@ -206,13 +266,13 @@ void main() {
           cached: _tree,
           allowComponentPicker: false,
           selectedTaskCount: 1,
-          issuedTargetComponentUuid: 'b-1',
+          issuedTargetComponentUuid: '',
           targetComponentUuid: 'n-1',
           selectedComponent: null,
         ),
         isFalse,
       );
-      // Старое уточнение отключено в кэше — автосброс, даже при мультивыборе.
+      // Старое уточнение отключено в кэше — автосброс, даже при скрытом выборе и мультивыборе.
       final deactivated = [
         _item('b-1', kind: 'block'),
         const EquipmentComponentItem(
@@ -240,7 +300,7 @@ void main() {
           cached: _tree,
           allowComponentPicker: true,
           selectedTaskCount: 1,
-          issuedTargetComponentUuid: 'b-1',
+          issuedTargetComponentUuid: '',
           targetComponentUuid: 'n-1',
           selectedComponent: _item('n-2', parent: 'b-1'),
         ),
@@ -481,7 +541,7 @@ void main() {
             returned: true,
             reviewRevision: 1,
           ),
-          issuedTargetComponentUuid: 'b-1',
+          issuedTargetComponentUuid: '',
           targetComponentUuid: 'n-1',
           targetPath: 'Привод › Узел 1',
         );
@@ -574,6 +634,145 @@ void main() {
         await tester.pump();
 
         expect(component.value, isNull);
+      },
+    );
+
+    testWidgets(
+      'при выборе задачи на блок или узел скрывает поле «Компонент» и '
+      'сбрасывает ранее выбранный вручную компонент',
+      (tester) async {
+        final provider = (await tester.runAsync(() async {
+          await signInBeforeProvider();
+          final p = await testDataProvider();
+          await p.equipmentComponentBox!.put(
+            'eq-1',
+            jsonEncode([
+              {
+                'uuid': 'b-1',
+                'parent_uuid': null,
+                'kind': 'block',
+                'name': 'Первый блок',
+                'position': 0,
+                'is_active': true,
+                'path': ['Первый блок'],
+              },
+              {
+                'uuid': 'n-1',
+                'parent_uuid': 'b-1',
+                'kind': 'node',
+                'name': 'узел 1',
+                'position': 0,
+                'is_active': true,
+                'path': ['Первый блок', 'узел 1'],
+              },
+            ]),
+          );
+          return p;
+        }))!;
+        GlobalState.dataProvider = provider;
+        Settings.dataProvider = provider;
+
+        const machine = InventoryRecord(
+          id: 1,
+          uuid: 'eq-1',
+          name: 'Трансформатор ТМ-400',
+          typeModel: 'ТМ-400',
+          serialNumber: 'TM400-7781',
+        );
+        final blockTask = Task(
+          uuid: 't-block',
+          comment: null,
+          resultStatus: 'scheduled',
+          targetType: 'periodic',
+          periodicTask: null,
+          equipmentUuid: 'eq-1',
+          photos: const [],
+          roles: const [],
+          issuedTargetComponentUuid: 'b-1',
+          targetComponentUuid: 'b-1',
+          targetPath: 'Первый блок',
+        );
+        final wholeEquipmentTask = Task(
+          uuid: 't-whole',
+          comment: null,
+          resultStatus: 'scheduled',
+          targetType: 'periodic',
+          periodicTask: null,
+          equipmentUuid: 'eq-1',
+          photos: const [],
+          roles: const [],
+          issuedTargetComponentUuid: '',
+          targetComponentUuid: '',
+          targetPath: '',
+        );
+
+        final descController = TextEditingController();
+        final img1 = SelectImageButtonController();
+        final img2 = SelectImageButtonController();
+        final img3 = SelectImageButtonController();
+        final priority = AnyController<Priority>();
+        final problem = AnyController<TypicalProblem>();
+        final usage = AnyController<List<UsageUpdate>>();
+        final consumption = AnyController<List<ConsumptionLine>>();
+        final component = AnyController<EquipmentComponentItem>()
+          ..value = const EquipmentComponentItem(
+            uuid: 'n-1',
+            parentUuid: 'b-1',
+            kind: 'node',
+            name: 'узел 1',
+            isActive: true,
+            path: ['Первый блок', 'узел 1'],
+          );
+        final detailController = EquipmentDetailController();
+        addTearDown(() {
+          descController.dispose();
+          img1.dispose();
+          img2.dispose();
+          img3.dispose();
+          priority.dispose();
+          problem.dispose();
+          usage.dispose();
+          consumption.dispose();
+          component.dispose();
+          detailController.dispose();
+        });
+
+        await tester.pumpWidget(MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ResultControls(
+                descController: descController,
+                imageData1Controller: img1,
+                imageData2Controller: img2,
+                imageData3Controller: img3,
+                priorityController: priority,
+                problemController: problem,
+                machine: machine,
+                equipmentDetailController: detailController,
+                usageController: usage,
+                consumptionController: consumption,
+                componentController: component,
+              ),
+            ),
+          ),
+        ));
+
+        // До выбора задачи поле «Компонент» видно и держит выбранный узел.
+        expect(find.text(InspectionComponentStrings.title), findsOneWidget);
+        expect(component.value?.uuid, 'n-1');
+
+        // Выбираем задачу на блок: поле скрывается, ручной выбор сбрасывается.
+        detailController.toggleTaskSelection(blockTask);
+        await tester.pump();
+        expect(find.text(InspectionComponentStrings.title), findsNothing);
+        expect(component.value, isNull);
+
+        // Снимаем задачу на блок и выбираем задачу на всё оборудование: поле снова видно.
+        detailController.toggleTaskSelection(blockTask);
+        detailController.toggleTaskSelection(wholeEquipmentTask);
+        await tester.pump();
+        expect(find.text(InspectionComponentStrings.title), findsOneWidget);
       },
     );
 
