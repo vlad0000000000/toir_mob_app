@@ -33,9 +33,17 @@ void main() {
       expect(isRetryableScanError(AuthExpiredException()), isTrue);
     });
 
-    test('сбой сервера (5xx) — повторяем', () {
+    test('сбой сервера (5xx) и временные 408/429 — повторяем', () {
       expect(
         isRetryableScanError(Exception('Внутренняя ошибка [HTTP 500]')),
+        isTrue,
+      );
+      expect(
+        isRetryableScanError(Exception('Request Timeout [HTTP 408]')),
+        isTrue,
+      );
+      expect(
+        isRetryableScanError(Exception('Too Many Requests [HTTP 429]')),
         isTrue,
       );
     });

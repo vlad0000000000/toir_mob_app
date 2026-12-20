@@ -198,7 +198,7 @@ bool isRetryableScanError(Object error) {
   // `idempotency_key_in_progress` — [ServerFailureException.isTransient].
   if (error is ServerFailureException && error.isTransient) return true;
   final status = scanErrorStatusCode(error);
-  return status != null && status >= 500;
+  return status != null && (status >= 500 || status == 408 || status == 429);
 }
 
 /// Текст, которым методы `API` отвечают на пустой токен.

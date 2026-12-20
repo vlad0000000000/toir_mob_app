@@ -1009,6 +1009,17 @@ class ScanConflictStrings {
   static const String copied = 'Список скопирован';
 
   static const String retry = 'Повторить отправку';
+  static const String sending = 'Отправка…';
+  static const String sentSuccess = 'Осмотр отправлен';
+  static const String deferredOffline =
+      'Нет связи с сервером — осмотр сохранён в очереди и отправится '
+      'автоматически';
+  static const String waitingForUsage =
+      'Осмотр сохранён в очереди и отправится после показаний наработки';
+  static const String retryFailed =
+      'Не удалось повторить отправку. Попробуйте ещё раз.';
+  static const String deleteFailed =
+      'Не удалось удалить осмотр. Попробуйте ещё раз.';
 
   /// Заголовок кнопки, когда обходчик поправил количества. Отличается от
   /// [retry] намеренно: «повторить» и «отправить исправленное» — разные
@@ -1331,6 +1342,8 @@ class DialogStrings {
   static const String createRepair = 'Создать ремонт';
 
   static const String syncNoConnection = 'Отсутствует соединение с сервером';
+  static const String syncUnexpectedError =
+      'Не удалось завершить синхронизацию. Попробуйте ещё раз.';
   static const String syncAllDone = 'Все данные успешно синхронизированы';
   static const String syncScansDone =
       'Все данные и осмотры успешно синхронизированы';

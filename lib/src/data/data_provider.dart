@@ -469,12 +469,28 @@ class DataProvider {
   final GenerationPass<void> _scanSync = GenerationPass<void>();
   final GenerationPass<void> _periodicTaskSync = GenerationPass<void>();
   final GenerationPass<int> _pendingRepairsSync = GenerationPass<int>();
+  final GenerationPass<int> _pendingRepairUpdatesSync = GenerationPass<int>();
 
   /// Координатор замены черновиков «на всё оборудование» и восстановления
   /// оборванных замен: держит общий замок для записи/удаления и дедупликацию
   /// параллельных нажатий по `localId`.
   final PendingRepairSwapCoordinator _draftSwap =
       PendingRepairSwapCoordinator();
+
+  /// Сигнал пробуждения фонового цикла очередей (`startScanSyncing`): при
+  /// ручном повторе снимает 5–60-секундную паузу, а если цикл в этот момент
+  /// уже выполняет шаг, запоминает отложенное пробуждение в `_outboxWakePending`.
+  Completer<void>? _outboxWake;
+  bool _outboxWakePending = false;
+
+  void wakeOutboxLoop() {
+    final wake = _outboxWake;
+    if (wake != null && !wake.isCompleted) {
+      wake.complete();
+    } else {
+      _outboxWakePending = true;
+    }
+  }
 
   /// Замок очереди осмотров: «Сбросить осмотры» ([deleteMyScans]) и
   /// перекладка осмотра между основным боксом и «в полёте» (`_moveScan`) не
@@ -525,8 +541,6 @@ class DataProvider {
     }
     return committed;
   }
-
-  bool _isSyncingRepairUpdates = false;
 
   /// Ключ кэша актуальных ППР в `stringBox`.
   static const String pprCacheKey = 'ppr_active';
@@ -2741,6 +2755,7 @@ class DataProvider {
   Future<void> retryRejectedProblemReport(String key) async {
     final task = periodicTaskBox.get(key);
     if (task == null || !task.isRejected || !isMine(task)) return;
+    API.retryConnectionNow();
     _periodicTaskFailureState.remove(key);
     final pending = periodicTaskPendingBox.get(key);
     if (pending != null && isMine(pending)) {
@@ -2749,6 +2764,7 @@ class DataProvider {
     }
     await periodicTaskBox.put(key, task.withRejection(null));
     refreshRejectedProblemReportsCount();
+    wakeOutboxLoop();
   }
 
   /// Заявку, отклонённую по компоненту (отключили, удалили), — на всё
@@ -2763,6 +2779,7 @@ class DataProvider {
         !isMine(task)) {
       return;
     }
+    API.retryConnectionNow();
     _periodicTaskFailureState.remove(key);
     final pending = periodicTaskPendingBox.get(key);
     if (pending != null && isMine(pending)) {
@@ -2771,6 +2788,7 @@ class DataProvider {
     }
     await periodicTaskBox.put(key, task.withoutComponent(Scan.newEventId()));
     refreshRejectedProblemReportsCount();
+    wakeOutboxLoop();
   }
 
   /// Выбрасывает отклонённую заявку. Осмотр «Другое» с тем же комментарием
@@ -2799,10 +2817,12 @@ class DataProvider {
   Future<void> retryRejectedUsage(String key) async {
     final usage = scanUsageBox.get(key);
     if (usage == null || !usage.isRejected || !isMine(usage)) return;
+    API.retryConnectionNow();
     _usageFailureState.remove(key);
     usage.lastError = null;
     await scanUsageBox.put(key, usage);
     refreshRejectedUsageCount();
+    wakeOutboxLoop();
   }
 
   /// Выбрасывает отклонённую наработку.

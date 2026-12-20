@@ -41,6 +41,18 @@ class ScanConflictScreen extends StatefulWidget {
 class _ScanConflictScreenState extends State<ScanConflictScreen>
     with HoldsSessionSignOut<ScanConflictScreen> {
   bool _isBusy = false;
+  bool _isDeleting = false;
+
+  /// Снимок состояния конфликта на время запроса: методы повтора сразу
+  /// очищают `lastError`, `lastShortages`, `componentUuid` или `usageUpdates`
+  /// в Hive до ответа сервера, и без снимка экран во время ожидания слетал бы
+  /// на общую заглушку и `genericHint`.
+  String? _frozenError;
+  String? _frozenShortages;
+  bool? _frozenComponentRefused;
+  bool? _frozenCanResendWithoutUsage;
+
+  final ScrollController _scrollController = ScrollController();
 
   /// Расход, который правит обходчик.
   ///
@@ -90,6 +102,12 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     GlobalState.dataProvider.ensureSparePartsLoaded();
   }
 
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
   /// Осмотр перечитываем из очереди, а не держим переданный объект.
   ///
   /// После повтора отправки сервер мог отказать заново и с другой причиной —
@@ -99,9 +117,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   Scan get _scan =>
       GlobalState.dataProvider.scanBox.get(widget.scan.key()) ?? widget.scan;
 
+  String? get _effectiveError => _isBusy ? _frozenError : _scan.lastError;
+  String? get _effectiveShortages =>
+      _isBusy ? _frozenShortages : _scan.lastShortages;
+
   /// Причину прогоняем через словарь переводов: в очереди могла остаться
   /// английская строка сервера, записанная прежней версией приложения.
-  String get _reason => scanStoredReason(_scan.lastError);
+  String get _reason => scanStoredReason(_effectiveError);
 
   /// Отказ именно из-за остатков — тогда показываем, чего и сколько не хватает.
   ///
@@ -109,30 +131,30 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// только как запасной вариант — для осмотров, отклонённых до того, как
   /// бэкенд начал отдавать `shortages`.
   bool get _isStockShortage =>
-      (_scan.lastShortages ?? '').isNotEmpty ||
+      (_effectiveShortages ?? '').isNotEmpty ||
       _reason == ScanQueueStrings.errorInsufficientStock;
 
   /// Задачу уже выполнил другой исполнитель — общая задача или задача
   /// направления закрывается один раз. Окончательно: повторять нечего.
-  bool get _isClosedByOther => isClosedByOtherReason(_scan.lastError);
+  bool get _isClosedByOther => isClosedByOtherReason(_effectiveError);
 
   /// Задачу взял другой, но ещё не закрыл: её могут переназначить обратно,
   /// поэтому повтор остаётся — в отличие от [_isClosedByOther].
-  bool get _isTakenByOther => isTakenByOtherReason(_scan.lastError);
+  bool get _isTakenByOther => isTakenByOtherReason(_effectiveError);
 
   /// Отказ прошлой версии: взял или закрыл — неизвестно. Повтор доступен,
   /// ответ сервера заменит причину точной.
   bool get _isTakenOrClosedLegacy =>
-      isTakenOrClosedLegacyReason(_scan.lastError);
+      isTakenOrClosedLegacyReason(_effectiveError);
 
   /// Задачу сняли на сервере (404): удалили её или оборудование, либо
   /// передали другому направлению. Повтор остаётся — задачу могут вернуть.
-  bool get _isWithdrawn => isTaskWithdrawnReason(_scan.lastError);
+  bool get _isWithdrawn => isTaskWithdrawnReason(_effectiveError);
 
   /// Задачу пропустили: по расписанию выдана следующая (бэкенд `5a789dc`).
   /// Окончательно, как и закрытая другим: снятый экземпляр не вернётся, а
   /// результат на новую задачу не переносим (решение 18.11).
-  bool get _isMissed => isTaskMissedReason(_scan.lastError);
+  bool get _isMissed => isTaskMissedReason(_effectiveError);
 
   /// Повтор ничего не даст — кнопки повтора нет, остаётся удалить.
   bool get _isFinal => _isClosedByOther || _isMissed;
@@ -144,43 +166,39 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// к цели задачи (`reset_component=true`) доступен, пока он ещё не
   /// применялся — то же условие, что в `resendScanWithoutComponent`.
   bool get _isComponentRefused =>
-      isComponentRefusalReason(_scan.lastError) &&
-      (_scan.componentUuid != null ||
-          ((_scan.taskUuid ?? '').isNotEmpty &&
-              _scan.isRework &&
-              !_scan.resetComponent));
+      _isBusy && _frozenComponentRefused != null
+          ? _frozenComponentRefused!
+          : isComponentRefusalReason(_effectiveError) &&
+              (_scan.componentUuid != null ||
+                  ((_scan.taskUuid ?? '').isNotEmpty &&
+                      _scan.isRework &&
+                      !_scan.resetComponent));
 
-  Future<void> _resendWithoutComponent() async {
-    if (_isBusy) return;
-    setState(() => _isBusy = true);
-    await GlobalState.dataProvider.resendScanWithoutComponent(
-      widget.scan.key(),
-    );
-    if (!mounted) return;
-    _closeIfSettled();
-  }
+  Future<void> _resendWithoutComponent() => _runRetry(
+        () => GlobalState.dataProvider.resendScanWithoutComponent(
+          widget.scan.key(),
+        ),
+      );
 
   /// Отказ из-за встроенной наработки (`usage_updates`), при том что в осмотре
   /// есть другие данные (задача, фото, неисправность или расход ЗИП), которые
   /// можно отправить без наработки, не теряя работу обходчика.
   bool get _canResendWithoutUsage =>
-      (_scan.usageUpdates ?? '').isNotEmpty &&
-      isUsageRefusalReason(_scan.lastError) &&
-      ((_scan.taskUuid ?? '').isNotEmpty ||
-          (_scan.files?.isNotEmpty ?? false) ||
-          (_scan.actualConsumptions ?? '').isNotEmpty ||
-          (_scan.isOtherFault ?? false) ||
-          (_scan.faultUuid ?? '').isNotEmpty);
+      _isBusy && _frozenCanResendWithoutUsage != null
+          ? _frozenCanResendWithoutUsage!
+          : (_scan.usageUpdates ?? '').isNotEmpty &&
+              isUsageRefusalReason(_effectiveError) &&
+              ((_scan.taskUuid ?? '').isNotEmpty ||
+                  (_scan.files?.isNotEmpty ?? false) ||
+                  (_scan.actualConsumptions ?? '').isNotEmpty ||
+                  (_scan.isOtherFault ?? false) ||
+                  (_scan.faultUuid ?? '').isNotEmpty);
 
-  Future<void> _resendWithoutUsage() async {
-    if (_isBusy) return;
-    setState(() => _isBusy = true);
-    await GlobalState.dataProvider.resendScanWithoutUsage(
-      widget.scan.key(),
-    );
-    if (!mounted) return;
-    _closeIfSettled();
-  }
+  Future<void> _resendWithoutUsage() => _runRetry(
+        () => GlobalState.dataProvider.resendScanWithoutUsage(
+          widget.scan.key(),
+        ),
+      );
 
   /// Снимки осмотра. Лежат в записи строками base64 — разбираем один раз на
   /// экран, а не на каждый кадр. Битый кадр пропускаем: экран должен
@@ -309,7 +327,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   List<(String, double, double, String)>? _serverShortages(
     List<ConsumptionLine> consumptions,
   ) {
-    final raw = _scan.lastShortages;
+    final raw = _effectiveShortages;
     if (raw == null || raw.isEmpty) return null;
     try {
       final decoded = jsonDecode(raw);
@@ -368,7 +386,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// склеить две разные строки расхода в одну было бы легко. Пустая карта —
   /// сервер чисел не прислал, тогда остаток берётся из локального справочника.
   Map<String, double> get _availableByUuid {
-    final raw = _scan.lastShortages;
+    final raw = _effectiveShortages;
     if (raw == null || raw.isEmpty) return const {};
     try {
       final decoded = jsonDecode(raw);
@@ -549,67 +567,164 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     return false;
   }
 
+  void _showSnack(String message, {bool isError = false}) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    messenger.clearSnackBars();
+    messenger.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 3),
+        backgroundColor: isError ? cs.error : null,
+        content: Text(
+          message,
+          style: isError ? tt.bodyMedium?.copyWith(color: cs.onError) : null,
+        ),
+      ),
+    );
+  }
+
+  void _scrollToReason() {
+    if (!_scrollController.hasClients) return;
+    _scrollController.animateTo(
+      0,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+    );
+  }
+
+  void _freezeConflictSnapshot({required bool deleting}) {
+    final componentRefused = _isComponentRefused;
+    final canResendWithoutUsage = _canResendWithoutUsage;
+    setState(() {
+      _isBusy = true;
+      _isDeleting = deleting;
+      _frozenError = _scan.lastError;
+      _frozenShortages = _scan.lastShortages;
+      _frozenComponentRefused = componentRefused;
+      _frozenCanResendWithoutUsage = canResendWithoutUsage;
+    });
+  }
+
+  void _clearBusySnapshot({bool reloadConsumptions = false}) {
+    setState(() {
+      _isBusy = false;
+      _isDeleting = false;
+      _frozenError = null;
+      _frozenShortages = null;
+      _frozenComponentRefused = null;
+      _frozenCanResendWithoutUsage = null;
+      if (reloadConsumptions) {
+        _lines = _consumptionsFromScan();
+        _originalQuantities = _quantitiesOf(_lines);
+      }
+    });
+  }
+
+  Future<void> _runRetry(Future<ScanRetryOutcome> Function() action) async {
+    if (_isBusy) return;
+    _freezeConflictSnapshot(deleting: false);
+    ScanRetryOutcome? outcome;
+    Object? unexpectedError;
+    try {
+      outcome = await action();
+    } catch (error) {
+      unexpectedError = error;
+    }
+    if (!mounted) return;
+    if (unexpectedError != null) {
+      final left = GlobalState.dataProvider.scanBox.get(widget.scan.key());
+      _showSnack(ScanConflictStrings.retryFailed, isError: true);
+      if (left == null || !left.isRejected) {
+        // Отказ уже снят в Hive — запись ушла в активную очередь, и оставлять
+        // экран с пустой причиной нельзя.
+        _close();
+        return;
+      }
+      _clearBusySnapshot();
+      return;
+    }
+    _handleRetryOutcome(outcome!);
+  }
+
   /// Отправляет исправленный расход: переписывает позиции в очереди и снимает
   /// отметку об отказе.
-  Future<void> _sendEdited() async {
-    if (_isBusy) return;
-    setState(() => _isBusy = true);
+  Future<void> _sendEdited() {
     final kept = _lines.where((line) => line.quantity > 0).toList();
-    await GlobalState.dataProvider.retryRejectedScanWithConsumption(
-      widget.scan.key(),
-      // При первичном закрытии пустой расход не отправляем (`null` — списания
-      // не будет). На доработке (`isRework`) отсутствие поля оставило бы на
-      // сервере расход прошлой ревизии, поэтому полное удаление позиций
-      // передаём явно как `'[]'`, чтобы сервер очистил расход и вернул ЗИП.
-      actualConsumptions: kept.isEmpty
-          ? (_scan.isRework ? '[]' : null)
-          : jsonEncode([
-              for (final line in kept)
-                {
-                  'spare_part_uuid': line.sparePartUuid,
-                  'quantity': line.quantity,
-                },
-            ]),
-      consumptionNames: kept.isEmpty
-          ? null
-          : jsonEncode({
-              for (final line in kept) line.sparePartUuid: line.sparePartName,
-            }),
+    return _runRetry(
+      () => GlobalState.dataProvider.retryRejectedScanWithConsumption(
+        widget.scan.key(),
+        // При первичном закрытии пустой расход не отправляем (`null` — списания
+        // не будет). На доработке (`isRework`) отсутствие поля оставило бы на
+        // сервере расход прошлой ревизии, поэтому полное удаление позиций
+        // передаём явно как `'[]'`, чтобы сервер очистил расход и вернул ЗИП.
+        actualConsumptions: kept.isEmpty
+            ? (_scan.isRework ? '[]' : null)
+            : jsonEncode([
+                for (final line in kept)
+                  {
+                    'spare_part_uuid': line.sparePartUuid,
+                    'quantity': line.quantity,
+                  },
+              ]),
+        consumptionNames: kept.isEmpty
+            ? null
+            : jsonEncode({
+                for (final line in kept) line.sparePartUuid: line.sparePartName,
+              }),
+      ),
     );
-    if (!mounted) return;
-    _closeIfSettled();
   }
 
   /// Повтор отправки: снимаем отметку об отказе, и очередь берёт осмотр снова.
   ///
   /// Осмысленно ровно после того, как администратор пополнил склад. Если он
   /// этого не сделал, сервер откажет тем же текстом, и экран откроется опять.
-  Future<void> _retry() async {
-    if (_isBusy) return;
-    setState(() => _isBusy = true);
-    await GlobalState.dataProvider.retryRejectedScan(widget.scan.key());
-    if (!mounted) return;
-    _closeIfSettled();
-  }
+  Future<void> _retry() => _runRetry(
+        () => GlobalState.dataProvider.retryRejectedScan(widget.scan.key()),
+      );
 
-  /// Закрываем экран, только когда разбирать больше нечего: осмотр уехал либо
-  /// ждёт связи в очереди. Если сервер отказал снова — остаёмся здесь и
-  /// показываем свежую причину. Раньше экран закрывался всегда, и повторный
-  /// отказ обходчик находил заново в списке, уже без связи с нажатием.
-  ///
-  /// После правки расхода перечитываем и сами позиции: сервер мог отказать
-  /// снова, и в списке нехватки должны стоять уже исправленные количества.
-  void _closeIfSettled() {
-    final left = GlobalState.dataProvider.scanBox.get(widget.scan.key());
-    if (left == null || !left.isRejected) {
-      _close();
-      return;
+  /// Обрабатывает исход ручного повтора: закрывает экран, когда разбирать
+  /// больше нечего, и явно сообщает причину; при повторном отказе остаётся
+  /// здесь, прокручивает экран к плашке причины и показывает текст отказа.
+  void _handleRetryOutcome(ScanRetryOutcome outcome) {
+    switch (outcome) {
+      case ScanRetryOutcome.authExpired:
+        // Тихо закрываем экран, чтобы освободить `HoldsSessionSignOut` и дать
+        // `main.dart` штатно вывести обходчика на экран входа.
+        _close();
+        return;
+      case ScanRetryOutcome.delivered:
+        // Если следом сразу откроется следующий конфликт, не перекрываем его
+        // нижние кнопки плавающим снекбаром.
+        if (GlobalState.dataProvider.rejectedScans.isEmpty) {
+          _showSnack(ScanConflictStrings.sentSuccess);
+        }
+        _close();
+        return;
+      case ScanRetryOutcome.deferred:
+        _showSnack(ScanConflictStrings.deferredOffline);
+        _close();
+        return;
+      case ScanRetryOutcome.waitingForUsage:
+        _showSnack(ScanConflictStrings.waitingForUsage);
+        _close();
+        return;
+      case ScanRetryOutcome.rejected:
+        _clearBusySnapshot(reloadConsumptions: true);
+        _scrollToReason();
+        _showSnack(_reason, isError: true);
+        return;
+      case ScanRetryOutcome.unchanged:
+        final left = GlobalState.dataProvider.scanBox.get(widget.scan.key());
+        if (left == null || !left.isRejected) {
+          _close();
+          return;
+        }
+        _clearBusySnapshot(reloadConsumptions: true);
+        return;
     }
-    setState(() {
-      _isBusy = false;
-      _lines = _consumptionsFromScan();
-      _originalQuantities = _quantitiesOf(_lines);
-    });
   }
 
   Future<void> _delete() async {
@@ -633,18 +748,22 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       note: RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !mounted) return;
-    setState(() => _isBusy = true);
-    final waitSync =
-        await GlobalState.dataProvider.deleteRejectedScan(_scan.key());
-    if (!mounted) return;
-    // Задачу удаляла прошлая версия — в список её вернёт только
-    // синхронизация (ревью 01.12.2026).
-    if (waitSync) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        const SnackBar(content: Text(DialogStrings.tasksReturnAfterSync)),
-      );
+    _freezeConflictSnapshot(deleting: true);
+    try {
+      final waitSync =
+          await GlobalState.dataProvider.deleteRejectedScan(_scan.key());
+      if (!mounted) return;
+      // Задачу удаляла прошлая версия — в список её вернёт только
+      // синхронизация (ревью 01.12.2026).
+      if (waitSync) {
+        _showSnack(DialogStrings.tasksReturnAfterSync);
+      }
+      _close();
+    } catch (_) {
+      if (!mounted) return;
+      _clearBusySnapshot();
+      _showSnack(ScanConflictStrings.deleteFailed, isError: true);
     }
-    _close();
   }
 
   @override
@@ -664,6 +783,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         title: const Text(ScanConflictStrings.title),
       ),
       body: ListView(
+        controller: _scrollController,
         padding: const EdgeInsets.fromLTRB(
           AppConstants.spacingMD,
           AppConstants.spacingMD,
@@ -770,7 +890,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                       ? ScanConflictStrings.takenByOtherHint
                       : _isTakenOrClosedLegacy
                           ? ScanConflictStrings.takenOrClosedHint
-                          : isNoRightsReason(_scan.lastError)
+                          : isNoRightsReason(_effectiveError)
                               ? ScanConflictStrings.noRightsHint
                               : _isWithdrawn
                                   ? ScanConflictStrings.withdrawnHint
@@ -946,11 +1066,19 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                   width: double.infinity,
                   child: ElevatedButton.icon(
                     onPressed: _isBusy ? null : _resendWithoutComponent,
-                    icon: const Icon(Icons.account_tree_outlined),
+                    icon: _isBusy && !_isDeleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.account_tree_outlined),
                     label: Text(
-                      (_scan.taskUuid ?? '').isNotEmpty
-                          ? InspectionComponentStrings.sendToTaskTarget
-                          : InspectionComponentStrings.sendWithoutComponent,
+                      _isBusy && !_isDeleting
+                          ? ScanConflictStrings.sending
+                          : (_scan.taskUuid ?? '').isNotEmpty
+                              ? InspectionComponentStrings.sendToTaskTarget
+                              : InspectionComponentStrings.sendWithoutComponent,
                     ),
                   ),
                 ),
@@ -961,8 +1089,18 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                   width: double.infinity,
                   child: ElevatedButton.icon(
                     onPressed: _isBusy ? null : _resendWithoutUsage,
-                    icon: const Icon(Icons.send_rounded),
-                    label: const Text(ScanConflictStrings.sendWithoutUsage),
+                    icon: _isBusy && !_isDeleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.send_rounded),
+                    label: Text(
+                      _isBusy && !_isDeleting
+                          ? ScanConflictStrings.sending
+                          : ScanConflictStrings.sendWithoutUsage,
+                    ),
                   ),
                 ),
                 const SizedBox(height: AppConstants.spacingSM),
@@ -977,13 +1115,23 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                   child: ElevatedButton.icon(
                     onPressed:
                         _isBusy ? null : (_hasChanges ? _sendEdited : _retry),
-                    icon: Icon(
-                      _hasChanges ? Icons.check_rounded : Icons.refresh_rounded,
-                    ),
+                    icon: _isBusy && !_isDeleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(
+                            _hasChanges
+                                ? Icons.check_rounded
+                                : Icons.refresh_rounded,
+                          ),
                     label: Text(
-                      _hasChanges
-                          ? ScanConflictStrings.retryEdited
-                          : ScanConflictStrings.retry,
+                      _isBusy && !_isDeleting
+                          ? ScanConflictStrings.sending
+                          : _hasChanges
+                              ? ScanConflictStrings.retryEdited
+                              : ScanConflictStrings.retry,
                     ),
                   ),
                 ),
@@ -1001,7 +1149,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                     foregroundColor: cs.onError,
                   ),
                   onPressed: _isBusy ? null : _delete,
-                  icon: const Icon(Icons.delete_outline_rounded, size: 20),
+                  icon: _isBusy && _isDeleting
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.delete_outline_rounded, size: 20),
                   label: const Text(ScanConflictStrings.delete),
                 ),
               ),

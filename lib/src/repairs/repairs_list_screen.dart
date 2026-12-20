@@ -203,10 +203,11 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
   }
 
   Future<void> _refresh() async {
+    API.retryConnectionNow();
     // Черновики и правки отправляем первыми: иначе syncMyRepairs перекачал бы
     // список ещё без только что уехавшего.
-    await GlobalState.dataProvider.syncPendingRepairs();
-    await GlobalState.dataProvider.syncPendingRepairUpdates();
+    await GlobalState.dataProvider.syncPendingRepairsFresh();
+    await GlobalState.dataProvider.syncPendingRepairUpdatesFresh();
     // Закрытые и активные живут в разных местах, поэтому при смешанном
     // выборе обновляем и то, и другое.
     if (_needsClosed) await _loadClosed();

@@ -6,6 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:qr_scan_industry/src/update_manager.dart';
 import '../../global_state.dart';
 import '../../src/data/data_provider.dart';
+import '../../src/data/sync_report.dart';
 import '../../src/design/app_constants.dart';
 import '../../src/design/app_theme.dart';
 import '../../src/app_bar/app_bar.dart';
@@ -241,7 +242,19 @@ class _QRActionsState extends State<QRActions> {
     // Синхронизация уже идёт — нажатие молча игнорируем: иконка и так
     // крутится, а окно с результатом покажет тот вызов, что её запустил.
     if (GlobalState.dataProvider.manualSyncRunning.value) return;
-    final report = await GlobalState.dataProvider.syncDataAndScans();
+    final SyncReport report;
+    try {
+      report = await GlobalState.dataProvider.syncDataAndScans();
+    } catch (_) {
+      if (!mounted) return;
+      showInfoDialog(
+        context,
+        icon: Icons.error_outline_rounded,
+        tone: DialogTone.error,
+        title: DialogStrings.syncUnexpectedError,
+      );
+      return;
+    }
     if (!mounted) return;
     if (report.noConnection) {
       showInfoDialog(
@@ -551,11 +564,16 @@ class _QRActionsState extends State<QRActions> {
   ///
   /// [force] — открыть по явному тапу, минуя [_seenConflicts].
   Future<void> _openConflict({bool force = false}) async {
-    if (!mounted || _conflictOpen) return;
+    if (!mounted) return;
+    final rejected = GlobalState.dataProvider.rejectedScans;
+    // Если осмотр сняли с отказа (нажали «Повторить»), забываем его в
+    // `_seenConflicts`: если обходчик вышел кнопкой «Назад» до ответа сервера,
+    // а сервер отказал снова, экран конфликта честно откроется повторно.
+    _seenConflicts.retainAll(rejected.map((scan) => scan.key()));
+    if (_conflictOpen) return;
     final route = ModalRoute.of(context);
     if (route == null || !route.isCurrent) return;
 
-    final rejected = GlobalState.dataProvider.rejectedScans;
     // Закрытый без решения конфликт сам больше не всплывает: иначе экран
     // открывался бы заново сразу после «назад», и выйти было бы нельзя.
     // Полоса при этом остаётся, и по ней он открывается снова.
@@ -573,6 +591,15 @@ class _QRActionsState extends State<QRActions> {
       builder: (_) => ScanConflictScreen(scan: scan),
     ));
     _conflictOpen = false;
+    final stillRejected = GlobalState.dataProvider.scanBox
+            .get(scan.key())
+            ?.isRejected ??
+        false;
+    if (stillRejected) {
+      _seenConflicts.add(scan.key());
+    } else {
+      _seenConflicts.remove(scan.key());
+    }
     if (!mounted) return;
     // Отклонённых могло накопиться несколько — разбираем по одному.
     _openConflict();
@@ -1779,6 +1806,8 @@ class _RejectedUsageSheet extends StatefulWidget {
 }
 
 class _RejectedUsageSheetState extends State<_RejectedUsageSheet> {
+  final Set<String> _busyKeys = {};
+
   /// Название оборудования по локальному кэшу: в самой записи наработки
   /// лежит только uuid.
   String _equipmentName(String? uuid) {
@@ -1792,31 +1821,45 @@ class _RejectedUsageSheetState extends State<_RejectedUsageSheet> {
   }
 
   Future<void> _retry(String key) async {
-    await GlobalState.dataProvider.retryRejectedUsage(key);
-    if (!mounted) return;
-    // Отправку не ждём: очередь подхватит запись своим проходом, а лист
-    // должен закрыться сразу, если разбирать больше нечего.
+    if (!_busyKeys.add(key)) return;
     setState(() {});
-    _closeIfEmpty();
+    try {
+      await GlobalState.dataProvider.retryRejectedUsage(key);
+      if (!mounted) return;
+      // Отправку не ждём: лист закрывается сразу, а `retryRejectedUsage`
+      // сбрасывает окно недоступности и будит фоновый цикл отправки.
+      _closeIfEmpty();
+    } finally {
+      _busyKeys.remove(key);
+      if (mounted) setState(() {});
+    }
   }
 
   Future<void> _delete(UsageUpdate usage) async {
+    final key = usage.key();
+    if (_busyKeys.contains(key)) return;
     final confirmed = await confirmRepairDelete(
       context,
       title: UsageQueueStrings.deleteTitle,
       body: UsageQueueStrings.deleteBody(
         _equipmentName(usage.equipmentUuid),
         withInspection: GlobalState.dataProvider
-            .inspectionsWaitingForUsage(usage.key())
+            .inspectionsWaitingForUsage(key)
             .isNotEmpty,
       ),
       note: RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !mounted) return;
-    await GlobalState.dataProvider.deleteRejectedUsage(usage.key());
-    if (!mounted) return;
+    if (!_busyKeys.add(key)) return;
     setState(() {});
-    _closeIfEmpty();
+    try {
+      await GlobalState.dataProvider.deleteRejectedUsage(key);
+      if (!mounted) return;
+      _closeIfEmpty();
+    } finally {
+      _busyKeys.remove(key);
+      if (mounted) setState(() {});
+    }
   }
 
   void _closeIfEmpty() {
@@ -1891,14 +1934,18 @@ class _RejectedUsageSheetState extends State<_RejectedUsageSheet> {
                     children: [
                       Expanded(
                         child: OutlinedButton(
-                          onPressed: () => _retry(usage.key()),
+                          onPressed: _busyKeys.contains(usage.key())
+                              ? null
+                              : () => _retry(usage.key()),
                           child: const Text(UsageQueueStrings.retry),
                         ),
                       ),
                       const SizedBox(width: AppConstants.spacingSM),
                       Expanded(
                         child: TextButton(
-                          onPressed: () => _delete(usage),
+                          onPressed: _busyKeys.contains(usage.key())
+                              ? null
+                              : () => _delete(usage),
                           style: TextButton.styleFrom(
                             foregroundColor: cs.error,
                           ),

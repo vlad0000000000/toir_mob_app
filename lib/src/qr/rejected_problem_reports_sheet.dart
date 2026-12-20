@@ -17,8 +17,17 @@ import 'scan_error_messages.dart';
 ///
 /// Перерисовывается по счётчику: фоновый проход может снова отклонить
 /// повторённую заявку, пока лист открыт.
-class RejectedProblemReportsSheet extends StatelessWidget {
+class RejectedProblemReportsSheet extends StatefulWidget {
   const RejectedProblemReportsSheet({super.key});
+
+  @override
+  State<RejectedProblemReportsSheet> createState() =>
+      _RejectedProblemReportsSheetState();
+}
+
+class _RejectedProblemReportsSheetState
+    extends State<RejectedProblemReportsSheet> {
+  final Set<String> _busyKeys = {};
 
   /// Название оборудования по локальному кэшу: в заявке лежит только uuid.
   static String _equipmentName(String uuid) {
@@ -28,32 +37,46 @@ class RejectedProblemReportsSheet extends StatelessWidget {
     return ProblemReportStrings.unknownEquipment;
   }
 
-  void _closeIfEmpty(BuildContext context) {
+  void _closeIfEmpty() {
     if (GlobalState.dataProvider.rejectedProblemReports.isNotEmpty) return;
     if (Navigator.of(context).canPop()) Navigator.of(context).pop();
   }
 
-  Future<void> _retry(BuildContext context, PeriodicTaskRequest task) async {
-    // Отправку не ждём: очередь подхватит заявку своим проходом, а лист
-    // должен закрыться сразу, если разбирать больше нечего.
-    await GlobalState.dataProvider.retryRejectedProblemReport(task.key());
-    if (context.mounted) _closeIfEmpty(context);
+  Future<void> _retry(PeriodicTaskRequest task) async {
+    final key = task.key();
+    if (!_busyKeys.add(key)) return;
+    setState(() {});
+    try {
+      // Отправку не ждём: лист закрывается сразу, а `retryRejectedProblemReport`
+      // сбрасывает окно недоступности и будит фоновый цикл отправки.
+      await GlobalState.dataProvider.retryRejectedProblemReport(key);
+      if (mounted) _closeIfEmpty();
+    } finally {
+      _busyKeys.remove(key);
+      if (mounted) setState(() {});
+    }
   }
 
   /// Отказ по компоненту — заявку создаём на всё оборудование (решение
   /// 02.12.2026, вариант А); повтор как есть сервер не принял бы.
-  Future<void> _recreateWithoutComponent(
-    BuildContext context,
-    PeriodicTaskRequest task,
-  ) async {
-    await GlobalState.dataProvider
-        .recreateProblemReportWithoutComponent(task.key());
-    if (context.mounted) _closeIfEmpty(context);
+  Future<void> _recreateWithoutComponent(PeriodicTaskRequest task) async {
+    final key = task.key();
+    if (!_busyKeys.add(key)) return;
+    setState(() {});
+    try {
+      await GlobalState.dataProvider
+          .recreateProblemReportWithoutComponent(key);
+      if (mounted) _closeIfEmpty();
+    } finally {
+      _busyKeys.remove(key);
+      if (mounted) setState(() {});
+    }
   }
 
-  Future<void> _delete(BuildContext context, PeriodicTaskRequest task) async {
-    final fresh = GlobalState.dataProvider.periodicTaskBox.get(task.key()) ??
-        task;
+  Future<void> _delete(PeriodicTaskRequest task) async {
+    final key = task.key();
+    if (_busyKeys.contains(key)) return;
+    final fresh = GlobalState.dataProvider.periodicTaskBox.get(key) ?? task;
     final equipment = _equipmentName(fresh.equipmentUuid);
     final confirmed = await confirmRepairDelete(
       context,
@@ -63,9 +86,16 @@ class RejectedProblemReportsSheet extends StatelessWidget {
           : ProblemReportStrings.deleteBodyUnconfirmed(equipment),
       note: RepairStrings.deleteIrreversible,
     );
-    if (!confirmed || !context.mounted) return;
-    await GlobalState.dataProvider.deleteRejectedProblemReport(fresh.key());
-    if (context.mounted) _closeIfEmpty(context);
+    if (!confirmed || !mounted) return;
+    if (!_busyKeys.add(key)) return;
+    setState(() {});
+    try {
+      await GlobalState.dataProvider.deleteRejectedProblemReport(fresh.key());
+      if (mounted) _closeIfEmpty();
+    } finally {
+      _busyKeys.remove(key);
+      if (mounted) setState(() {});
+    }
   }
 
   @override
@@ -158,15 +188,18 @@ class RejectedProblemReportsSheet extends StatelessWidget {
                                     isComponentRefusalReason(
                                         task.rejectedReason)
                                 ? OutlinedButton(
-                                    onPressed: () => _recreateWithoutComponent(
-                                        context, task),
+                                    onPressed: _busyKeys.contains(task.key())
+                                        ? null
+                                        : () => _recreateWithoutComponent(task),
                                     child: const Text(
                                       InspectionComponentStrings
                                           .createWithoutComponent,
                                     ),
                                   )
                                 : OutlinedButton(
-                                    onPressed: () => _retry(context, task),
+                                    onPressed: _busyKeys.contains(task.key())
+                                        ? null
+                                        : () => _retry(task),
                                     child:
                                         const Text(ProblemReportStrings.retry),
                                   ),
@@ -174,7 +207,9 @@ class RejectedProblemReportsSheet extends StatelessWidget {
                           const SizedBox(width: AppConstants.spacingSM),
                           Expanded(
                             child: TextButton(
-                              onPressed: () => _delete(context, task),
+                              onPressed: _busyKeys.contains(task.key())
+                                  ? null
+                                  : () => _delete(task),
                               style: TextButton.styleFrom(
                                 foregroundColor: cs.error,
                               ),

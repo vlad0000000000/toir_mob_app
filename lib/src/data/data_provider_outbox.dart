@@ -20,6 +20,28 @@ const String _photoNotFoundMessage = 'Фотография не найдена';
 /// Итог уточнения статуса после 403 по правке — см. `_checkDenied`.
 enum _DeniedCheck { wait, noRights, stateChanged, unknown }
 
+/// Исход ручного повтора отклонённого осмотра.
+enum ScanRetryOutcome {
+  /// Осмотр не меняли (уже удалён, чужой или действие к нему не применимо).
+  unchanged,
+
+  /// Осмотр доставлен на сервер (или уже был доставлен ранее) и убран из очередей.
+  delivered,
+
+  /// Сервер снова отказал по существу — актуальная причина лежит в `scanBox`.
+  rejected,
+
+  /// Временный сбой связи/сервера — осмотр остался в очереди и уйдёт сам.
+  deferred,
+
+  /// Осмотр ждёт отправки связанной или более ранней наработки по оборудованию.
+  waitingForUsage,
+
+  /// Сессия истекла или доступ закрыт — экран должен закрыться и пропустить
+  /// выход на экран входа (`HoldsSessionSignOut`).
+  authExpired,
+}
+
 /// Офлайн-очереди отправки: осмотры (scans), наработки (usage),
 /// периодические задачи, черновики ремонтов. Перекладывание pending ↔ box +
 /// ретраи.
@@ -1169,21 +1191,32 @@ extension DataProviderOutbox on DataProvider {
     var cleared = 0;
     // Сменился доступ вошедшего обходчика — пометки снимаем только с его
     // записей: у чужих свой доступ, и отправлять их всё равно не нам.
-    for (final entry in scanBox.toMap().entries) {
-      final scan = entry.value;
-      if (!isMine(scan)) continue;
-      // «Оборудование не найдено» — тоже про доступ (на сервере до `06b145f`
-      // — чужое подразделение без флага «Осмотр без QR»). Флаг, роль и
-      // выкладка `06b145f` меняют версию доступа.
-      if (!isNoRightsReason(scan.lastError) &&
-          !isEquipmentNotFoundReason(scan.lastError)) {
-        continue;
+    final stamp = queueStamp();
+    cleared += await _scanQueueLock.run(() async {
+      var scansCleared = 0;
+      for (final entry in scanBox.toMap().entries) {
+        final scan = entry.value;
+        if (!DataProvider._ownedBy(scan, stamp)) continue;
+        // «Оборудование не найдено» — тоже про доступ (на сервере до `06b145f`
+        // — чужое подразделение без флага «Осмотр без QR»). Флаг, роль и
+        // выкладка `06b145f` меняют версию доступа.
+        if (!isNoRightsReason(scan.lastError) &&
+            !isEquipmentNotFoundReason(scan.lastError)) {
+          continue;
+        }
+        final key = entry.key.toString();
+        final pendingCopy = scanPendingBox.get(key);
+        if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+          await scanPendingBox.delete(key);
+          await stringBox.delete('scan_pending_$key');
+        }
+        scan.lastError = null;
+        scan.lastShortages = null;
+        await scanBox.put(entry.key, scan);
+        scansCleared++;
       }
-      scan.lastError = null;
-      scan.lastShortages = null;
-      await scanBox.put(entry.key, scan);
-      cleared++;
-    }
+      return scansCleared;
+    });
     for (final entry in scanUsageBox.toMap().entries) {
       final usage = entry.value;
       if (!isMine(usage)) continue;
@@ -1192,12 +1225,16 @@ extension DataProviderOutbox on DataProvider {
       await scanUsageBox.put(entry.key, usage);
       cleared++;
     }
-    for (final draft in pendingRepairBox.values.toList()) {
-      if (!isMine(draft)) continue;
-      if (!isRepairNoRightsMessage(draft.lastError)) continue;
-      await pendingRepairBox.put(draft.localId, draft.clearRejection());
-      cleared++;
-    }
+    cleared += await _draftSwap.runExclusive(() async {
+      var draftsCleared = 0;
+      for (final draft in pendingRepairBox.values.toList()) {
+        if (!isMine(draft)) continue;
+        if (!isRepairNoRightsMessage(draft.lastError)) continue;
+        await pendingRepairBox.put(draft.localId, draft.clearRejection());
+        draftsCleared++;
+      }
+      return draftsCleared;
+    });
     for (final update in pendingRepairUpdateBox.values.toList()) {
       if (!isMine(update)) continue;
       if (!isRepairNoRightsMessage(update.lastError)) continue;
@@ -1255,6 +1292,7 @@ extension DataProviderOutbox on DataProvider {
   Future<void> retryPendingRepair(String localId) async {
     final draft = pendingRepairBox.get(localId);
     if (draft == null) return;
+    API.retryConnectionNow();
     await pendingRepairBox.put(localId, draft.clearRejection());
     await syncPendingRepairsFresh();
   }
@@ -1266,13 +1304,25 @@ extension DataProviderOutbox on DataProvider {
   /// тому же результату. Опасность другая: ремонт мог измениться на сервере,
   /// пока правка лежала в очереди. Такой отказ помечается конфликтом и ждёт
   /// решения человека, автоповторы по нему прекращаются.
-  Future<int> syncPendingRepairUpdates() async {
-    if (_isSyncingRepairUpdates) return 0;
-    _isSyncingRepairUpdates = true;
+  Future<int> syncPendingRepairUpdates() => _pendingRepairUpdatesSync.run(
+        DataProvider._outboxPassGeneration,
+        _runPendingRepairUpdatesPass,
+      );
+
+  /// Проход по правкам ремонтов, начавшийся не раньше вызова. Нужен тем, кто
+  /// только что положил или разблокировал правку («Повторить», «Отправить мою
+  /// правку», сохранение со снимками, ручная синхронизация): идущий фоновый
+  /// проход снял снимок раньше и пропустил бы её.
+  Future<int> syncPendingRepairUpdatesFresh() =>
+      _pendingRepairUpdatesSync.runFresh(
+        DataProvider._outboxPassGeneration,
+        _runPendingRepairUpdatesPass,
+      );
+
+  Future<int> _runPendingRepairUpdatesPass() async {
     try {
       return await _syncPendingRepairUpdatesImpl();
     } finally {
-      _isSyncingRepairUpdates = false;
       // По той же причине, что и у черновиков: пометка «не отправлено» в
       // строке списка появляется и снимается прямо здесь.
       repairsRevision.value++;
@@ -1815,7 +1865,7 @@ extension DataProviderOutbox on DataProvider {
       return;
     }
     // Связь может быть прямо сейчас — тогда правка уедет, не дожидаясь цикла.
-    await syncPendingRepairUpdates();
+    await syncPendingRepairUpdatesFresh();
   }
 
   /// Пересоздаёт отклонённый черновик без привязки к компоненту — на всё
@@ -1914,11 +1964,12 @@ extension DataProviderOutbox on DataProvider {
   Future<void> retryPendingRepairUpdate(String repairUuid) async {
     final update = pendingUpdateFor(repairUuid);
     if (update == null) return;
+    API.retryConnectionNow();
     await pendingRepairUpdateBox.put(
       updateKeyOf(update),
       update.clearRejection(),
     );
-    await syncPendingRepairUpdates();
+    await syncPendingRepairUpdatesFresh();
   }
 
   /// «Отправить мою правку» после 412 ([RepairConflictKind.changedOnServer]):
@@ -1929,11 +1980,12 @@ extension DataProviderOutbox on DataProvider {
     final etag = update?.serverEtag;
     final state = update?.serverState;
     if (update == null || etag == null || state == null) return;
+    API.retryConnectionNow();
     await pendingRepairUpdateBox.put(
       updateKeyOf(update),
       update.rebased(etag: etag, state: state),
     );
-    await syncPendingRepairUpdates();
+    await syncPendingRepairUpdatesFresh();
   }
 
   /// Отправляет наработку, снятую обходчиком при сканировании.
@@ -2119,13 +2171,24 @@ extension DataProviderOutbox on DataProvider {
   /// [requeuePendingNow] — сразу вернуть мои записи из `scanPendingBox` в
   /// `scanBox`, не дожидаясь 120-секундного таймера (безопасно, потому что
   /// `runFresh` предварительно дожидается завершения идущего прохода).
-  Future<void> syncScansFresh({bool requeuePendingNow = false}) =>
+  /// [requeueKey] — точечно вернуть из `scanPendingBox` только конкретный мой
+  /// осмотр (для ручного повтора одного осмотра без сброса таймера у прочих).
+  Future<void> syncScansFresh({
+    bool requeuePendingNow = false,
+    String? requeueKey,
+  }) =>
       _scanSync.runFresh(
         DataProvider._outboxPassGeneration,
-        () => _syncScansImpl(requeuePendingNow: requeuePendingNow),
+        () => _syncScansImpl(
+          requeuePendingNow: requeuePendingNow,
+          requeueKey: requeueKey,
+        ),
       );
 
-  Future<void> _syncScansImpl({bool requeuePendingNow = false}) async {
+  Future<void> _syncScansImpl({
+    bool requeuePendingNow = false,
+    String? requeueKey,
+  }) async {
     await recoverPendingInspectionSubmissionsSafely();
     // Переносы записей офлайн-входа на uuid, ждавшие конца отправки
     // ([DataProvider.adoptLoginQueueRecords]): записи, вышедшие из полёта,
@@ -2134,7 +2197,7 @@ extension DataProviderOutbox on DataProvider {
     // Проверяем pending-сканы: возвращаем в scanBox те, что прождали 120 с,
     // потеряли/повредили timestamp в stringBox (обрыв между записью и
     // таймстампом) либо были запрошены на немедленный повтор кнопкой
-    // «Синхронизировать данные».
+    // «Синхронизировать данные» / «Повторить отправку».
     final pendingScans = scanPendingBox.values.toList();
     final now = DateTime.now().millisecondsSinceEpoch;
     for (final scan in pendingScans) {
@@ -2143,9 +2206,10 @@ extension DataProviderOutbox on DataProvider {
       final timestampStr = stringBox.get(timestampKey);
       final timestamp =
           timestampStr == null ? null : int.tryParse(timestampStr);
-      final shouldRequeue = (requeuePendingNow && isMine(scan)) ||
-          timestamp == null ||
-          (now - timestamp) ~/ 1000 >= 120;
+      final shouldRequeue =
+          ((requeuePendingNow || key == requeueKey) && isMine(scan)) ||
+              timestamp == null ||
+              (now - timestamp) ~/ 1000 >= 120;
       // Удалённый, пока шёл проход («Сбросить осмотры»), не воскрешаем.
       // Если в `scanBox` уже лежит запись с тем же ключом (дубликат после
       // прерванного `_moveScan`), не затираем её старой копией из pending.
@@ -2172,58 +2236,9 @@ extension DataProviderOutbox on DataProvider {
       // Отклонённая наработка держит осмотр, пока обходчик не решит: повтор
       // отправит обоих, удаление наработки удалит и осмотр
       // ([DataProvider.deleteRejectedUsage]).
-      if (_waitsForUsage(scan)) continue;
-      // Осмотр с наработкой внутри — после всех более ранних показаний по
-      // тому же оборудованию, в какой бы очереди они ни лежали.
-      if (scan.usageUpdates != null &&
-          isUsageOrderBlocked(
-            (equipmentUuid: scan.equipmentUuid, createdAt: scan.createdAt),
-            exceptKey: scan.key(),
-          )) {
-        continue;
-      }
-      final taskUuid = scan.taskUuid;
-      final isMaintenancePeriodicTask = taskUuid != null &&
-          taskUuid.isNotEmpty &&
-          scan.periodicTaskUuid != null &&
-          scan.periodicTaskUuid!.isNotEmpty &&
-          // Признак записи; у записи прошлой версии — общая отметка.
-          (scan.waitsForUsage ??
-              stringBox.get('maintenance_task_$taskUuid') == '1');
-
-      // Если есть наработка по этому оборудованию, задачи ТО ждем ее отправки
-      if (isMaintenancePeriodicTask &&
-          scan.equipmentUuid != null &&
-          scan.equipmentUuid!.isNotEmpty) {
-        // Отклонённую наработку не ждём: она уже не уедет сама, и ждать её —
-        // значит не отправить осмотр ТО никогда. Пометка о ней висит на
-        // главной, разбирать её обходчику; закрытие задачи и списание ЗИП это
-        // держать не должно. Чужую — тоже, как и правило порядка ниже:
-        // наработка другого обходчика или другого сервера (у копии базы
-        // uuid оборудования совпадает) уйдёт не раньше входа её владельца
-        // на её сервере, и ТО ждало бы её вечно.
-        final hasPendingUsage = scanUsageBox.values.any(
-              (usage) =>
-                  usage.equipmentUuid == scan.equipmentUuid &&
-                  !usage.isRejected &&
-                  isMine(usage),
-            ) ||
-            scanUsagePendingBox.values.any(
-              (usage) =>
-                  usage.equipmentUuid == scan.equipmentUuid && isMine(usage),
-            ) ||
-            // Более раннее показание может лежать и в очереди осмотров —
-            // внутри осмотра «только наработка» или другого ТО
-            // ([Scan.usageUpdates]). Его очередь наработки не видит, а уйди
-            // закрытие первым, ТО посчиталось бы от старого счётчика.
-            isUsageOrderBlocked(
-              (equipmentUuid: scan.equipmentUuid, createdAt: scan.createdAt),
-              exceptKey: scan.key(),
-            );
-        if (hasPendingUsage) {
-          continue;
-        }
-      }
+      // Осмотр с наработкой внутри или задача ТО — после более ранних /
+      // ожидающих показаний по тому же оборудованию.
+      if (_isScanBlockedByUsage(scan)) continue;
       // Список снят в начале прохода, а проход долгий — пока шли предыдущие
       // осмотры, этот могли удалить: «Удалить» у отклонённой наработки вместе
       // с привязанным осмотром, «Сбросить осмотры», удаление отклонённого.
@@ -2536,6 +2551,84 @@ extension DataProviderOutbox on DataProvider {
     );
   }
 
+  /// Осмотр прямо сейчас не может уйти, потому что перед ним должна уехать
+  /// связанная или более ранняя наработка по тому же оборудованию.
+  bool _isScanBlockedByUsage(Scan scan) {
+    if (_waitsForUsage(scan)) return true;
+    if (scan.usageUpdates != null &&
+        isUsageOrderBlocked(
+          (equipmentUuid: scan.equipmentUuid, createdAt: scan.createdAt),
+          exceptKey: scan.key(),
+        )) {
+      return true;
+    }
+    final taskUuid = scan.taskUuid;
+    final isMaintenancePeriodicTask = taskUuid != null &&
+        taskUuid.isNotEmpty &&
+        scan.periodicTaskUuid != null &&
+        scan.periodicTaskUuid!.isNotEmpty &&
+        // Признак записи; у записи прошлой версии — общая отметка.
+        (scan.waitsForUsage ??
+            stringBox.get('maintenance_task_$taskUuid') == '1');
+    if (isMaintenancePeriodicTask &&
+        scan.equipmentUuid != null &&
+        scan.equipmentUuid!.isNotEmpty) {
+      // Отклонённую наработку не ждём: она уже не уедет сама, и ждать её —
+      // значит не отправить осмотр ТО никогда. Пометка о ней висит на главной,
+      // разбирать её обходчику; закрытие задачи и списание ЗИП это держать не
+      // должно. Чужую — тоже.
+      return scanUsageBox.values.any(
+            (usage) =>
+                usage.equipmentUuid == scan.equipmentUuid &&
+                !usage.isRejected &&
+                isMine(usage),
+          ) ||
+          scanUsagePendingBox.values.any(
+            (usage) =>
+                usage.equipmentUuid == scan.equipmentUuid && isMine(usage),
+          ) ||
+          isUsageOrderBlocked(
+            (equipmentUuid: scan.equipmentUuid, createdAt: scan.createdAt),
+            exceptKey: scan.key(),
+          );
+    }
+    return false;
+  }
+
+  /// Завершает ручной повтор осмотра [key]: сбрасывает 30-секундное окно
+  /// недоступности, при необходимости сначала отправляет блокирующую наработку,
+  /// запускает свежий проход по осмотрам с точечным возвратом [key] из
+  /// `scanPendingBox` и возвращает точный исход для экрана конфликта.
+  Future<ScanRetryOutcome> _finishManualScanRetry(String key) async {
+    refreshRejectedScansCount();
+    invalidateScanTaskCache();
+    API.retryConnectionNow();
+    final current = scanBox.get(key);
+    if (current != null &&
+        _isScanBlockedByUsage(current) &&
+        (scanUsageBox.values.any((usage) => !usage.isRejected && isMine(usage)) ||
+            scanUsagePendingBox.values.any(isMine))) {
+      await syncUsageScansFresh();
+    }
+    // Свежий проход: идущий снял снимок, когда осмотр ещё был отклонён, а при
+    // перехвате фоном с временным сбоем точечно возвращаем `key` из pending.
+    await syncScansFresh(requeueKey: key);
+    if (authExpired.value || !GlobalState.isAuthorized) {
+      return ScanRetryOutcome.authExpired;
+    }
+    final left = scanBox.get(key);
+    if (left != null && left.isRejected) {
+      return ScanRetryOutcome.rejected;
+    }
+    if (left != null && _isScanBlockedByUsage(left)) {
+      return ScanRetryOutcome.waitingForUsage;
+    }
+    if (left != null || scanPendingBox.containsKey(key)) {
+      return ScanRetryOutcome.deferred;
+    }
+    return ScanRetryOutcome.delivered;
+  }
+
   /// Безопасно возвращает осмотр [key] из `scanPendingBox` в `scanBox`.
   ///
   /// Если под тем же ключом запись уже есть в `scanBox` (прерванная перекладка
@@ -2578,7 +2671,7 @@ extension DataProviderOutbox on DataProvider {
   /// Осмысленно после того, как причина устранена: администратор пополнил
   /// склад. Если нет, сервер откажет тем же текстом, и экран разрешения
   /// конфликта откроется снова.
-  Future<void> retryRejectedScan(String key) async {
+  Future<ScanRetryOutcome> retryRejectedScan(String key) async {
     final stamp = queueStamp();
     final updated = await _scanQueueLock.run(() async {
       final scan = scanBox.get(key);
@@ -2602,11 +2695,8 @@ extension DataProviderOutbox on DataProvider {
       await scanBox.put(key, scan);
       return true;
     });
-    if (!updated) return;
-    refreshRejectedScansCount();
-    invalidateScanTaskCache();
-    // Свежий проход: идущий снял снимок, когда осмотр ещё был отклонён.
-    await syncScansFresh();
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
   }
 
 
@@ -2621,7 +2711,7 @@ extension DataProviderOutbox on DataProvider {
   /// 409 `inactive_component`, и осмотр осталось бы только удалить. Ключ
   /// события тот же: после отказа сервер принимает его с исправленной формой.
   /// Запись — под тем же ключом бокса.
-  Future<void> resendScanWithoutComponent(String key) async {
+  Future<ScanRetryOutcome> resendScanWithoutComponent(String key) async {
     final stamp = queueStamp();
     final updated = await _scanQueueLock.run(() async {
       final scan = scanBox.get(key);
@@ -2647,16 +2737,14 @@ extension DataProviderOutbox on DataProvider {
       await scanBox.put(key, next);
       return true;
     });
-    if (!updated) return;
-    refreshRejectedScansCount();
-    invalidateScanTaskCache();
-    await syncScansFresh();
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
   }
 
   /// Отправляет отклонённый из-за наработки осмотр без поля `usage_updates`:
   /// фотографии, комментарий, закрытие задачи и расход ЗИП доезжают на сервер,
   /// а показание наработки обходчик сможет внести отдельно позже.
-  Future<void> resendScanWithoutUsage(String key) async {
+  Future<ScanRetryOutcome> resendScanWithoutUsage(String key) async {
     final stamp = queueStamp();
     final updated = await _scanQueueLock.run(() async {
       final scan = scanBox.get(key);
@@ -2677,10 +2765,8 @@ extension DataProviderOutbox on DataProvider {
       await scanBox.put(key, next);
       return true;
     });
-    if (!updated) return;
-    refreshRejectedScansCount();
-    invalidateScanTaskCache();
-    await syncScansFresh();
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
   }
   /// Отправляет отклонённый осмотр заново с исправленным расходом ЗИП.
   ///
@@ -2696,7 +2782,7 @@ extension DataProviderOutbox on DataProvider {
   /// [actualConsumptions] и [consumptionNames] — уже готовые строки JSON, в
   /// том же виде, в каком их собирает экран результата скана. `null` означает
   /// «расхода нет»: поле тогда не уйдёт на сервер вовсе, и списания не будет.
-  Future<void> retryRejectedScanWithConsumption(
+  Future<ScanRetryOutcome> retryRejectedScanWithConsumption(
     String key, {
     required String? actualConsumptions,
     required String? consumptionNames,
@@ -2719,10 +2805,8 @@ extension DataProviderOutbox on DataProvider {
       await scanBox.put(key, next);
       return true;
     });
-    if (!updated) return;
-    refreshRejectedScansCount();
-    invalidateScanTaskCache();
-    await syncScansFresh();
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
   }
 
   /// Выбрасывает отклонённый осмотр. Отдельно от «Сбросить осмотры»:

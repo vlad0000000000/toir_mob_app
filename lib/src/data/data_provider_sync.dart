@@ -1548,9 +1548,20 @@ extension DataProviderSync on DataProvider {
     Future.sync(() async {
       var backoff = 0;
       while (true) {
-        await Future.delayed(
-          Duration(seconds: _outboxBackoffSeconds[backoff]),
-        );
+        if (_outboxWakePending) {
+          _outboxWakePending = false;
+        } else {
+          final wake = Completer<void>();
+          _outboxWake = wake;
+          await Future.any<void>([
+            Future<void>.delayed(
+              Duration(seconds: _outboxBackoffSeconds[backoff]),
+            ),
+            wake.future,
+          ]);
+          if (identical(_outboxWake, wake)) _outboxWake = null;
+          _outboxWakePending = false;
+        }
         // Сервер только что не отозвался — расходимся сразу, не трогая сеть,
         // и в следующий раз просыпаемся реже.
         if (API.isServerKnownUnreachable) {
@@ -1638,8 +1649,8 @@ extension DataProviderSync on DataProvider {
     // обходчика), а прежняя версия пометила отклонёнными, — снимаем: иначе
     // они навсегда давали бы «Не все ремонты отправлены».
     await dropDeliveredRepairSubmissions();
-    await syncPendingRepairs();
-    await syncPendingRepairUpdates();
+    await syncPendingRepairsFresh();
+    await syncPendingRepairUpdatesFresh();
     // Осмотры уезжают параллельно со справочниками: очереди пишут в свои
     // боксы и на загрузку справочников не влияют, а по очереди это было
     // сложением двух самых долгих частей.

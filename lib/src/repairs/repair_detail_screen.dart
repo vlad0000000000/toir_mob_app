@@ -101,6 +101,37 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Идёт действие из блока «Не отправлено»: перенос, повтор или удаление.
   bool _isUnsentBusy = false;
 
+  /// Идёт именно сетевой повтор из блока «Не отправлено» (показываем спиннер
+  /// на основной кнопке блока и удерживаем неизменяемый снимок записи до
+  /// ответа сервера, чтобы не мигали плашка причины и блок 412).
+  bool _isUnsentRetrying = false;
+  PendingRepair? _frozenUnsentDraft;
+  PendingRepairUpdate? _frozenUnsentUpdate;
+
+  void _beginUnsentBusy({
+    bool retrying = false,
+    PendingRepair? draft,
+    PendingRepairUpdate? update,
+  }) {
+    setState(() {
+      _isUnsentBusy = true;
+      _isUnsentRetrying = retrying;
+      _frozenUnsentDraft = retrying ? draft : null;
+      _frozenUnsentUpdate = retrying ? update : null;
+    });
+  }
+
+  void _endUnsentBusy([VoidCallback? extra]) {
+    if (!mounted) return;
+    setState(() {
+      _isUnsentBusy = false;
+      _isUnsentRetrying = false;
+      _frozenUnsentDraft = null;
+      _frozenUnsentUpdate = null;
+      extra?.call();
+    });
+  }
+
   /// ETag и состояние ремонта, которые видит обходчик, — для `If-Match`
   /// (бэкенд `d22727e`, решение 22.11). Берутся при загрузке карточки со
   /// связью ([_refreshEditBase]); `null` — без связи или сервер прошлой
@@ -778,39 +809,46 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         !Repair.sameConsumptions(_consumptions, repair.actualConsumptions)) {
       await _queueUpdate(
           submitForReview: submitForReview, clearRejection: true);
-      await provider.syncPendingRepairUpdates();
+      await provider.syncPendingRepairUpdatesFresh();
       if (!mounted) return;
       setState(() {});
       _showSnack(message: repairNoRightsMessage, ok: false);
       return;
     }
     setState(() => _isSaving = true);
-    // ETag карточки ещё грузится (открыли, взяли, сохранили) — ждём его, а
-    // не шлём правку без `If-Match`. Не дольше трёх перезагрузок подряд. До
-    // того, как собрано тело: оно должно быть из формы на момент отправки.
-    for (var i = 0; i < 3; i++) {
-      final ready = _baseReady;
-      // Ждём, только если основа — карточки: пустая очередь или запись, где
-      // остались одни снимки (после онлайн-сохранения, пока ETag грузится).
-      if (ready == null || _baseSource() != EditBaseSource.card) break;
-      await ready;
-      if (identical(ready, _baseReady)) break;
-    }
-    if (!mounted) return;
-    // ETag карточки ушёл в правку, которую очередь уже отправила, — ремонт
-    // изменился нашей же правкой: берём ETag заново, иначе 412 на своё.
-    if (_pendingUpdate == null && _editBaseSpent) {
-      await _refreshEditBase(sentEdit: _spentEdit, allowReload: false);
-    }
-    // ETag не загрузился (временная ошибка) — ещё одна попытка, сверяясь с
-    // ремонтом, по которому заполнена форма. Не вышло и сейчас — правка уйдёт
-    // с «неизвестной» основой: сервер ответит 412, и обходчик увидит, что на
-    // сервере, а введённое останется в «Не отправлено».
-    final shownRepair = _formSource;
-    if (_baseSource() == EditBaseSource.card &&
-        _editBase?.etag == unknownBaseEtag &&
-        shownRepair != null) {
-      await _refreshEditBase(shown: shownRepair, allowReload: false);
+    try {
+      // ETag карточки ещё грузится (открыли, взяли, сохранили) — ждём его, а
+      // не шлём правку без `If-Match`. Не дольше трёх перезагрузок подряд. До
+      // того, как собрано тело: оно должно быть из формы на момент отправки.
+      for (var i = 0; i < 3; i++) {
+        final ready = _baseReady;
+        // Ждём, только если основа — карточки: пустая очередь или запись, где
+        // остались одни снимки (после онлайн-сохранения, пока ETag грузится).
+        if (ready == null || _baseSource() != EditBaseSource.card) break;
+        await ready;
+        if (identical(ready, _baseReady)) break;
+      }
+      if (!mounted) return;
+      // ETag карточки ушёл в правку, которую очередь уже отправила, — ремонт
+      // изменился нашей же правкой: берём ETag заново, иначе 412 на своё.
+      if (_pendingUpdate == null && _editBaseSpent) {
+        await _refreshEditBase(sentEdit: _spentEdit, allowReload: false);
+      }
+      // ETag не загрузился (временная ошибка) — ещё одна попытка, сверяясь с
+      // ремонтом, по которому заполнена форма. Не вышло и сейчас — правка уйдёт
+      // с «неизвестной» основой: сервер ответит 412, и обходчик увидит, что на
+      // сервере, а введённое останется в «Не отправлено».
+      final shownRepair = _formSource;
+      if (_baseSource() == EditBaseSource.card &&
+          _editBase?.etag == unknownBaseEtag &&
+          shownRepair != null) {
+        await _refreshEditBase(shown: shownRepair, allowReload: false);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      _showSnack(message: _messageOf(e), ok: false);
+      return;
     }
     if (!mounted) return;
     // На рассмотрение, а снимки правки ещё не ушли (ревью 01.12.2026):
@@ -822,7 +860,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (submitForReview && queued != null && queued.hasPhotoWork) {
       try {
         await _queueUpdate(submitForReview: true, clearRejection: true);
-        await provider.syncPendingRepairUpdates();
+        await provider.syncPendingRepairUpdatesFresh();
       } catch (e) {
         if (!mounted) return;
         setState(() => _isSaving = false);
@@ -1079,7 +1117,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       final serverUuid = saveResult.serverUuid!;
       if (submitForReview) {
         try {
-          await provider.syncPendingRepairUpdates();
+          await provider.syncPendingRepairUpdatesFresh();
         } catch (e) {
           if (!mounted) return;
           setState(() => _isSaving = false);
@@ -1088,7 +1126,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         }
         if (!mounted) return;
       } else {
-        unawaited(provider.syncPendingRepairUpdates());
+        unawaited(provider.syncPendingRepairUpdatesFresh());
       }
       final created = provider.repairBox.get(serverUuid);
       GoRouter.of(context).pushReplacement(
@@ -1167,6 +1205,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final repair = _repair;
     final userUuid = GlobalState.authUser?.uuid;
     if (repair == null || userUuid == null || userUuid.isEmpty) return;
+    API.retryConnectionNow();
     if (!await GlobalState.hasConnectionToServer) {
       _showSnack(
         message: RepairCardStrings.claimNeedsConnection,
@@ -1435,7 +1474,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         if (!mounted) return;
         if (result.outcome == DraftPhotoAttachOutcome.queuedForServerRepair) {
           final serverUuid = result.serverUuid!;
-          unawaited(provider.syncPendingRepairUpdates());
+          unawaited(provider.syncPendingRepairUpdatesFresh());
           setState(() => _isPhotoBusy = false);
           _showSnack(message: RepairCardStrings.photoQueued, ok: true);
           final created = provider.repairBox.get(serverUuid);
@@ -2005,7 +2044,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         await RepairPhotoFiles.delete(path);
       }
       if (shouldSync) {
-        unawaited(provider.syncPendingRepairUpdates());
+        unawaited(provider.syncPendingRepairUpdatesFresh());
       }
     } finally {
       if (mounted) {
@@ -2315,12 +2354,18 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (_isUnsentBusy || _isSaving || _isPhotoBusy) return;
     final latest = _draft;
     if (latest == null) return;
-    setState(() => _isUnsentBusy = true);
-    await GlobalState.dataProvider.transferDraftToRepair(latest, target);
-    if (!mounted) return;
-    final router = GoRouter.of(context);
-    router.pop();
-    router.push('/repairs/${target.uuid}', extra: target);
+    _beginUnsentBusy();
+    try {
+      await GlobalState.dataProvider.transferDraftToRepair(latest, target);
+      if (!mounted) return;
+      final router = GoRouter.of(context);
+      router.pop();
+      router.push('/repairs/${target.uuid}', extra: target);
+    } catch (e) {
+      if (!mounted) return;
+      _endUnsentBusy();
+      _showSnack(message: _messageOf(e), ok: false);
+    }
   }
 
   /// Возвращает отправленный черновик в работу.
@@ -2354,30 +2399,36 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Отправляет неотправленное прямо сейчас, не дожидаясь прохода очереди.
   Future<void> _retryUnsent(
       PendingRepair? draft, PendingRepairUpdate? update) async {
-    final wantsSubmit =
-        draft?.submitForReview ?? update?.submitForReview ?? false;
-    if (wantsSubmit) {
-      final photoError = await _validatePendingPhotosBeforeSubmit();
-      if (!mounted) return;
-      if (photoError != null) {
-        _showSnack(message: photoError, ok: false);
-        return;
-      }
-    }
-    setState(() => _isUnsentBusy = true);
-    // «Повторить» нажали руками — идём в сеть честно, даже если минуту назад
-    // сервер не отвечал.
-    API.retryConnectionNow();
+    if (_isUnsentBusy || _isSaving || _isPhotoBusy) return;
+    _beginUnsentBusy(
+      retrying: true,
+      draft: draft,
+      update: update,
+    );
     final provider = GlobalState.dataProvider;
-    if (draft != null) {
-      var targetDraftId = draft.localId;
-      if (_isDraft && _editable) {
-        final formComment = _commentController.text.trim();
-        final formConsumptions = List<RepairConsumption>.from(_consumptions);
-        final formChanged = formComment != draft.comment.trim() ||
-            !Repair.sameConsumptions(formConsumptions, draft.consumptions);
-        if (formChanged) {
-          try {
+    try {
+      final wantsSubmit =
+          draft?.submitForReview ?? update?.submitForReview ?? false;
+      if (wantsSubmit) {
+        final photoError = await _validatePendingPhotosBeforeSubmit();
+        if (!mounted) return;
+        if (photoError != null) {
+          _endUnsentBusy();
+          _showSnack(message: photoError, ok: false);
+          return;
+        }
+      }
+      // «Повторить» нажали руками — идём в сеть честно, даже если минуту назад
+      // сервер не отвечал.
+      API.retryConnectionNow();
+      if (draft != null) {
+        var targetDraftId = draft.localId;
+        if (_isDraft && _editable) {
+          final formComment = _commentController.text.trim();
+          final formConsumptions = List<RepairConsumption>.from(_consumptions);
+          final formChanged = formComment != draft.comment.trim() ||
+              !Repair.sameConsumptions(formConsumptions, draft.consumptions);
+          if (formChanged) {
             final saved = await provider.saveDraftOrQueueServerUpdate(
               localId: draft.localId,
               comment: formComment,
@@ -2386,13 +2437,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
             );
             if (!mounted) return;
             if (saved.outcome == DraftSaveOutcome.draftRemoved) {
-              setState(() => _isUnsentBusy = false);
+              _endUnsentBusy();
               GoRouter.of(context).backOr('/repairs');
               return;
             }
             if (saved.outcome == DraftSaveOutcome.queuedForServerRepair) {
               final serverUuid = saved.serverUuid!;
-              await provider.syncPendingRepairUpdates();
+              await provider.syncPendingRepairUpdatesFresh();
               if (!mounted) return;
               final created = provider.repairBox.get(serverUuid);
               GoRouter.of(context).pushReplacement(
@@ -2406,67 +2457,58 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
               _draftLocalId = saved.draftLocalId;
               targetDraftId = saved.draftLocalId!;
             }
-          } catch (e) {
-            if (!mounted) return;
-            setState(() => _isUnsentBusy = false);
-            _showSnack(message: _messageOf(e), ok: false);
-            return;
           }
         }
-      }
-      await provider.retryPendingRepair(targetDraftId);
-      if (!mounted) return;
-      if (_isDraft) {
-        final left = _draft;
-        if (left == null) {
-          // Черновик уехал и стал настоящим ремонтом — на этой карточке его
-          // больше нет. В списке он уже с сервера.
-          GoRouter.of(context).backOr('/repairs');
+        await provider.retryPendingRepair(targetDraftId);
+        if (!mounted) return;
+        if (_isDraft) {
+          final left = _draft;
+          if (left == null) {
+            // Черновик уехал и стал настоящим ремонтом — на этой карточке его
+            // больше нет. В списке он уже с сервера.
+            GoRouter.of(context).backOr('/repairs');
+            return;
+          }
+          // Об исходе повтора говорит сам блок «Не отправлено»: причина написана
+          // в плашке, а набор кнопок под ней меняется по виду отказа. Всплывающей
+          // плашки поверх этого не нужно — она повторяла тот же текст.
+          _endUnsentBusy();
           return;
         }
-        // Об исходе повтора говорит сам блок «Не отправлено»: причина написана
-        // в плашке, а набор кнопок под ней меняется по виду отказа. Всплывающей
-        // плашки поверх этого не нужно — она повторяла тот же текст.
-        setState(() => _isUnsentBusy = false);
+        final delivered = _linkedDraft == null;
+        _endUnsentBusy();
+        if (delivered) {
+          await _load();
+        }
         return;
       }
-      final delivered = _linkedDraft == null;
-      setState(() => _isUnsentBusy = false);
-      if (delivered) {
-        await _load();
-      }
-      return;
-    }
-    if (update != null && !update.photosOnly && _editable) {
-      final formComment = _commentController.text.trim();
-      final formConsumptions = List<RepairConsumption>.from(_consumptions);
-      final formChanged = formComment != update.comment.trim() ||
-          !Repair.sameConsumptions(formConsumptions, update.consumptions);
-      if (formChanged) {
-        try {
+      if (update != null && !update.photosOnly && _editable) {
+        final formComment = _commentController.text.trim();
+        final formConsumptions = List<RepairConsumption>.from(_consumptions);
+        final formChanged = formComment != update.comment.trim() ||
+            !Repair.sameConsumptions(formConsumptions, update.consumptions);
+        if (formChanged) {
           await _queueUpdate(
             submitForReview: update.submitForReview,
             clearRejection: false,
           );
-        } catch (e) {
           if (!mounted) return;
-          setState(() => _isUnsentBusy = false);
-          _showSnack(message: _messageOf(e), ok: false);
-          return;
         }
-        if (!mounted) return;
       }
+      await provider.retryPendingRepairUpdate(widget.repairUuid);
+      if (!mounted) return;
+      final delivered = _pendingUpdate == null;
+      _endUnsentBusy(() {
+        // Правка доставлена на сервер: сбрасываем признак несохранённых правок,
+        // чтобы `_load()` перечитал актуальный ETag карточки.
+        if (delivered) _userEdited = false;
+      });
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      _endUnsentBusy();
+      _showSnack(message: _messageOf(e), ok: false);
     }
-    await provider.retryPendingRepairUpdate(widget.repairUuid);
-    if (!mounted) return;
-    final delivered = _pendingUpdate == null;
-    setState(() {
-      _isUnsentBusy = false;
-      // Правка доставлена на сервер: сбрасываем признак несохранённых правок,
-      // чтобы `_load()` перечитал актуальный ETag карточки.
-      if (delivered) _userEdited = false;
-    });
-    await _load();
   }
 
   /// Правка отклонена 412 и знает, что на сервере сейчас.
@@ -2495,15 +2537,21 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           : RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !mounted) return;
-    setState(() => _isUnsentBusy = true);
-    await GlobalState.dataProvider.deletePendingRepair(draft.localId);
-    if (!mounted) return;
-    if (_isDraft) {
-      GoRouter.of(context).backOr('/repairs');
-      return;
+    _beginUnsentBusy();
+    try {
+      await GlobalState.dataProvider.deletePendingRepair(draft.localId);
+      if (!mounted) return;
+      if (_isDraft) {
+        GoRouter.of(context).backOr('/repairs');
+        return;
+      }
+      _endUnsentBusy();
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      _endUnsentBusy();
+      _showSnack(message: _messageOf(e), ok: false);
     }
-    setState(() => _isUnsentBusy = false);
-    await _load();
   }
 
   /// «Удалить неотправленное» у правки: сервер её не принял или она застряла
@@ -2516,66 +2564,75 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       note: RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !mounted) return;
-    setState(() => _isUnsentBusy = true);
-    final deleted = await GlobalState.dataProvider
-        .deletePendingRepairUpdate(widget.repairUuid);
-    if (!mounted) return;
-    if (!deleted) {
-      setState(() => _isUnsentBusy = false);
-      _showSnack(message: RepairCardStrings.deleteUnsentIncomplete, ok: false);
+    _beginUnsentBusy();
+    try {
+      final deleted = await GlobalState.dataProvider
+          .deletePendingRepairUpdate(widget.repairUuid);
+      if (!mounted) return;
+      if (!deleted) {
+        _endUnsentBusy();
+        _showSnack(
+            message: RepairCardStrings.deleteUnsentIncomplete, ok: false);
+        await _load();
+        return;
+      }
+      _endUnsentBusy(() {
+        // Форма — серверная: своё обходчик только что удалил.
+        _userEdited = false;
+      });
       await _load();
-      return;
+    } catch (e) {
+      if (!mounted) return;
+      _endUnsentBusy();
+      _showSnack(message: _messageOf(e), ok: false);
     }
-    setState(() {
-      _isUnsentBusy = false;
-      // Форма — серверная: своё обходчик только что удалил.
-      _userEdited = false;
-    });
-    await _load();
   }
 
   /// «Отправить мою правку» — поверх того, что на сервере сейчас.
   Future<void> _resendMine() async {
+    if (_isUnsentBusy || _isSaving || _isPhotoBusy) return;
     final existing = _pendingUpdate;
-    if (existing?.submitForReview == true) {
-      final photoError = await _validatePendingPhotosBeforeSubmit();
-      if (!mounted) return;
-      if (photoError != null) {
-        _showSnack(message: photoError, ok: false);
-        return;
+    _beginUnsentBusy(
+      retrying: true,
+      update: existing,
+    );
+    try {
+      if (existing?.submitForReview == true) {
+        final photoError = await _validatePendingPhotosBeforeSubmit();
+        if (!mounted) return;
+        if (photoError != null) {
+          _endUnsentBusy();
+          _showSnack(message: photoError, ok: false);
+          return;
+        }
       }
-    }
-    setState(() => _isUnsentBusy = true);
-    API.retryConnectionNow();
-    if (existing != null && !existing.photosOnly && _editable) {
-      final formComment = _commentController.text.trim();
-      final formConsumptions = List<RepairConsumption>.from(_consumptions);
-      final formChanged = formComment != existing.comment.trim() ||
-          !Repair.sameConsumptions(formConsumptions, existing.consumptions);
-      if (formChanged) {
-        try {
+      API.retryConnectionNow();
+      if (existing != null && !existing.photosOnly && _editable) {
+        final formComment = _commentController.text.trim();
+        final formConsumptions = List<RepairConsumption>.from(_consumptions);
+        final formChanged = formComment != existing.comment.trim() ||
+            !Repair.sameConsumptions(formConsumptions, existing.consumptions);
+        if (formChanged) {
           await _queueUpdate(
             submitForReview: existing.submitForReview,
             clearRejection: false,
           );
-        } catch (e) {
           if (!mounted) return;
-          setState(() => _isUnsentBusy = false);
-          _showSnack(message: _messageOf(e), ok: false);
-          return;
         }
-        if (!mounted) return;
       }
+      await GlobalState.dataProvider
+          .resendRepairUpdateOverServer(widget.repairUuid);
+      if (!mounted) return;
+      final delivered = _pendingUpdate == null;
+      _endUnsentBusy(() {
+        if (delivered) _userEdited = false;
+      });
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      _endUnsentBusy();
+      _showSnack(message: _messageOf(e), ok: false);
     }
-    await GlobalState.dataProvider
-        .resendRepairUpdateOverServer(widget.repairUuid);
-    if (!mounted) return;
-    final delivered = _pendingUpdate == null;
-    setState(() {
-      _isUnsentBusy = false;
-      if (delivered) _userEdited = false;
-    });
-    await _load();
   }
 
   /// «Отменить мою правку»: в карточке — то, что на сервере. Снимки, ещё не
@@ -2586,46 +2643,45 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final provider = GlobalState.dataProvider;
     final update = _pendingUpdate;
     if (update == null) return;
-    setState(() => _isUnsentBusy = true);
-    if (update.hasPhotoWork) {
-      if (!await GlobalState.hasConnectionToServer) {
-        if (!mounted) return;
-        setState(() => _isUnsentBusy = false);
-        _showSnack(
-            message: RepairCardStrings.discardNeedsConnection, ok: false);
-        return;
-      }
-      try {
+    _beginUnsentBusy();
+    try {
+      if (update.hasPhotoWork) {
+        API.retryConnectionNow();
+        if (!await GlobalState.hasConnectionToServer) {
+          if (!mounted) return;
+          _endUnsentBusy();
+          _showSnack(
+              message: RepairCardStrings.discardNeedsConnection, ok: false);
+          return;
+        }
         final fresh = await API().getRepair(widget.repairUuid);
         await _dropQueuedFieldsKeepingPhotos(fresh);
-      } catch (e) {
-        if (!mounted) return;
-        setState(() => _isUnsentBusy = false);
-        _showSnack(message: _messageOf(e), ok: false);
-        return;
-      }
-    } else {
-      final deleted = await provider.deletePendingRepairUpdate(
-        widget.repairUuid,
-      );
-      if (!mounted) return;
-      if (!deleted) {
-        setState(() => _isUnsentBusy = false);
-        _showSnack(
-          message: RepairCardStrings.deleteUnsentIncomplete,
-          ok: false,
+      } else {
+        final deleted = await provider.deletePendingRepairUpdate(
+          widget.repairUuid,
         );
-        await _load();
-        return;
+        if (!mounted) return;
+        if (!deleted) {
+          _endUnsentBusy();
+          _showSnack(
+            message: RepairCardStrings.deleteUnsentIncomplete,
+            ok: false,
+          );
+          await _load();
+          return;
+        }
       }
+      if (!mounted) return;
+      _endUnsentBusy(() {
+        // Форма — серверная: своё обходчик только что отменил.
+        _userEdited = false;
+      });
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      _endUnsentBusy();
+      _showSnack(message: _messageOf(e), ok: false);
     }
-    if (!mounted) return;
-    setState(() {
-      _isUnsentBusy = false;
-      // Форма — серверная: своё обходчик только что отменил.
-      _userEdited = false;
-    });
-    await _load();
   }
 
   /// Блок «Сейчас на сервере» — что изменили, пока карточка была открыта.
@@ -2703,8 +2759,18 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (_isChangedOnServer(update, rejected)) {
       return ElevatedButton.icon(
         onPressed: busy ? null : _resendMine,
-        icon: const Icon(Icons.send_rounded, size: 20),
-        label: const Text(RepairCardStrings.sendMine),
+        icon: _isUnsentRetrying
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.send_rounded, size: 20),
+        label: Text(
+          _isUnsentRetrying
+              ? ScanConflictStrings.sending
+              : RepairCardStrings.sendMine,
+        ),
       );
     }
     // Окончательный отказ повторять бессмысленно: сервер ответит тем же.
@@ -2713,8 +2779,16 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (rejected && _conflictKind(draft, update).isFinal) return null;
     return ElevatedButton.icon(
       onPressed: busy ? null : () => _retryUnsent(draft, update),
-      icon: const Icon(Icons.refresh_rounded, size: 20),
-      label: const Text(ConflictStrings.retry),
+      icon: _isUnsentRetrying
+          ? const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.refresh_rounded, size: 20),
+      label: Text(
+        _isUnsentRetrying ? ScanConflictStrings.sending : ConflictStrings.retry,
+      ),
     );
   }
 
@@ -2757,8 +2831,15 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// этой кнопки нет — и ремонт молча не уходил.
   List<Widget> _buildUnsentSection(ColorScheme cs) {
     final tt = Theme.of(context).textTheme;
-    final draft = _activeDraft;
-    final update = draft == null ? _pendingUpdate : null;
+    final holdSnapshot = _isUnsentBusy && _isUnsentRetrying;
+    final draft = holdSnapshot && _frozenUnsentDraft != null
+        ? _frozenUnsentDraft
+        : _activeDraft;
+    final update = draft == null
+        ? (holdSnapshot && _frozenUnsentUpdate != null
+            ? _frozenUnsentUpdate
+            : _pendingUpdate)
+        : null;
     if (draft == null && update == null) return const [];
     final rejected = draft?.isRejected ?? update!.isRejected;
     final reason = draft?.lastError ?? update?.lastError;
