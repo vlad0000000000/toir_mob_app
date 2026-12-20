@@ -12,6 +12,7 @@ import '../../src/model/inventory_record.dart';
 import '../../src/model/usage_unit.dart';
 import '../../src/tasks/tasks.dart';
 import '../../src/widgets/app_bottom_sheet.dart';
+import '../../src/widgets/app_svg_icon.dart';
 import '../../src/widgets/component_path_text.dart';
 import '../../src/widgets/select_image_button.dart';
 import '../../src/widgets/select_task_button.dart';
@@ -1880,7 +1881,7 @@ class _UsageRow extends StatelessWidget {
                           padding: const EdgeInsets.only(top: 4),
                           child: TextButton.icon(
                             onPressed: onReset,
-                            icon: const Icon(Icons.undo_rounded, size: 16),
+                            icon: const AppSvgIcon(AppSvgIcon.undoBack, size: 16),
                             label: const Text('Сбросить'),
                           ),
                         ),

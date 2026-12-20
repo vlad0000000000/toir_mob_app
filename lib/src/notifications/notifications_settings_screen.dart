@@ -10,6 +10,7 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../model/notification.dart';
 import '../model/notification_settings.dart';
+import '../widgets/app_svg_icon.dart';
 import '../widgets/info_dialog.dart';
 import 'max_future_days.dart';
 import 'notifications_service.dart';
@@ -156,7 +157,7 @@ class _NotificationsSettingsScreenState
                     subtitle: Text(s.maxFutureDays == null
                         ? 'Без ограничения'
                         : '${s.maxFutureDays} дн.'),
-                    trailing: const Icon(Icons.edit),
+                    trailing: const AppSvgIcon(AppSvgIcon.editSquare, size: 20),
                     onTap: () => _editMaxFutureDays(s),
                   ),
                 ],

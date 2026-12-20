@@ -7,6 +7,7 @@ import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../utils/quantity_format.dart';
+import 'app_svg_icon.dart';
 
 /// Блок «Фактический расход ЗИП», общий для карточки ремонта и экрана
 /// результата скана.
@@ -62,6 +63,8 @@ class ConsumptionLine {
 /// не менял высоту и не «прыгал» под пальцем.
 class ConsumptionSecondaryAction {
   final IconData icon;
+  final String? iconAsset;
+  final double iconSize;
   final String label;
   final VoidCallback? onPressed;
 
@@ -76,6 +79,8 @@ class ConsumptionSecondaryAction {
 
   const ConsumptionSecondaryAction({
     required this.icon,
+    this.iconAsset,
+    this.iconSize = 20,
     required this.label,
     this.onPressed,
     this.below = false,
@@ -300,6 +305,8 @@ class SparePartConsumptionSection extends StatelessWidget {
               alignment: Alignment.centerLeft,
               child: _ActionButton(
                 icon: secondaryAction!.icon,
+                iconAsset: secondaryAction!.iconAsset,
+                iconSize: secondaryAction!.iconSize,
                 label: secondaryAction!.label,
                 onPressed: secondaryAction!.onPressed,
               ),
@@ -340,6 +347,8 @@ class SparePartConsumptionSection extends StatelessWidget {
                   child: secondaryAction != null
                       ? _ActionButton(
                           icon: secondaryAction!.icon,
+                          iconAsset: secondaryAction!.iconAsset,
+                          iconSize: secondaryAction!.iconSize,
                           label: secondaryAction!.label,
                           onPressed: secondaryAction!.onPressed,
                         )
@@ -778,11 +787,15 @@ class _StepperButton extends StatelessWidget {
 /// строку, подпись при нехватке места ужимается сама.
 class _ActionButton extends StatelessWidget {
   final IconData icon;
+  final String? iconAsset;
+  final double iconSize;
   final String label;
   final VoidCallback? onPressed;
 
   const _ActionButton({
     required this.icon,
+    this.iconAsset,
+    this.iconSize = 20,
     required this.label,
     this.onPressed,
   });
@@ -803,7 +816,10 @@ class _ActionButton extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 20),
+          if (iconAsset != null)
+            AppSvgIcon(iconAsset!, size: iconSize)
+          else
+            Icon(icon, size: iconSize),
           const SizedBox(width: 6),
           Flexible(
             // Перенос по словам вместо многоточия: подпись не влезает в

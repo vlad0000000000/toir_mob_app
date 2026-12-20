@@ -1952,12 +1952,12 @@ class InspectionComponentStrings {
       'Не удалось сохранить осмотр. Нажмите «Отправить» ещё раз.';
 }
 
-/// Единая полоса и экран «Не отправлено» — сводный разбор отклонённых сервером
-/// осмотров, ремонтов, наработки и заявок «Проблема».
+/// Единая полоса и экран «Ошибки отправки» — сводный разбор отклонённых
+/// сервером осмотров, ремонтов, наработки и заявок «Проблема».
 class RejectedQueueStrings {
   RejectedQueueStrings._();
 
-  static const String screenTitle = 'Не отправлено';
+  static const String screenTitle = 'Ошибки отправки';
 
   static const String bannerTitle = 'Не удалось отправить данные';
   static const String bannerSubtitle = 'Нажмите, чтобы посмотреть подробнее';
@@ -1975,4 +1975,71 @@ class RejectedQueueStrings {
   static const String syncResolveAll = 'Разобрать неотправленное';
 
   static const String repairEditLabel = 'Правка ремонта';
+
+  // Заголовки, подписи и кнопки детальных экранов ошибок отправки
+  static const String usageDetailTitle = 'Наработка не отправлена';
+  static const String usageDatePrefix = 'Показание от';
+  static const String usageParameterLabel = 'Параметр';
+  static const String usageEnteredValueLabel = 'Введённое значение';
+  static const String usageServerValueLabel = 'Текущее на сервере';
+  static const String usageLinkedInspectionLabel = 'Связанный осмотр';
+  static const String usageCopyData = 'Скопировать данные';
+  static const String usageRetryAction = 'Повторить отправку';
+  static const String usageDeleteAction = 'Удалить показание';
+  static const String usageFinalTitle = 'Наработка меньше текущей';
+  static const String usageFinalHint =
+      'Уменьшать показание счётчика запрещено. Удалите эту запись и внесите '
+      'верное значение при следующем сканировании оборудования.';
+  static const String usageRetryHint =
+      'Показание сохранено и не задерживает закрытие других задач. Когда '
+      'причина отказа будет устранена, нажмите «Повторить отправку» — либо '
+      'удалите запись и снимите показание заново позже.';
+
+  static const String requestDetailTitle = 'Заявка не отправлена';
+  static const String requestDatePrefix = 'Заявка от';
+  static const String requestDescriptionLabel = 'Описание проблемы';
+  static const String requestCopyData = 'Скопировать данные заявки';
+  static const String requestDeleteAction = 'Удалить заявку';
+  static const String requestTooLongTitle = 'Описание превышает 500 символов';
+  static const String requestTooLongHint =
+      'Сервер не принял заявку из-за длины текста. Скопируйте описание, '
+      'удалите заявку и оформите её заново в более кратком виде или передайте '
+      'администратору.';
+  static const String requestComponentHint =
+      'Задача по проблеме для администратора не создана. Вы можете отправить '
+      'заявку на всё оборудование целиком либо скопировать текст и удалить её.';
+  static const String requestRetryHint =
+      'Задача по проблеме для администратора ещё не создана. Повторите '
+      'отправку, когда причина отказа будет устранена, либо скопируйте текст '
+      'и удалите заявку.';
+
+  static const String repairDetailTitle = 'Ремонт не отправлен';
+  static const String repairDraftBadge = 'Черновик';
+  static const String repairDraftDatePrefix = 'Черновик от';
+  static const String repairEditDatePrefix = 'Правка от';
+  static const String repairServerNowLabel = 'Сейчас на сервере';
+  static const String repairYourEditLabel = 'Ваша правка';
+  static const String repairStatusLabel = 'Статус';
+  static const String repairWorkDescriptionLabel = 'Описание работ';
+  static const String repairCopyData = 'Скопировать данные ремонта';
+  static const String repairDeleteDraftAction = 'Удалить черновик';
+  static const String repairVersionConflictTitle = 'Ремонт изменили на сервере';
+  static const String repairVersionConflictHint =
+      'Карточку обновили после того, как вы внесли правку. Сверьте данные на '
+      'сервере и решите, отправить вашу правку поверх или отменить её.';
+  static const String repairShortageTitle = 'На складе недостаточно ЗИП';
+  static const String repairShortageHint =
+      'Вернитесь к редактированию, чтобы уменьшить расход, либо дождитесь '
+      'пополнения склада.';
+  static const String repairPhotoErrorTitle = 'Не удалось загрузить фото';
+  static const String repairPhotoErrorHint =
+      'Вернитесь к редактированию, чтобы переснять или убрать проблемные '
+      'снимки, либо удалите черновик.';
+  static const String repairPermanentTitle = 'Черновик уже отправлялся';
+  static const String repairPermanentHint =
+      'Ремонт, вероятно, уже создан на сервере. Проверьте список ремонтов, '
+      'при необходимости скопируйте данные и удалите черновик.';
+  static const String repairPhotoUploaded = 'Загружено';
+  static const String repairPhotoFailed = 'Не загружено';
+  static String repairStockAvailable(String amount) => 'На складе $amount';
 }

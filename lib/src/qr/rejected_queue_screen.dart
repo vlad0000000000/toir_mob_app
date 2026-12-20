@@ -1,29 +1,24 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../global_state.dart';
 import '../../strings.dart';
-import '../data/data_provider.dart';
 import '../data/problem_report_photos.dart';
 import '../design/app_constants.dart';
 import '../model/pending_repair.dart';
 import '../model/pending_repair_update.dart';
 import '../model/periodic_task_request.dart';
-import '../model/repair.dart';
 import '../model/scan.dart';
 import '../model/usage_update.dart';
-import '../repairs/repair_delete_dialog.dart';
-import '../repairs/repair_status_pill.dart';
+import '../repairs/repair_conflict_screen.dart';
 import '../utils/company_time.dart';
-import '../utils/quantity_format.dart';
-import '../widgets/component_path_text.dart';
 import '../widgets/empty_state.dart';
+import 'problem_report_conflict_screen.dart';
 import 'scan_conflict_screen.dart';
 import 'scan_error_messages.dart';
+import 'usage_conflict_screen.dart';
 
-/// Вкладки единого экрана «Не отправлено» — по четырём очередям отказов сервера.
+/// Вкладки единого экрана «Ошибки отправки» — по четырём очередям отказов сервера.
 enum RejectedQueueTab {
   scans,
   repairs,
@@ -34,10 +29,10 @@ enum RejectedQueueTab {
 /// Единый центр разбора отклонённых сервером записей: осмотры, ремонты,
 /// наработка и заявки «Проблема».
 ///
-/// Показывает сверху горизонтальные вкладки только по непустым очередям;
-/// если отказы есть только в одной категории — сразу список без лишней панели
-/// вкладок. Когда текущая вкладка опустеет, автоматически переключается на
-/// следующую непустую.
+/// Сверху — вкладки только по непустым очередям (без счётчиков):
+/// 4 вкладки распределяются на 100% ширины строки, 2–3 вкладки центрируются,
+/// при 1 категории панель вкладок скрывается. В списке — единые компактные
+/// карточки: тап по любой открывает её детальный экран ошибки отправки.
 class RejectedQueueScreen extends StatefulWidget {
   final RejectedQueueTab? initialTab;
 
@@ -49,9 +44,6 @@ class RejectedQueueScreen extends StatefulWidget {
 
 class _RejectedQueueScreenState extends State<RejectedQueueScreen> {
   RejectedQueueTab? _selectedTab;
-  final Set<String> _busyUsageKeys = {};
-  final Set<String> _busyReportKeys = {};
-
   late final Listenable _queueChanges;
 
   @override
@@ -104,53 +96,6 @@ class _RejectedQueueScreenState extends State<RejectedQueueScreen> {
     return dt == null ? null : DateFormat('dd.MM · HH:mm').format(dt);
   }
 
-  Future<void> _openScanConflict(Scan scan) async {
-    await Navigator.of(context).push(
-      PageRouteBuilder<void>(
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, __, ___) => ScanConflictScreen(scan: scan),
-      ),
-    );
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _openRepairDraft(PendingRepair draft) async {
-    final serverUuid = draft.serverUuid;
-    if (serverUuid != null && serverUuid.isNotEmpty) {
-      Repair? cached;
-      for (final repair in GlobalState.dataProvider.repairs) {
-        if (repair.uuid == serverUuid) {
-          cached = repair;
-          break;
-        }
-      }
-      if (cached != null) {
-        await GoRouter.of(context)
-            .push('/repairs/${cached.uuid}', extra: cached);
-        if (mounted) setState(() {});
-        return;
-      }
-    }
-    await GoRouter.of(context).push('/repair_draft/${draft.localId}');
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _openRepairUpdate(PendingRepairUpdate update) async {
-    Repair? cached;
-    for (final repair in GlobalState.dataProvider.repairs) {
-      if (repair.uuid == update.repairUuid) {
-        cached = repair;
-        break;
-      }
-    }
-    await GoRouter.of(context).push(
-      '/repairs/${update.repairUuid}',
-      extra: cached ?? update.toRepair(),
-    );
-    if (mounted) setState(() {});
-  }
-
   static String? _formatIsoDateTime(String? raw) {
     final trimmed = (raw ?? '').trim();
     if (trimmed.isEmpty) return null;
@@ -158,216 +103,47 @@ class _RejectedQueueScreenState extends State<RejectedQueueScreen> {
     return parsed == null ? null : _formatDateTime(parsed);
   }
 
-  static String _formatUsageReading(UsageUpdate usage) {
-    final dp = GlobalState.dataProvider;
-    final paramUuid = (usage.usageParameterUuid ?? '').trim();
-    final info = paramUuid.isEmpty
-        ? (name: null, shortUnit: null)
-        : dp.usageParameterInfo(
-            equipmentUuid: usage.equipmentUuid,
-            parameterUuid: paramUuid,
-          );
-    final rawValue = usage.usageParameterValue;
-    final valueStr = rawValue == null ? '' : formatQuantity(rawValue);
-    final withUnit = (info.shortUnit ?? '').isNotEmpty && valueStr.isNotEmpty
-        ? '$valueStr ${info.shortUnit}'
-        : valueStr;
-    if ((info.name ?? '').isNotEmpty) {
-      return '${info.name}: $withUnit';
-    }
-    return UsageQueueStrings.value(withUnit);
-  }
-
-  void _showSnack(String message, {bool isError = false}) {
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    if (messenger == null) return;
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    messenger.clearSnackBars();
-    messenger.showSnackBar(
-      SnackBar(
-        duration: const Duration(seconds: 3),
-        backgroundColor: isError ? cs.error : null,
-        content: Text(
-          message,
-          style: isError ? tt.bodyMedium?.copyWith(color: cs.onError) : null,
-        ),
+  Future<void> _pushInstant(Widget screen) async {
+    await Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, __, ___) => screen,
       ),
     );
+    if (mounted) setState(() {});
   }
 
-  Future<void> _copyProblemReport(
-    PeriodicTaskRequest task,
-    String equipmentName,
-  ) async {
-    final description = (task.description ?? '').trim();
-    final component = (task.componentPath ?? '').trim();
-    final text = [
-      equipmentName,
-      if (component.isNotEmpty) '${InspectionComponentStrings.title}: $component',
-      '${ScanConflictStrings.commentLabel}: '
-          '${description.isEmpty ? ProblemReportStrings.noComment : description}',
-      'Причина отказа: ${problemReportStoredReason(task.rejectedReason)}',
-    ].join('\n');
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    _showSnack(ProblemReportStrings.copiedSnack);
+  Future<void> _openScanConflict(Scan scan) =>
+      _pushInstant(ScanConflictScreen(scan: scan));
+
+  Future<void> _openRepairDraft(PendingRepair draft) =>
+      _pushInstant(RepairConflictScreen.draft(draft));
+
+  Future<void> _openRepairUpdate(PendingRepairUpdate update) =>
+      _pushInstant(RepairConflictScreen.update(update));
+
+  Future<void> _openUsageConflict(UsageUpdate usage) =>
+      _pushInstant(UsageConflictScreen(usage: usage));
+
+  Future<void> _openProblemReportConflict(PeriodicTaskRequest task) =>
+      _pushInstant(ProblemReportConflictScreen(task: task));
+
+  static String _usageReason(UsageUpdate usage) {
+    final raw = (usage.lastError ?? '').trim();
+    return raw.isEmpty ? RejectedQueueStrings.usageDetailTitle : raw;
   }
 
-  Future<void> _retryUsage(String key) async {
-    if (!_busyUsageKeys.add(key)) return;
-    setState(() {});
-    try {
-      final outcome = await GlobalState.dataProvider.retryRejectedUsageNow(key);
-      if (!mounted) return;
-      switch (outcome) {
-        case QueueRetryOutcome.delivered:
-          _showSnack(UsageQueueStrings.sentSuccess);
-          break;
-        case QueueRetryOutcome.deferred:
-          _showSnack(UsageQueueStrings.deferredOffline);
-          break;
-        case QueueRetryOutcome.rejected:
-          final fresh = GlobalState.dataProvider.scanUsageBox.get(key);
-          _showSnack(
-            (fresh?.lastError ?? '').isNotEmpty
-                ? fresh!.lastError!
-                : UsageQueueStrings.retryFailed,
-            isError: true,
-          );
-          break;
-        case QueueRetryOutcome.authExpired:
-        case QueueRetryOutcome.unchanged:
-          break;
-      }
-    } catch (_) {
-      if (mounted) _showSnack(UsageQueueStrings.retryFailed, isError: true);
-    } finally {
-      _busyUsageKeys.remove(key);
-      if (mounted) setState(() {});
+  static String _problemReportReason(PeriodicTaskRequest task) {
+    if ((task.description ?? '').length > 500) {
+      return 'Сервер не принял заявку — описание превышает допустимую длину';
     }
-  }
-
-  Future<void> _deleteUsage(UsageUpdate usage) async {
-    final key = usage.key();
-    if (_busyUsageKeys.contains(key)) return;
-    final confirmed = await confirmRepairDelete(
-      context,
-      title: UsageQueueStrings.deleteTitle,
-      body: UsageQueueStrings.deleteBody(
-        _equipmentNameByUuid(
-          usage.equipmentUuid,
-          fallback: UsageQueueStrings.unknownEquipment,
-        ),
-        withInspection: GlobalState.dataProvider
-            .inspectionsWaitingForUsage(key)
-            .isNotEmpty,
-      ),
-      note: RepairStrings.deleteIrreversible,
-    );
-    if (!confirmed || !mounted) return;
-    if (!_busyUsageKeys.add(key)) return;
-    setState(() {});
-    try {
-      await GlobalState.dataProvider.deleteRejectedUsage(key);
-    } finally {
-      _busyUsageKeys.remove(key);
-      if (mounted) setState(() {});
-    }
-  }
-
-  Future<void> _retryProblemReport(PeriodicTaskRequest task) async {
-    final key = task.key();
-    if (!_busyReportKeys.add(key)) return;
-    setState(() {});
-    try {
-      final outcome =
-          await GlobalState.dataProvider.retryRejectedProblemReportNow(key);
-      if (!mounted) return;
-      _handleProblemReportOutcome(key, outcome);
-    } catch (_) {
-      if (mounted) {
-        _showSnack(ProblemReportStrings.retryFailed, isError: true);
-      }
-    } finally {
-      _busyReportKeys.remove(key);
-      if (mounted) setState(() {});
-    }
-  }
-
-  Future<void> _recreateProblemReportWithoutComponent(
-    PeriodicTaskRequest task,
-  ) async {
-    final key = task.key();
-    if (!_busyReportKeys.add(key)) return;
-    setState(() {});
-    try {
-      final outcome = await GlobalState.dataProvider
-          .recreateProblemReportWithoutComponentNow(key);
-      if (!mounted) return;
-      _handleProblemReportOutcome(key, outcome);
-    } catch (_) {
-      if (mounted) {
-        _showSnack(ProblemReportStrings.retryFailed, isError: true);
-      }
-    } finally {
-      _busyReportKeys.remove(key);
-      if (mounted) setState(() {});
-    }
-  }
-
-  void _handleProblemReportOutcome(String key, QueueRetryOutcome outcome) {
-    switch (outcome) {
-      case QueueRetryOutcome.delivered:
-        _showSnack(ProblemReportStrings.sentSuccess);
-        return;
-      case QueueRetryOutcome.deferred:
-        _showSnack(ProblemReportStrings.deferredOffline);
-        return;
-      case QueueRetryOutcome.rejected:
-        final fresh = GlobalState.dataProvider.periodicTaskBox.get(key);
-        _showSnack(
-          problemReportStoredReason(fresh?.rejectedReason),
-          isError: true,
-        );
-        return;
-      case QueueRetryOutcome.authExpired:
-      case QueueRetryOutcome.unchanged:
-        return;
-    }
-  }
-
-  Future<void> _deleteProblemReport(PeriodicTaskRequest task) async {
-    final key = task.key();
-    if (_busyReportKeys.contains(key)) return;
-    final fresh = GlobalState.dataProvider.periodicTaskBox.get(key) ?? task;
-    final equipment = _equipmentNameByUuid(
-      fresh.equipmentUuid,
-      fallback: ProblemReportStrings.unknownEquipment,
-    );
-    final confirmed = await confirmRepairDelete(
-      context,
-      title: ProblemReportStrings.deleteTitle,
-      body: fresh.linkedScanDelivered
-          ? ProblemReportStrings.deleteBody(equipment)
-          : ProblemReportStrings.deleteBodyUnconfirmed(equipment),
-      note: RepairStrings.deleteIrreversible,
-    );
-    if (!confirmed || !mounted) return;
-    if (!_busyReportKeys.add(key)) return;
-    setState(() {});
-    try {
-      await GlobalState.dataProvider.deleteRejectedProblemReport(fresh.key());
-    } finally {
-      _busyReportKeys.remove(key);
-      if (mounted) setState(() {});
-    }
+    return problemReportStoredReason(task.rejectedReason);
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
 
     return ListenableBuilder(
       listenable: _queueChanges,
@@ -388,8 +164,24 @@ class _RejectedQueueScreenState extends State<RejectedQueueScreen> {
           for (final update in dp.rejectedRepairUpdates)
             _RejectedRepairEntry.update(update),
         ]..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-        final usage = dp.rejectedUsage;
-        final reports = dp.rejectedProblemReports;
+        final usage = dp.rejectedUsage.toList()
+          ..sort((a, b) {
+            final da = DateTime.tryParse((a.createdAt ?? '').trim());
+            final db = DateTime.tryParse((b.createdAt ?? '').trim());
+            if (da == null && db == null) return 0;
+            if (da == null) return 1;
+            if (db == null) return -1;
+            return db.compareTo(da);
+          });
+        final reports = dp.rejectedProblemReports.toList()
+          ..sort((a, b) {
+            final da = DateTime.tryParse(a.nextDueAt.trim());
+            final db = DateTime.tryParse(b.nextDueAt.trim());
+            if (da == null && db == null) return 0;
+            if (da == null) return 1;
+            if (db == null) return -1;
+            return db.compareTo(da);
+          });
 
         final availableTabs = <RejectedQueueTab>[
           if (scans.isNotEmpty) RejectedQueueTab.scans,
@@ -454,95 +246,72 @@ class _RejectedQueueScreenState extends State<RejectedQueueScreen> {
                       ),
                     Expanded(
                       child: ListView(
-                        padding: const EdgeInsets.fromLTRB(
-                          AppConstants.spacingMD,
-                          AppConstants.spacingMD,
-                          AppConstants.spacingMD,
-                          AppConstants.spacingXL,
-                        ),
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
                         children: switch (activeTab) {
                           RejectedQueueTab.scans => [
-                              for (final scan in scans)
-                                _ScanRejectedCard(
+                              for (var i = 0; i < scans.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 10),
+                                _CompactRejectedCard(
                                   equipmentName: _equipmentNameByUuid(
-                                    scan.equipmentUuid,
-                                    storedName: scan.equipmentName,
+                                    scans[i].equipmentUuid,
+                                    storedName: scans[i].equipmentName,
                                     fallback: ScanQueueStrings
                                         .rejectedUnknownEquipment,
                                   ),
-                                  taskTitle: scan.taskTitle,
-                                  componentPath: scan.componentPath,
-                                  timestamp: _formatScanTimestamp(scan),
-                                  reason: scanStoredReason(scan.lastError),
-                                  onTap: () => _openScanConflict(scan),
+                                  timestamp: _formatScanTimestamp(scans[i]),
+                                  reason: scanStoredReason(scans[i].lastError),
+                                  onTap: () => _openScanConflict(scans[i]),
                                 ),
+                              ],
                             ],
                           RejectedQueueTab.repairs => [
-                              for (final entry in repairItems)
-                                _RepairRejectedCard(
-                                  entry: entry,
-                                  timestamp: _formatDateTime(entry.createdAt),
-                                  onTap: () => entry.draft != null
-                                      ? _openRepairDraft(entry.draft!)
-                                      : _openRepairUpdate(entry.update!),
+                              for (var i = 0; i < repairItems.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 10),
+                                _CompactRejectedCard(
+                                  equipmentName: repairItems[i].equipmentName,
+                                  timestamp:
+                                      _formatDateTime(repairItems[i].createdAt),
+                                  reason: repairItems[i].reason,
+                                  onTap: () => repairItems[i].draft != null
+                                      ? _openRepairDraft(repairItems[i].draft!)
+                                      : _openRepairUpdate(
+                                          repairItems[i].update!,
+                                        ),
                                 ),
+                              ],
                             ],
                           RejectedQueueTab.usage => [
-                              Text(
-                                UsageQueueStrings.sheetHint,
-                                style: tt.bodySmall
-                                    ?.copyWith(color: cs.onSurfaceVariant),
-                              ),
-                              const SizedBox(height: AppConstants.spacingMD),
-                              for (final item in usage)
-                                _UsageRejectedCard(
+                              for (var i = 0; i < usage.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 10),
+                                _CompactRejectedCard(
                                   equipmentName: _equipmentNameByUuid(
-                                    item.equipmentUuid,
+                                    usage[i].equipmentUuid,
                                     fallback:
                                         UsageQueueStrings.unknownEquipment,
                                   ),
-                                  readingLabel: _formatUsageReading(item),
                                   timestamp:
-                                      _formatIsoDateTime(item.createdAt),
-                                  hasLinkedInspection: dp
-                                      .inspectionsWaitingForUsage(item.key())
-                                      .isNotEmpty,
-                                  usage: item,
-                                  busy: _busyUsageKeys.contains(item.key()),
-                                  onRetry: () => _retryUsage(item.key()),
-                                  onDelete: () => _deleteUsage(item),
+                                      _formatIsoDateTime(usage[i].createdAt),
+                                  reason: _usageReason(usage[i]),
+                                  onTap: () => _openUsageConflict(usage[i]),
                                 ),
+                              ],
                             ],
                           RejectedQueueTab.problemReports => [
-                              Text(
-                                reports.every((r) => r.linkedScanDelivered)
-                                    ? ProblemReportStrings.sheetHint
-                                    : ProblemReportStrings.sheetHintUnconfirmed,
-                                style: tt.bodySmall
-                                    ?.copyWith(color: cs.onSurfaceVariant),
-                              ),
-                              const SizedBox(height: AppConstants.spacingMD),
-                              for (final task in reports)
-                                () {
-                                  final equipment = _equipmentNameByUuid(
-                                    task.equipmentUuid,
+                              for (var i = 0; i < reports.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 10),
+                                _CompactRejectedCard(
+                                  equipmentName: _equipmentNameByUuid(
+                                    reports[i].equipmentUuid,
                                     fallback:
                                         ProblemReportStrings.unknownEquipment,
-                                  );
-                                  return _ProblemReportRejectedCard(
-                                    equipmentName: equipment,
-                                    task: task,
-                                    busy: _busyReportKeys.contains(task.key()),
-                                    onRetry: () => _retryProblemReport(task),
-                                    onRecreateWithoutComponent: () =>
-                                        _recreateProblemReportWithoutComponent(
-                                      task,
-                                    ),
-                                    onCopy: () =>
-                                        _copyProblemReport(task, equipment),
-                                    onDelete: () => _deleteProblemReport(task),
-                                  );
-                                }(),
+                                  ),
+                                  timestamp:
+                                      _formatIsoDateTime(reports[i].nextDueAt),
+                                  reason: _problemReportReason(reports[i]),
+                                  onTap: () =>
+                                      _openProblemReportConflict(reports[i]),
+                                ),
+                              ],
                             ],
                         },
                       ),
@@ -555,6 +324,8 @@ class _RejectedQueueScreenState extends State<RejectedQueueScreen> {
   }
 }
 
+/// Панель вкладок подразделов: при 4 вкладках делит 100% ширины на 4 равных
+/// столбца (`repeat(4, 1fr)`), при 2–3 вкладках центрирует их по середине.
 class _QueueTabsBar extends StatelessWidget {
   final List<RejectedQueueTab> tabs;
   final RejectedQueueTab selected;
@@ -571,32 +342,43 @@ class _QueueTabsBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     final barBg = Theme.of(context).appBarTheme.backgroundColor ?? cs.surface;
+    final fillFullWidth = tabs.length >= 4;
 
     return Container(
       width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
         color: barBg,
         border: Border(
           bottom: BorderSide(color: cs.outlineVariant, width: 1),
         ),
       ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: AppConstants.spacingSM),
-        child: Row(
-          children: [
-            for (final tab in tabs)
-              _QueueTabButton(
-                label: labelFor(tab),
-                selected: tab == selected,
-                colorScheme: cs,
-                textTheme: tt,
-                onTap: () => onSelect(tab),
+      child: Row(
+        mainAxisAlignment: fillFullWidth
+            ? MainAxisAlignment.start
+            : MainAxisAlignment.center,
+        children: [
+          for (final tab in tabs)
+            if (fillFullWidth)
+              Expanded(
+                child: _QueueTabButton(
+                  label: labelFor(tab),
+                  selected: tab == selected,
+                  horizontalPadding: 4,
+                  onTap: () => onSelect(tab),
+                ),
+              )
+            else
+              Flexible(
+                child: _QueueTabButton(
+                  label: labelFor(tab),
+                  selected: tab == selected,
+                  horizontalPadding: 18,
+                  onTap: () => onSelect(tab),
+                ),
               ),
-          ],
-        ),
+        ],
       ),
     );
   }
@@ -605,20 +387,19 @@ class _QueueTabsBar extends StatelessWidget {
 class _QueueTabButton extends StatelessWidget {
   final String label;
   final bool selected;
-  final ColorScheme colorScheme;
-  final TextTheme textTheme;
+  final double horizontalPadding;
   final VoidCallback onTap;
 
   const _QueueTabButton({
     required this.label,
     required this.selected,
-    required this.colorScheme,
-    required this.textTheme,
+    required this.horizontalPadding,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return Semantics(
       button: true,
       selected: selected,
@@ -626,28 +407,28 @@ class _QueueTabButton extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Container(
-          constraints: const BoxConstraints(
-            minHeight: AppConstants.tabBarHeight,
-          ),
-          padding: const EdgeInsets.symmetric(
-            horizontal: 12,
-          ),
+          height: 44,
+          padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
           decoration: BoxDecoration(
             border: Border(
               bottom: BorderSide(
-                color: selected ? colorScheme.primary : Colors.transparent,
+                color: selected ? cs.primary : Colors.transparent,
                 width: 2.5,
               ),
             ),
           ),
           alignment: Alignment.center,
-          child: Text(
-            label,
-            style: textTheme.titleSmall?.copyWith(
-              color: selected
-                  ? colorScheme.primary
-                  : colorScheme.onSurfaceVariant,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? cs.primary : cs.onSurfaceVariant,
+              ),
             ),
           ),
         ),
@@ -656,58 +437,18 @@ class _QueueTabButton extends StatelessWidget {
   }
 }
 
-class _RejectedCardFrame extends StatelessWidget {
-  final Widget child;
-  final VoidCallback? onTap;
-
-  const _RejectedCardFrame({
-    required this.child,
-    this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final shape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-      side: BorderSide(color: cs.outlineVariant, width: 1),
-    );
-    return Padding(
-      padding: const EdgeInsets.only(bottom: AppConstants.spacingSM),
-      child: Material(
-        color: cs.surfaceContainerLowest,
-        shape: shape,
-        clipBehavior: Clip.antiAlias,
-        child: onTap == null
-            ? Padding(
-                padding: const EdgeInsets.all(AppConstants.spacingMD),
-                child: child,
-              )
-            : InkWell(
-                onTap: onTap,
-                child: Padding(
-                  padding: const EdgeInsets.all(AppConstants.spacingMD),
-                  child: child,
-                ),
-              ),
-      ),
-    );
-  }
-}
-
-class _ScanRejectedCard extends StatelessWidget {
+/// Единая компактная карточка ошибки отправки в списке (макеты `queue-*.html`):
+/// иконка оборудования 36×36, название, дата/время, шеврон справа и красная
+/// плашка причины отказа до 2 строк.
+class _CompactRejectedCard extends StatelessWidget {
   final String equipmentName;
-  final String? taskTitle;
-  final String? componentPath;
   final String? timestamp;
   final String reason;
   final VoidCallback onTap;
 
-  const _ScanRejectedCard({
+  const _CompactRejectedCard({
     required this.equipmentName,
-    required this.taskTitle,
-    required this.componentPath,
-    required this.timestamp,
+    this.timestamp,
     required this.reason,
     required this.onTap,
   });
@@ -715,71 +456,108 @@ class _ScanRejectedCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final trimmedTask = (taskTitle ?? '').trim();
-    final trimmedPath = (componentPath ?? '').trim();
+    final isLight = Theme.of(context).brightness == Brightness.light;
+    final reasonBg =
+        isLight ? cs.errorContainer : cs.error.withValues(alpha: 0.16);
 
-    return _RejectedCardFrame(
-      onTap: onTap,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+    return Material(
+      color: cs.surfaceContainerLowest,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+        side: BorderSide(color: cs.outlineVariant, width: 1),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(
+              Row(
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(AppConstants.radiusSM),
+                    ),
+                    child: Icon(
+                      Icons.precision_manufacturing_outlined,
+                      size: 20,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          equipmentName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                            height: 1.25,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        if (timestamp != null && timestamp!.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            timestamp!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.25,
+                              color: cs.onSurfaceVariant,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 20,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: reasonBg,
+                  borderRadius: BorderRadius.circular(AppConstants.radiusSM),
+                ),
                 child: Text(
-                  equipmentName,
-                  style: tt.titleSmall,
+                  reason,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    height: 1.35,
+                    color: cs.error,
+                  ),
                 ),
-              ),
-              const SizedBox(width: AppConstants.spacingSM),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 20,
-                color: cs.onSurfaceVariant,
               ),
             ],
           ),
-          if (trimmedTask.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              trimmedTask,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-          if (trimmedPath.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            ComponentPathText(
-              trimmedPath,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-          if (timestamp != null) ...[
-            const SizedBox(height: 2),
-            Text(
-              timestamp!,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ],
-          const SizedBox(height: AppConstants.spacingSM),
-          Text(
-            reason,
-            style: tt.bodySmall?.copyWith(
-              color: cs.error,
-              fontWeight: FontWeight.w500,
-            ),
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -789,314 +567,24 @@ class _RejectedRepairEntry {
   final PendingRepair? draft;
   final PendingRepairUpdate? update;
 
-  const _RejectedRepairEntry.draft(this.draft) : update = null;
-  const _RejectedRepairEntry.update(this.update) : draft = null;
+  const _RejectedRepairEntry.draft(PendingRepair this.draft) : update = null;
+  const _RejectedRepairEntry.update(PendingRepairUpdate this.update)
+      : draft = null;
+
+  String get equipmentName => draft?.equipmentName ?? update!.equipmentName;
 
   DateTime get createdAt => draft?.createdAt ?? update!.createdAt;
 
-  String get equipmentName {
-    final raw = (draft?.equipmentName ?? update!.equipmentName).trim();
-    return raw.isEmpty ? RepairStrings.equipmentUnknown : raw;
-  }
-
-  String? get componentPath => draft?.componentPath;
-
   String get reason {
-    final lastError = (draft?.lastError ?? update?.lastError ?? '').trim();
-    if (lastError.isNotEmpty) return lastError;
-    final photoErrors = draft?.photoErrors ?? update?.photoErrors ?? const {};
-    if (photoErrors.isNotEmpty) return photoErrors.values.first;
-    return RepairCardStrings.unsentRejectedFallback;
-  }
-}
-
-class _RepairRejectedCard extends StatelessWidget {
-  final _RejectedRepairEntry entry;
-  final String timestamp;
-  final VoidCallback onTap;
-
-  const _RepairRejectedCard({
-    required this.entry,
-    required this.timestamp,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final trimmedPath = (entry.componentPath ?? '').trim();
-    final update = entry.update;
-
-    return _RejectedCardFrame(
-      onTap: onTap,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Text(
-                  entry.equipmentName,
-                  style: tt.titleSmall,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              const SizedBox(width: AppConstants.spacingSM),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 20,
-                color: cs.onSurfaceVariant,
-              ),
-            ],
-          ),
-          if (trimmedPath.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            ComponentPathText(
-              trimmedPath,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-          const SizedBox(height: AppConstants.spacingSM),
-          Wrap(
-            spacing: AppConstants.spacingSM,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (entry.draft != null)
-                const RepairDraftPill()
-              else if (update != null)
-                Text(
-                  update.repairId > 0
-                      ? RepairCardStrings.titleWithId(update.repairId)
-                      : RejectedQueueStrings.repairEditLabel,
-                  style: tt.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              Text(
-                timestamp,
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppConstants.spacingSM),
-          Text(
-            entry.reason,
-            style: tt.bodySmall?.copyWith(
-              color: cs.error,
-              fontWeight: FontWeight.w500,
-            ),
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _UsageRejectedCard extends StatelessWidget {
-  final String equipmentName;
-  final String readingLabel;
-  final String? timestamp;
-  final bool hasLinkedInspection;
-  final UsageUpdate usage;
-  final bool busy;
-  final VoidCallback onRetry;
-  final VoidCallback onDelete;
-
-  const _UsageRejectedCard({
-    required this.equipmentName,
-    required this.readingLabel,
-    required this.timestamp,
-    required this.hasLinkedInspection,
-    required this.usage,
-    required this.busy,
-    required this.onRetry,
-    required this.onDelete,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final canRetry = !isFinalUsageRefusalReason(usage.lastError);
-
-    return _RejectedCardFrame(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            equipmentName,
-            style: tt.titleSmall,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 2),
-          Text(
-            readingLabel,
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-          ),
-          if (timestamp != null) ...[
-            const SizedBox(height: 2),
-            Text(
-              timestamp!,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ],
-          if (hasLinkedInspection) ...[
-            const SizedBox(height: 4),
-            Text(
-              UsageQueueStrings.linkedInspectionNote,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ],
-          const SizedBox(height: AppConstants.spacingSM),
-          Text(
-            usage.lastError ?? '',
-            style: tt.bodySmall?.copyWith(color: cs.error),
-          ),
-          const SizedBox(height: AppConstants.spacingSM),
-          Row(
-            children: [
-              if (canRetry) ...[
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: busy ? null : onRetry,
-                    child: Text(
-                      busy
-                          ? ScanConflictStrings.sending
-                          : UsageQueueStrings.retry,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: AppConstants.spacingSM),
-              ],
-              Expanded(
-                child: TextButton(
-                  onPressed: busy ? null : onDelete,
-                  style: TextButton.styleFrom(foregroundColor: cs.error),
-                  child: const Text(UsageQueueStrings.delete),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ProblemReportRejectedCard extends StatelessWidget {
-  final String equipmentName;
-  final PeriodicTaskRequest task;
-  final bool busy;
-  final VoidCallback onRetry;
-  final VoidCallback onRecreateWithoutComponent;
-  final VoidCallback onCopy;
-  final VoidCallback onDelete;
-
-  const _ProblemReportRejectedCard({
-    required this.equipmentName,
-    required this.task,
-    required this.busy,
-    required this.onRetry,
-    required this.onRecreateWithoutComponent,
-    required this.onCopy,
-    required this.onDelete,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final componentRefusal = task.componentUuid != null &&
-        isComponentRefusalReason(task.rejectedReason);
-    final tooLong = (task.description ?? '').length > 500;
-    final canRetryOrRecreate = componentRefusal || !tooLong;
-
-    return _RejectedCardFrame(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            equipmentName,
-            style: tt.titleSmall,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 2),
-          Text(
-            (task.description ?? '').trim().isEmpty
-                ? ProblemReportStrings.noComment
-                : task.description!.trim(),
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-          ),
-          if ((task.componentPath ?? '').trim().isNotEmpty) ...[
-            const SizedBox(height: 2),
-            ComponentPathText(
-              task.componentPath!.trim(),
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ],
-          const SizedBox(height: AppConstants.spacingSM),
-          Text(
-            problemReportStoredReason(task.rejectedReason),
-            style: tt.bodySmall?.copyWith(color: cs.error),
-          ),
-          const SizedBox(height: AppConstants.spacingSM),
-          if (canRetryOrRecreate) ...[
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton(
-                onPressed: busy
-                    ? null
-                    : (componentRefusal
-                        ? onRecreateWithoutComponent
-                        : onRetry),
-                child: Text(
-                  busy
-                      ? ScanConflictStrings.sending
-                      : (componentRefusal
-                          ? InspectionComponentStrings.createWithoutComponent
-                          : ProblemReportStrings.retry),
-                ),
-              ),
-            ),
-            const SizedBox(height: AppConstants.spacingXS),
-          ],
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: busy ? null : onCopy,
-                  icon: const Icon(Icons.content_copy_rounded, size: 16),
-                  label: const Text(ProblemReportStrings.copy),
-                ),
-              ),
-              const SizedBox(width: AppConstants.spacingSM),
-              Expanded(
-                child: TextButton(
-                  onPressed: busy ? null : onDelete,
-                  style: TextButton.styleFrom(foregroundColor: cs.error),
-                  child: const Text(ProblemReportStrings.delete),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
+    final d = draft;
+    if (d != null) {
+      if ((d.lastError ?? '').isNotEmpty) return d.lastError!;
+      if (d.photoErrors.isNotEmpty) return d.photoErrors.values.first;
+      return RejectedQueueStrings.repairDetailTitle;
+    }
+    final u = update!;
+    if ((u.lastError ?? '').isNotEmpty) return u.lastError!;
+    if (u.photoErrors.isNotEmpty) return u.photoErrors.values.first;
+    return RejectedQueueStrings.repairDetailTitle;
   }
 }

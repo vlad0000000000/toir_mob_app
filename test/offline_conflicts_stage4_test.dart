@@ -18,9 +18,11 @@ import 'package:qr_scan_industry/src/model/typical_problem.dart';
 import 'package:qr_scan_industry/src/model/usage_unit.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
 import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
+import 'package:qr_scan_industry/src/qr/problem_report_conflict_screen.dart';
 import 'package:qr_scan_industry/src/qr/qa_actions.dart';
 import 'package:qr_scan_industry/src/qr/rejected_queue_screen.dart';
 import 'package:qr_scan_industry/src/qr/scan_conflict_screen.dart';
+import 'package:qr_scan_industry/src/qr/usage_conflict_screen.dart';
 import 'package:qr_scan_industry/strings.dart';
 
 import 'support/test_data_provider.dart';
@@ -233,22 +235,48 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Вкладка «Наработка» активна первой (осмотров и ремонтов отклонённых нет).
-      expect(find.text('Моточасы: 900 м/ч'), findsOneWidget);
+      // Вкладка «Наработка» активна первой: в списке компактная карточка,
+      // по тапу открывается детальный экран UsageConflictScreen.
+      expect(find.text('Компрессор К-100'), findsOneWidget);
+      await tester.tap(find.text('Компрессор К-100'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(UsageConflictScreen), findsOneWidget);
+      expect(find.text('Моточасы'), findsOneWidget);
+      expect(find.text('900 м/ч'), findsOneWidget);
       expect(find.text(UsageQueueStrings.linkedInspectionNote), findsOneWidget);
-      // Окончательный отказ наработки — кнопка «Повторить» скрыта.
-      expect(find.text(UsageQueueStrings.retry), findsNothing);
+      // Окончательный отказ наработки — кнопка «Повторить отправку» скрыта.
+      expect(find.text(RejectedQueueStrings.usageRetryAction), findsNothing);
       expect(find.text('param-hours-uuid'), findsNothing);
 
-      // Переключаемся на «Заявки».
+      // Возвращаемся в список и переключаемся на «Заявки».
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Заявки'));
       await tester.pumpAndSettle();
 
-      // Описание > 500 символов — «Повторить» скрыта, «Скопировать» работает.
-      expect(find.text(ProblemReportStrings.retry), findsNothing);
-      expect(find.text(ProblemReportStrings.copy), findsOneWidget);
+      // Тапаем по карточке заявки -> открывается ProblemReportConflictScreen.
+      await tester.tap(find.text('Компрессор К-100'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ProblemReportConflictScreen), findsOneWidget);
+      expect(
+        find.text(RejectedQueueStrings.requestTooLongTitle),
+        findsOneWidget,
+      );
 
-      await tester.tap(find.text(ProblemReportStrings.copy));
+      // Описание > 500 символов — «Повторить отправку» скрыта, копирование работает.
+      expect(find.text(RejectedQueueStrings.usageRetryAction), findsNothing);
+      final copyBtn = find.text(RejectedQueueStrings.requestCopyData);
+      await tester.scrollUntilVisible(
+        copyBtn,
+        300,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.ensureVisible(copyBtn);
+      await tester.pumpAndSettle();
+      expect(copyBtn, findsOneWidget);
+
+      await tester.tap(copyBtn);
       await tester.pumpAndSettle();
 
       expect(copiedText, isNotNull);

@@ -17,9 +17,11 @@ import 'package:qr_scan_industry/src/model/repair.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
 import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
+import 'package:qr_scan_industry/src/qr/problem_report_conflict_screen.dart';
 import 'package:qr_scan_industry/src/qr/qa_actions.dart';
 import 'package:qr_scan_industry/src/qr/rejected_queue_screen.dart';
 import 'package:qr_scan_industry/src/qr/scan_conflict_screen.dart';
+import 'package:qr_scan_industry/src/repairs/repair_conflict_screen.dart';
 import 'package:qr_scan_industry/strings.dart';
 
 import 'support/test_data_provider.dart';
@@ -315,6 +317,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(RejectedQueueScreen), findsOneWidget);
+      expect(find.text('Ошибки отправки'), findsOneWidget);
       expect(find.text('Осмотры'), findsOneWidget);
       expect(find.text('Ремонты'), findsOneWidget);
       expect(find.text('Наработка'), findsOneWidget);
@@ -384,7 +387,7 @@ void main() {
   testWidgets(
     'переключение вкладок на 360px без переполнения и автопереход при опустошении вкладки',
     (tester) async {
-      tester.view.physicalSize = const Size(360, 640);
+      tester.view.physicalSize = const Size(360, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
@@ -460,28 +463,48 @@ void main() {
       expect(find.text('Наработка'), findsOneWidget);
       expect(find.text('Заявки'), findsOneWidget);
 
-      // Переходим во вкладку «Заявки» и повторяем единственную заявку.
+      // Переходим во вкладку «Заявки» — в списке компактная карточка без
+      // инлайн-кнопок. Тап открывает детальный экран заявки.
       final reportsTab = find.text('Заявки');
       await tester.ensureVisible(reportsTab);
       await tester.pumpAndSettle();
       await tester.tap(reportsTab);
       await tester.pumpAndSettle();
+      expect(find.text(ProblemReportStrings.retry), findsNothing);
+      expect(find.text(ProblemReportStrings.rejectedNotFound), findsOneWidget);
+
+      await tester.tap(find.text(ProblemReportStrings.rejectedNotFound));
+      await tester.pumpAndSettle();
+      expect(find.byType(ProblemReportConflictScreen), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Вибрация подшипника'),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
       expect(find.text('Вибрация подшипника'), findsOneWidget);
 
       await tester.runAsync(() async {
-        await tester.tap(find.text(ProblemReportStrings.retry));
+        await tester.tap(find.text(RejectedQueueStrings.usageRetryAction));
         await Future<void>.delayed(const Duration(milliseconds: 100));
       });
       await tester.pumpAndSettle();
 
-      // Вкладка «Заявки» исчезла, экран автоматически переключился на «Ремонты».
+      // Детальный экран закрылся, вкладка «Заявки» исчезла, экран
+      // автоматически переключился на «Ремонты».
+      expect(find.byType(ProblemReportConflictScreen), findsNothing);
       expect(find.text('Заявки'), findsNothing);
       expect(find.text('Ремонты'), findsOneWidget);
       expect(find.text('Наработка'), findsOneWidget);
       expect(find.text('Гидравлический пресс П-100'), findsOneWidget);
 
-      // Тап по карточке черновика ремонта открывает `/repair_draft/:localId`.
+      // Тап по карточке черновика ремонта открывает RepairConflictScreen,
+      // а кнопка «Вернуть в редактирование» ведёт в `/repair_draft/:localId`.
       await tester.tap(find.text('Гидравлический пресс П-100'));
+      await tester.pumpAndSettle();
+      expect(find.byType(RepairConflictScreen), findsOneWidget);
+      expect(find.text(RejectedQueueStrings.repairDraftBadge), findsOneWidget);
+
+      await tester.tap(find.text(RepairCardStrings.returnToEditing));
       await tester.pumpAndSettle();
       expect(openedLocation, '/repair_draft/draft-r1');
     },

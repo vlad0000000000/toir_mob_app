@@ -18,6 +18,7 @@ import '../data/repair_photo_files.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../widgets/app_bottom_sheet.dart';
+import '../widgets/app_svg_icon.dart';
 import '../widgets/component_path_text.dart';
 import '../exceptions/app_exceptions.dart';
 import '../http/api.dart';
@@ -2832,7 +2833,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (_needsReturnToEditing(draft, rejected)) {
       return ElevatedButton.icon(
         onPressed: busy ? null : () => _cancelSubmit(draft!),
-        icon: const Icon(Icons.edit_outlined, size: 20),
+        icon: const AppSvgIcon(AppSvgIcon.editSquare, size: 19),
         label: const Text(RepairCardStrings.returnToEditing),
       );
     }
@@ -2865,7 +2866,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
                 height: 18,
                 child: CircularProgressIndicator(strokeWidth: 2),
               )
-            : const Icon(Icons.send_rounded, size: 20),
+            : const AppSvgIcon(AppSvgIcon.sendPaperPlane, size: 19),
         label: Text(
           _isUnsentRetrying
               ? ScanConflictStrings.sending
@@ -3038,7 +3039,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           height: AppConstants.buttonHeight,
           child: OutlinedButton.icon(
             onPressed: busy ? null : _discardMine,
-            icon: Icon(Icons.undo_rounded, size: 20, color: cs.onSurface),
+            icon: AppSvgIcon(AppSvgIcon.undoBack, size: 19, color: cs.onSurface),
             label: const Text(RepairCardStrings.discardMine),
           ),
         ),
@@ -3088,9 +3089,9 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           height: AppConstants.buttonHeight,
           child: OutlinedButton.icon(
             onPressed: busy ? null : () => _cancelSubmit(draft),
-            icon: Icon(
-              rejected ? Icons.edit_outlined : Icons.undo_rounded,
-              size: 20,
+            icon: AppSvgIcon(
+              rejected ? AppSvgIcon.editSquare : AppSvgIcon.undoBack,
+              size: 19,
               color: cs.onSurface,
             ),
             label: Text(

@@ -16,10 +16,13 @@ import '../model/typical_problem.dart';
 import '../repairs/repair_delete_dialog.dart';
 import '../repairs/spare_part_picker_sheet.dart';
 import '../utils/company_time.dart';
+import '../utils/photo_validation.dart';
 import '../utils/quantity_format.dart';
+import '../widgets/app_svg_icon.dart';
 import '../widgets/component_path_text.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
+import 'conflict_detail_widgets.dart';
 import 'scan_error_messages.dart';
 
 /// Экран разрешения конфликта при отправке осмотра.
@@ -1136,40 +1139,42 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
           spacing: 6,
           child: Padding(
             padding: const EdgeInsets.only(top: 2),
-            child: Wrap(
-              spacing: AppConstants.spacingSM,
-              runSpacing: AppConstants.spacingSM,
-              children: [
-                for (final bytes in _photos)
-                  GestureDetector(
-                    onTap: () => _showPhoto(bytes),
-                    child: SizedBox(
-                      width: 68,
-                      height: 68,
-                      child: Material(
-                        color: cs.surfaceContainerLow,
-                        clipBehavior: Clip.antiAlias,
-                        shape: RoundedRectangleBorder(
-                          borderRadius:
-                              BorderRadius.circular(AppConstants.radiusSM),
-                          side: BorderSide(color: cs.outlineVariant, width: 1),
-                        ),
-                        child: Image.memory(
+            child: () {
+              final hasOversized = _isPhotoTooLarge &&
+                  _photos.any((b) => b.length > maxUploadPhotoBytes);
+              return Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  for (final bytes in _photos)
+                    () {
+                      final isFailed = _isPhotoTooLarge &&
+                          (hasOversized
+                              ? bytes.length > maxUploadPhotoBytes
+                              : true);
+                      return ConflictPhotoStatusTile(
+                        hasError: isFailed,
+                        statusLabel: _isPhotoTooLarge
+                            ? (isFailed
+                                ? RejectedQueueStrings.repairPhotoFailed
+                                : RejectedQueueStrings.repairPhotoUploaded)
+                            : null,
+                        onTap: () => _showPhoto(bytes),
+                        image: Image.memory(
                           bytes,
-                          width: 68,
-                          height: 68,
                           fit: BoxFit.cover,
-                          cacheWidth: 204,
+                          cacheWidth: 222,
                           gaplessPlayback: true,
                         ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
+                      );
+                    }(),
+                ],
+              );
+            }(),
           ),
         ),
-      _DataFieldRow(
+      if (taskTitle.isNotEmpty || _lines.isNotEmpty || _canEditConsumption)
+        _DataFieldRow(
         label: ScanConflictStrings.consumptionLabel,
         spacing: _lines.isNotEmpty || _canEditConsumption ? 6 : 4,
         child: _canEditConsumption
@@ -1188,6 +1193,8 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 onRemove: _removePosition,
                 secondaryAction: ConsumptionSecondaryAction(
                   icon: Icons.south_rounded,
+                  iconAsset: AppSvgIcon.arrowDownFromLine,
+                  iconSize: 16,
                   label: ScanConflictStrings.reduceToAvailable,
                   below: true,
                   onPressed:
@@ -1567,7 +1574,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                             height: 18,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.send_rounded),
+                        : const AppSvgIcon(AppSvgIcon.sendPaperPlane, size: 19),
                     label: Text(
                       _isBusy && !_isDeleting
                           ? ScanConflictStrings.sending
@@ -1588,7 +1595,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                             height: 18,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.send_rounded),
+                        : const AppSvgIcon(AppSvgIcon.sendPaperPlane, size: 19),
                     label: Text(
                       _isBusy && !_isDeleting
                           ? ScanConflictStrings.sending
