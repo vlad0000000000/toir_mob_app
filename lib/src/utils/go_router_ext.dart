@@ -7,11 +7,12 @@ extension GoRouterExtension on GoRouter {
   /// Только для «сбросов», после которых возвращаться некуда и не нужно: вход,
   /// выход, шаги онбординга, отправка осмотра. Для обычных переходов вглубь
   /// используй `push` — тогда «назад» вернёт на предыдущий экран сам.
+  ///
+  /// Делаем через `go`, а не через синхронный цикл `while (canPop()) pop()` +
+  /// `pushReplacement`: единая замена стека не сталкивает поэтапные `pop()`
+  /// с открытыми диалогами, pageless-экранами и перестройкой дерева.
   void clearStackAndNavigate(String location, {Object? extra}) {
-    while (canPop()) {
-      pop();
-    }
-    pushReplacement(location, extra: extra);
+    go(location, extra: extra);
   }
 
   /// Возврат на предыдущий экран, а если возвращаться некуда — уход на

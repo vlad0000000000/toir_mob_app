@@ -344,7 +344,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
       final remaining =
           GlobalState.dataProvider.pendingRepairBox.get(draft.localId);
       if (remaining == null || !remaining.isRejected) {
-        Navigator.of(context).pop();
+        _popAfterGoRouterReturn();
         return;
       }
     } catch (_) {
@@ -778,10 +778,24 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     if (!mounted) return;
     final left = GlobalState.dataProvider.pendingUpdateFor(update.repairUuid);
     if (left == null || !left.isRejected) {
-      Navigator.of(context).pop();
+      _popAfterGoRouterReturn();
     } else {
       setState(() {});
     }
+  }
+
+  /// Закрывает pageless-экран конфликта после возврата из `GoRouter.push`.
+  ///
+  /// `GoRouter.push` завершает Future внутри `onPopPage`, до того как
+  /// `Navigator._updatePages` закончит перестройку стека. Перенос `pop()` на
+  /// следующий кадр исключает столкновение двух одновременных закрытий.
+  void _popAfterGoRouterReturn() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    });
+    WidgetsBinding.instance.scheduleFrame();
   }
 
   Future<void> _discardUpdate(PendingRepairUpdate update) async {

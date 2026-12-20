@@ -456,6 +456,14 @@ class _ResultControlsState extends State<ResultControls> {
     }
 
     final hasTasks = widget.equipmentDetailController.selectedTasks.isNotEmpty;
+    var disposed = false;
+    void disposeNotifiers() {
+      if (disposed) return;
+      disposed = true;
+      loadState.dispose();
+      isRefreshing.dispose();
+    }
+
     final choice = await showEquipmentComponentPicker(
       context,
       loadState: loadState,
@@ -465,10 +473,13 @@ class _ResultControlsState extends State<ResultControls> {
       onRetry: () => unawaited(refreshInBackground()),
       resetOptionLabel:
           hasTasks ? InspectionComponentStrings.taskTarget : null,
+      // Не освобождаем `loadState`/`isRefreshing` сразу после `await`:
+      // шторка `showModalBottomSheet` ещё ~200 мс проигрывает анимацию
+      // закрытия, и перестройка (например, скрытие клавиатуры) упала бы
+      // на disposed-нотификаторе с последующим `_dependents.isEmpty`.
+      onDisposed: disposeNotifiers,
     );
     closed = true;
-    loadState.dispose();
-    isRefreshing.dispose();
     if (choice == null || !mounted) return;
     controller.value = choice.component;
     _setActiveBranchFilter(choice.component);

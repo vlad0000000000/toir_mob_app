@@ -223,6 +223,7 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
   required VoidCallback onRetry,
   VoidCallback? onOpenRefresh,
   String? resetOptionLabel,
+  VoidCallback? onDisposed,
 }) {
   return showModalBottomSheet<EquipmentComponentChoice>(
     context: context,
@@ -238,6 +239,7 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
       onRetry: onRetry,
       onOpenRefresh: onOpenRefresh,
       resetOptionLabel: resetOptionLabel,
+      onDisposed: onDisposed,
     ),
   );
 }
@@ -270,6 +272,11 @@ class EquipmentComponentPickerSheet extends StatefulWidget {
   /// «Цель задачи».
   final String? resetOptionLabel;
 
+  /// Вызывается после полного размонтирования шторки (по завершении анимации
+  /// закрытия), чтобы вызывающий мог безопасно освободить временные
+  /// `ValueNotifier`-ы без гонки с закрывающимся деревом.
+  final VoidCallback? onDisposed;
+
   const EquipmentComponentPickerSheet({
     super.key,
     required this.loadState,
@@ -279,6 +286,7 @@ class EquipmentComponentPickerSheet extends StatefulWidget {
     required this.onRetry,
     this.onOpenRefresh,
     this.resetOptionLabel,
+    this.onDisposed,
   });
 
   @override
@@ -291,13 +299,20 @@ class _EquipmentComponentPickerSheetState
   final _searchController = TextEditingController();
   final Map<String, bool> _expanded = {};
   String _query = '';
+  late Listenable _busyListenable;
 
   String? get _currentSelectedUuid =>
       widget.selectedUuidListenable?.value ?? widget.selectedUuid;
 
+  Listenable _buildBusyListenable() => Listenable.merge([
+        widget.loadState,
+        if (widget.isRefreshing != null) widget.isRefreshing!,
+      ]);
+
   @override
   void initState() {
     super.initState();
+    _busyListenable = _buildBusyListenable();
     widget.selectedUuidListenable?.addListener(_onSelectedChanged);
     if (widget.onOpenRefresh != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -309,6 +324,10 @@ class _EquipmentComponentPickerSheetState
   @override
   void didUpdateWidget(covariant EquipmentComponentPickerSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.loadState != widget.loadState ||
+        oldWidget.isRefreshing != widget.isRefreshing) {
+      _busyListenable = _buildBusyListenable();
+    }
     if (oldWidget.selectedUuidListenable != widget.selectedUuidListenable) {
       oldWidget.selectedUuidListenable?.removeListener(_onSelectedChanged);
       widget.selectedUuidListenable?.addListener(_onSelectedChanged);
@@ -323,7 +342,14 @@ class _EquipmentComponentPickerSheetState
   void dispose() {
     widget.selectedUuidListenable?.removeListener(_onSelectedChanged);
     _searchController.dispose();
+    final onDisposed = widget.onDisposed;
     super.dispose();
+    if (onDisposed != null) {
+      // Отдаём в микрозадачу: `unmount()` идёт сверху вниз, и дочерние
+      // `ListenableBuilder`/`ValueListenableBuilder` снимают слушатели
+      // синхронно сразу после этого метода в том же `finalizeTree()`.
+      Future<void>.microtask(onDisposed);
+    }
   }
 
   bool _isExpanded(EquipmentComponentNode node, bool expandAll) {
@@ -400,10 +426,7 @@ class _EquipmentComponentPickerSheetState
             ),
             const SizedBox(height: AppConstants.spacingSM),
             ListenableBuilder(
-              listenable: Listenable.merge([
-                widget.loadState,
-                if (widget.isRefreshing != null) widget.isRefreshing!,
-              ]),
+              listenable: _busyListenable,
               builder: (context, _) {
                 final busy = widget.loadState.value.isLoading ||
                     (widget.isRefreshing?.value ?? false);

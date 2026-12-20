@@ -325,6 +325,70 @@ void main() {
         expect(find.byType(LinearProgressIndicator), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'регрессия: закрытие шторки с открытой клавиатурой не роняет Overlay на disposed ValueNotifier и _dependents.isEmpty',
+      (tester) async {
+        var disposedCount = 0;
+        EquipmentComponentChoice? picked;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () async {
+                    final loadState = ValueNotifier(
+                      const EquipmentComponentsLoadState.ready(
+                        [_blockDrive, _nodeDrum],
+                        found: true,
+                      ),
+                    );
+                    final isRefreshing = ValueNotifier<bool>(false);
+                    picked = await showEquipmentComponentPicker(
+                      context,
+                      loadState: loadState,
+                      isRefreshing: isRefreshing,
+                      onRetry: () {},
+                      onDisposed: () {
+                        disposedCount++;
+                        loadState.dispose();
+                        isRefreshing.dispose();
+                      },
+                    );
+                  },
+                  child: const Text('open_picker'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open_picker'));
+        await tester.pumpAndSettle();
+
+        // Открываем клавиатуру (поиск внутри шторки).
+        await tester.tap(find.byType(TextField));
+        tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+        addTearDown(tester.view.resetViewInsets);
+        await tester.pumpAndSettle();
+
+        // Выбираем компонент — шторка начинает анимацию закрытия.
+        await tester.tap(find.textContaining(_blockDrive.name));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(picked?.component?.uuid, _blockDrive.uuid);
+        // Пока шторка ещё в анимации закрытия, нотификаторы не освобождены.
+        expect(disposedCount, 0);
+
+        // Клавиатура сворачивается прямо во время анимации закрытия шторки.
+        tester.view.viewInsets = FakeViewPadding.zero;
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(disposedCount, 1);
+      },
+    );
   });
 
   group('CreateRepairScreen — фоновое обновление и сохранение кодов', () {

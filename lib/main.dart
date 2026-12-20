@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
-import 'package:flutter_easyloading/flutter_easyloading.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -118,6 +117,47 @@ void _registerHiveAdapters() {
   _adaptersRegistered = true;
 }
 
+final _appErrorLog = Logger('AppError');
+
+void _installErrorHandlers() {
+  final defaultOnError = FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    _appErrorLog.severe(
+      'FlutterError: ${details.exceptionAsString()}',
+      details.exception,
+      details.stack,
+    );
+    if (kReleaseMode) {
+      return;
+    }
+    if (defaultOnError != null) {
+      defaultOnError(details);
+    } else {
+      FlutterError.presentError(details);
+    }
+  };
+
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    _appErrorLog.severe('Uncaught platform error: $error', error, stack);
+    return kReleaseMode;
+  };
+
+  ErrorWidget.builder = (FlutterErrorDetails details) {
+    if (!kReleaseMode) {
+      return ErrorWidget(details.exception);
+    }
+    return AppRenderErrorFallback(
+      onGoHome: () {
+        try {
+          MyApp._router.go(GlobalState.isAuthorized ? '/actions' : '/login');
+        } catch (e, st) {
+          _appErrorLog.severe('Fallback navigation failed: $e', e, st);
+        }
+      },
+    );
+  };
+}
+
 Future<void> main() async {
   if (kReleaseMode) {
     // Don't log anything below warnings in production.
@@ -129,6 +169,7 @@ Future<void> main() async {
         '${record.message}');
   });
   WidgetsFlutterBinding.ensureInitialized();
+  _installErrorHandlers();
   SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
   ]);
@@ -674,7 +715,10 @@ class MyApp extends StatelessWidget {
       GoRoute(
         path: '/',
         pageBuilder: (context, state) {
-          return const NoTransitionPage<void>(child: SplashScreen());
+          return NoTransitionPage<void>(
+            key: state.pageKey,
+            child: const SplashScreen(),
+          );
         },
       ),
       GoRoute(
@@ -682,6 +726,7 @@ class MyApp extends StatelessWidget {
         pageBuilder: (context, state) {
           // Без const: конструктор LoginScreen не константный.
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: LoginScreen(key: const Key('main')),
           );
         },
@@ -689,16 +734,18 @@ class MyApp extends StatelessWidget {
       GoRoute(
         path: '/onboarding',
         pageBuilder: (context, state) {
-          return const NoTransitionPage<void>(
-            child: OnboardingWelcomeScreen(key: Key('onboarding')),
+          return NoTransitionPage<void>(
+            key: state.pageKey,
+            child: const OnboardingWelcomeScreen(key: Key('onboarding')),
           );
         },
       ),
       GoRoute(
         path: '/onboarding_video',
         pageBuilder: (context, state) {
-          return const NoTransitionPage<void>(
-            child: OnboardingVideoPlayer(key: Key('onboarding_video')),
+          return NoTransitionPage<void>(
+            key: state.pageKey,
+            child: const OnboardingVideoPlayer(key: Key('onboarding_video')),
           );
         },
       ),
@@ -706,6 +753,7 @@ class MyApp extends StatelessWidget {
         path: '/actions',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: const QRActions(key: Key('qr_actions')),
           );
         },
@@ -714,6 +762,7 @@ class MyApp extends StatelessWidget {
         path: '/rejected_queue',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: RejectedQueueScreen(
               key: const Key('rejected_queue'),
               initialTab: state.extra is RejectedQueueTab
@@ -727,6 +776,7 @@ class MyApp extends StatelessWidget {
         path: '/tasks',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: EquipmentListScreen(
               key: Key('tasks'),
             ),
@@ -739,8 +789,9 @@ class MyApp extends StatelessWidget {
         // был `buildMyTransition` с цветом из `Palette`; и анимация-шторка,
         // и сам `Palette` удалены рефактором (см. остальные 21 маршрут).
         pageBuilder: (context, state) {
-          return const NoTransitionPage<void>(
-            child: PprListScreen(key: Key('ppr')),
+          return NoTransitionPage<void>(
+            key: state.pageKey,
+            child: const PprListScreen(key: Key('ppr')),
           );
         },
       ),
@@ -748,6 +799,7 @@ class MyApp extends StatelessWidget {
         path: '/problems',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: EquipmentListScreen(
               isProblems: true,
               key: Key('problems'),
@@ -759,6 +811,7 @@ class MyApp extends StatelessWidget {
         path: '/repairs',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: const RepairsListScreen(key: Key('repairs')),
           );
         },
@@ -770,9 +823,13 @@ class MyApp extends StatelessWidget {
               ? state.extra as InventoryRecord
               : null;
           if (equipment == null) {
-            return const NoTransitionPage<void>(child: _EquipmentGone());
+            return NoTransitionPage<void>(
+              key: state.pageKey,
+              child: const _EquipmentGone(),
+            );
           }
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: CreateRepairScreen(
               key: const Key('repair_create'),
               equipment: equipment,
@@ -785,6 +842,7 @@ class MyApp extends StatelessWidget {
         path: '/repairs/:uuid/history',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: RepairHistoryScreen(
               key: Key('repair_history_${state.pathParameters['uuid']}'),
               repairUuid: state.pathParameters['uuid'] ?? '',
@@ -797,6 +855,7 @@ class MyApp extends StatelessWidget {
         path: '/repairs/:uuid',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: RepairDetailScreen(
               key: Key('repair_${state.pathParameters['uuid']}'),
               repairUuid: state.pathParameters['uuid'] ?? '',
@@ -811,6 +870,7 @@ class MyApp extends StatelessWidget {
         path: '/repair_draft/:localId',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: RepairDetailScreen(
               key: Key('draft_${state.pathParameters['localId']}'),
               repairUuid: '',
@@ -823,6 +883,7 @@ class MyApp extends StatelessWidget {
         path: '/spare_parts',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: const SparePartsScreen(key: Key('spare_parts')),
           );
         },
@@ -834,6 +895,7 @@ class MyApp extends StatelessWidget {
         // листает справочник и заглядывает в позиции подряд.
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: SparePartDetailScreen(
               key: Key('spare_part_${state.pathParameters['uuid']}'),
               sparePartUuid: state.pathParameters['uuid'] ?? '',
@@ -847,6 +909,7 @@ class MyApp extends StatelessWidget {
         path: '/knowledge_base',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: const KnowledgeBaseScreen(key: Key('knowledge_base')),
           );
         },
@@ -866,9 +929,13 @@ class MyApp extends StatelessWidget {
               ? null
               : GlobalState.dataProvider.equipmentById(index);
           if (machine == null) {
-            return const NoTransitionPage<void>(child: _EquipmentGone());
+            return NoTransitionPage<void>(
+              key: state.pageKey,
+              child: const _EquipmentGone(),
+            );
           }
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: EquipmentDetailScreen(machine: machine),
           );
         },
@@ -877,6 +944,7 @@ class MyApp extends StatelessWidget {
         path: '/qr_scanner',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: const QRScreen(key: Key('qr_scanner')),
             // child: const QRTabsScreen(key: Key('qr_scanner')),
           );
@@ -886,6 +954,7 @@ class MyApp extends StatelessWidget {
         path: '/notifications',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: const NotificationsScreen(key: Key('notifications')),
           );
         },
@@ -894,6 +963,7 @@ class MyApp extends StatelessWidget {
         path: '/notifications_settings',
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: const NotificationsSettingsScreen(
                 key: Key('notifications_settings')),
           );
@@ -906,9 +976,13 @@ class MyApp extends StatelessWidget {
               ? state.extra as InventoryRecord
               : null;
           if (machine == null) {
-            return const NoTransitionPage<void>(child: _EquipmentGone());
+            return NoTransitionPage<void>(
+              key: state.pageKey,
+              child: const _EquipmentGone(),
+            );
           }
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: QRResultScreen(
               machine,
               key: const Key('qr_result'),
@@ -926,9 +1000,13 @@ class MyApp extends StatelessWidget {
               ? state.extra as InventoryRecord
               : null;
           if (machine == null) {
-            return const NoTransitionPage<void>(child: _EquipmentGone());
+            return NoTransitionPage<void>(
+              key: state.pageKey,
+              child: const _EquipmentGone(),
+            );
           }
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: QRResultScreen(
               machine,
               key: const Key('qr_result_removed'),
@@ -945,9 +1023,13 @@ class MyApp extends StatelessWidget {
               ? state.extra as InventoryRecord
               : null;
           if (machine == null) {
-            return const NoTransitionPage<void>(child: _EquipmentGone());
+            return NoTransitionPage<void>(
+              key: state.pageKey,
+              child: const _EquipmentGone(),
+            );
           }
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: QRResultScreen(
               machine,
               key: const Key('qr_result_demo'),
@@ -963,12 +1045,16 @@ class MyApp extends StatelessWidget {
               ? state.extra as InventoryRecord
               : null;
           if (machine == null) {
-            return const NoTransitionPage<void>(child: _EquipmentGone());
+            return NoTransitionPage<void>(
+              key: state.pageKey,
+              child: const _EquipmentGone(),
+            );
           }
           return NoTransitionPage<void>(
+            key: state.pageKey,
             child: QRResultScreen(
               machine,
-              key: const Key('qr_result'),
+              key: const Key('qr_result_problems'),
               openDateTime: GlobalState.nowUTCDate,
             ),
           );
@@ -1002,21 +1088,17 @@ class MyApp extends StatelessWidget {
               ),
             ],
             child: Builder(builder: (context) {
-              final easyLoading = EasyLoading.init();
               var app = ValueListenableBuilder<AppThemeId>(
                 valueListenable: AppTheme.activeThemeId,
                 builder: (context, _, __) => MaterialApp.router(
                   // Полоса «Сессия истекла» — над любым экраном: видна она
                   // только над открытой формой, с остальных выход на вход
                   // срабатывает сразу.
-                  builder: (context, child) => easyLoading(
-                    context,
-                    Column(
-                      children: [
-                        const SessionExpiredStrip(),
-                        Expanded(child: child ?? const SizedBox.shrink()),
-                      ],
-                    ),
+                  builder: (context, child) => Column(
+                    children: [
+                      const SessionExpiredStrip(),
+                      Expanded(child: child ?? const SizedBox.shrink()),
+                    ],
                   ),
                   title: dotenv.env["APP_TITLE"]!,
                   theme: AppTheme.lightTheme,
@@ -1108,6 +1190,85 @@ class _EquipmentGone extends StatelessWidget {
         action: ElevatedButton(
           onPressed: () => GoRouter.of(context).backOr('/tasks'),
           child: const Text('К задачам'),
+        ),
+      ),
+    );
+  }
+}
+
+/// Резервная заглушка вместо глухого серого экрана в release-сборке при
+/// неожиданной ошибке построения виджета.
+///
+/// Намеренно не зависит от `Theme.of`/`MediaQuery.of`/`Material`, чтобы не
+/// упасть повторно, даже если сбой произошёл на уровне `Overlay` или выше
+/// `MaterialApp`.
+class AppRenderErrorFallback extends StatelessWidget {
+  final VoidCallback onGoHome;
+
+  const AppRenderErrorFallback({super.key, required this.onGoHome});
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: ColoredBox(
+        color: const Color(0xFFF6F5F0),
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 340),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'Не удалось отобразить экран',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Color(0xFF1F2421),
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                      decoration: TextDecoration.none,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Вернитесь на главную и попробуйте повторить действие.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Color(0xFF5A625E),
+                      fontSize: 14,
+                      fontWeight: FontWeight.w400,
+                      decoration: TextDecoration.none,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  GestureDetector(
+                    onTap: onGoHome,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 12,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF66B22E),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Text(
+                        'На главную',
+                        style: TextStyle(
+                          color: Color(0xFFFFFFFF),
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          decoration: TextDecoration.none,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
