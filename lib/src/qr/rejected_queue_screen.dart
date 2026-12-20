@@ -135,7 +135,8 @@ class _RejectedQueueScreenState extends State<RejectedQueueScreen> {
   }
 
   static String _problemReportReason(PeriodicTaskRequest task) {
-    if ((task.description ?? '').length > 500) {
+    if ((task.serverUuid ?? '').isEmpty &&
+        (task.description ?? '').length > 500) {
       return 'Сервер не принял заявку — описание превышает допустимую длину';
     }
     return problemReportStoredReason(task.rejectedReason);

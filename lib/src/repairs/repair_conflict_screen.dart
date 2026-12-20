@@ -22,6 +22,7 @@ import '../utils/quantity_format.dart';
 import '../widgets/app_svg_icon.dart';
 import '../widgets/component_path_text.dart';
 import 'repair_delete_dialog.dart';
+import 'repair_error_messages.dart';
 import 'repair_status_pill.dart';
 
 /// Детальный экран ошибки отправки ремонта: поддерживает как отклонённый
@@ -242,9 +243,26 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
   // Действия для черновика (PendingRepair)
   // ─────────────────────────────────────────────────────────────────────────
 
+  bool _hasEditableDraftPhotoErrors(PendingRepair draft) {
+    if (draft.photoErrors.isEmpty) return false;
+    final cached = _cachedRepair(draft.serverUuid);
+    return cached == null || cached.isOpen;
+  }
+
+  RepairConflictKind _effectiveDraftKind(PendingRepair draft) {
+    final stored = draft.kind;
+    if (stored != RepairConflictKind.other) return stored;
+    if (draft.lastError == repairDraftNormUnavailableMessage ||
+        isNormUnavailableError(draft.lastError ?? '')) {
+      return RepairConflictKind.normUnavailable;
+    }
+    return stored;
+  }
+
   ({String title, String body}) _draftReasonCopy(PendingRepair draft) {
-    final kind = draft.kind;
+    final kind = _effectiveDraftKind(draft);
     final lastError = (draft.lastError ?? '').trim();
+    final hasEditablePhotoErrors = _hasEditableDraftPhotoErrors(draft);
     if (kind == RepairConflictKind.permanent) {
       return (
         title: RejectedQueueStrings.repairPermanentTitle,
@@ -262,8 +280,16 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
             'черновик.',
       );
     }
-    if (draft.photoErrors.isNotEmpty &&
-        (draft.serverUuid ?? '').isEmpty &&
+    if (kind == RepairConflictKind.normUnavailable) {
+      return (
+        title: lastError.isNotEmpty
+            ? lastError
+            : 'Выбранная норма расхода больше недоступна',
+        body: 'Можно создать ремонт без нормы расхода (комментарий, расход и '
+            'фото сохранятся) либо удалить черновик.',
+      );
+    }
+    if (hasEditablePhotoErrors &&
         (lastError.isEmpty || kind == RepairConflictKind.photosRejected)) {
       return (
         title: lastError.isNotEmpty
@@ -305,6 +331,14 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
             : RejectedQueueStrings.repairDetailTitle,
         body: 'Повторная отправка не пройдёт. Скопируйте нужные данные и '
             'удалите черновик.',
+      );
+    }
+    if (kind == RepairConflictKind.noRights) {
+      return (
+        title: 'Нет прав на это действие с ремонтом',
+        body: 'Данные сохранены и отправятся автоматически, когда '
+            'администратор вернёт доступ. Также можно открыть карточку или '
+            'удалить черновик.',
       );
     }
     return (
@@ -368,6 +402,29 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     try {
       API.retryConnectionNow();
       await GlobalState.dataProvider.recreateDraftWithoutComponent(draft);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    } catch (_) {
+      if (mounted) _showSnack(ProblemReportStrings.retryFailed, isError: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _deleting = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _recreateDraftWithoutNorm(PendingRepair draft) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _deleting = false;
+    });
+    try {
+      API.retryConnectionNow();
+      await GlobalState.dataProvider.recreateDraftWithoutNorm(draft);
       if (!mounted) return;
       Navigator.of(context).pop();
     } catch (_) {
@@ -464,7 +521,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     final reasonCopy = _draftReasonCopy(draft);
     final componentPath = (draft.componentPath ?? '').trim();
     final comment = draft.comment.trim();
-    final kind = draft.kind;
+    final kind = _effectiveDraftKind(draft);
     final transferTarget = kind.canTransfer
         ? _cachedRepair(draft.conflictRepairUuid)
         : null;
@@ -506,12 +563,12 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
         ),
     ];
 
+    final hasEditablePhotoErrors = _hasEditableDraftPhotoErrors(draft);
     final isIrrecoverable = kind == RepairConflictKind.permanent ||
         kind == RepairConflictKind.equipmentBusyOther ||
         kind == RepairConflictKind.repairClosed ||
         kind == RepairConflictKind.repairReassigned ||
-        (kind == RepairConflictKind.photosRejected &&
-            (draft.serverUuid ?? '').isNotEmpty);
+        (kind == RepairConflictKind.photosRejected && !hasEditablePhotoErrors);
 
     return Scaffold(
       appBar: AppBar(
@@ -590,6 +647,15 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
               onPressed:
                   _busy ? null : () => _recreateDraftWithoutComponent(draft),
             )
+          else if (kind.canRecreateWithoutNorm)
+            ConflictPrimaryButton(
+              label: _busy && !_deleting
+                  ? ScanConflictStrings.sending
+                  : ConflictStrings.recreateWithoutNorm,
+              icon: Icons.add_rounded,
+              loading: _busy && !_deleting,
+              onPressed: _busy ? null : () => _recreateDraftWithoutNorm(draft),
+            )
           else if (transferTarget != null)
             ConflictPrimaryButton(
               label: _busy && !_deleting
@@ -645,18 +711,37 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     return (status: status, comment: comment);
   }
 
-  ({String title, String body}) _updateReasonCopy(PendingRepairUpdate update) {
+  bool _hasEditableUpdatePhotoErrors(
+    PendingRepairUpdate update, {
+    String? serverStatus,
+  }) {
+    if (update.photoErrors.isEmpty) return false;
+    final status = (serverStatus ?? update.serverStatus ?? '').trim();
+    return status.isEmpty || status == RepairStatuses.open;
+  }
+
+  ({String title, String body}) _updateReasonCopy(
+    PendingRepairUpdate update, {
+    String? serverStatus,
+  }) {
     final kind = update.kind;
     final lastError = (update.lastError ?? '').trim();
+    final hasEditablePhotoErrors = _hasEditableUpdatePhotoErrors(
+      update,
+      serverStatus: serverStatus,
+    );
     if (kind == RepairConflictKind.changedOnServer) {
       return (
         title: RejectedQueueStrings.repairVersionConflictTitle,
         body: RejectedQueueStrings.repairVersionConflictHint,
       );
     }
-    if (lastError.isEmpty && update.photoErrors.isNotEmpty) {
+    if (hasEditablePhotoErrors &&
+        (lastError.isEmpty || kind == RepairConflictKind.photosRejected)) {
       return (
-        title: update.photoErrors.values.first,
+        title: lastError.isNotEmpty
+            ? lastError
+            : update.photoErrors.values.first,
         body: 'Откройте карточку ремонта, чтобы переснять или удалить '
             'проблемные снимки, либо отмените правку.',
       );
@@ -685,6 +770,14 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
             : RejectedQueueStrings.repairDetailTitle,
         body: 'Повторная отправка не пройдёт. Скопируйте нужные данные и '
             'отмените правку.',
+      );
+    }
+    if (kind == RepairConflictKind.noRights) {
+      return (
+        title: 'Нет прав на это действие с ремонтом',
+        body: 'Правка сохранена и отправится автоматически, когда '
+            'администратор вернёт доступ. Также можно повторить позже или '
+            'отменить правку.',
       );
     }
     return (
@@ -857,7 +950,10 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     final cached = _cachedRepair(update.repairUuid);
     final snapshot = _parseServerSnapshot(update, cached);
     final displayStatus = snapshot.status ?? update.baseStatus;
-    final reasonCopy = _updateReasonCopy(update);
+    final reasonCopy = _updateReasonCopy(
+      update,
+      serverStatus: snapshot.status,
+    );
     final kind = update.kind;
     final isShortage = _isShortageText(update.lastError);
     final showServerCard = kind == RepairConflictKind.changedOnServer ||
@@ -905,12 +1001,16 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
         ),
     ];
 
+    final hasEditablePhotoErrors = _hasEditableUpdatePhotoErrors(
+      update,
+      serverStatus: snapshot.status,
+    );
     final isIrrecoverable = kind == RepairConflictKind.repairClosed ||
         kind == RepairConflictKind.repairReassigned ||
-        kind == RepairConflictKind.photosRejected ||
-        kind == RepairConflictKind.permanent;
+        kind == RepairConflictKind.permanent ||
+        (kind == RepairConflictKind.photosRejected && !hasEditablePhotoErrors);
     final canEditInCard =
-        !isIrrecoverable && (isShortage || update.photoErrors.isNotEmpty);
+        !isIrrecoverable && (isShortage || hasEditablePhotoErrors);
 
     return Scaffold(
       appBar: AppBar(

@@ -1247,6 +1247,7 @@ class DataProvider {
       }
       await stringBox.delete('scan_pending_$key');
       await scanBox.delete(key);
+      _scanFailureState.remove(key);
     }
     await _dropLegacyMaintenanceMarks(freedTasks);
     await applyPendingMarkReleases();
@@ -2258,6 +2259,9 @@ class DataProvider {
     repairsSyncFailed = false;
     _usageFailureState.clear();
     _periodicTaskFailureState.clear();
+    _scanFailureState.clear();
+    _pendingRepairFailureState.clear();
+    _pendingRepairUpdateFailureState.clear();
     equipmentComponentsUnsupported = false;
     _sessionEquipmentComponentsLoaded = false;
     _structureSeqOf.clear();
@@ -2965,6 +2969,7 @@ class DataProvider {
           await stringBox.delete('scan_pending_$scanKey');
         }
         await scanBox.delete(scanKey);
+        _scanFailureState.remove(scanKey);
       }
       if (taskUuids.isNotEmpty) {
         await _dropLegacyMaintenanceMarks(taskUuids);
@@ -3332,8 +3337,11 @@ class DataProvider {
       var target = pendingRepairBox.get(localId);
       if (target == null || isSupersededDraft(target)) {
         target = pendingRepairBox.get(
-          PendingRepair.withoutComponentId(localId),
-        );
+              PendingRepair.withoutComponentId(localId),
+            ) ??
+            pendingRepairBox.get(
+              PendingRepair.withoutNormId(localId),
+            );
       }
       if (target != null) {
         var updated = target.copyWith(
@@ -3558,8 +3566,11 @@ class DataProvider {
       var target = pendingRepairBox.get(localId);
       if (target == null || isSupersededDraft(target)) {
         target = pendingRepairBox.get(
-          PendingRepair.withoutComponentId(localId),
-        );
+              PendingRepair.withoutComponentId(localId),
+            ) ??
+            pendingRepairBox.get(
+              PendingRepair.withoutNormId(localId),
+            );
       }
       if (target != null) {
         final updated = target.photoPaths.contains(photoPath)
@@ -3612,6 +3623,7 @@ class DataProvider {
       _draftSwap.runExclusive(() async {
         final draft = pendingRepairBox.get(localId);
         await pendingRepairBox.delete(localId);
+        _pendingRepairFailureState.remove(localId);
         if (draft != null && draft.photoPaths.isNotEmpty) {
           final stillReferenced = referencedPhotoPaths;
           final orphanPaths = [
@@ -3775,6 +3787,7 @@ class DataProvider {
     if (update == null) return true;
     if (stillDeletable != null && !stillDeletable(update)) return false;
     await pendingRepairUpdateBox.delete(key);
+    _pendingRepairUpdateFailureState.remove(key);
     if (update.photoPaths.isNotEmpty) {
       final stillReferenced = referencedPhotoPaths;
       final orphanPaths = [
@@ -5584,6 +5597,11 @@ class DataProvider {
   final Map<String, ({int count, DateTime firstAt})> _usageFailureState = {};
   final Map<String, ({int count, DateTime firstAt})> _periodicTaskFailureState =
       {};
+  final Map<String, ({int count, DateTime firstAt})> _scanFailureState = {};
+  final Map<String, ({int count, DateTime firstAt})>
+      _pendingRepairFailureState = {};
+  final Map<String, ({int count, DateTime firstAt})>
+      _pendingRepairUpdateFailureState = {};
 
   /// Устаревшее поле в памяти — сохранено только для совместимости с тестами;
   /// в бою события восстановления хранятся на диске ([StorageRecoveryJournal]).

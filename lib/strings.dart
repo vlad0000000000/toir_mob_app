@@ -656,8 +656,16 @@ class RepairCardStrings {
   static String shortage(String available) =>
       'На складе $available — при закрытии потребуется пополнение';
 
+  static String shortageWithQueued(String available, String queued) =>
+      'Доступно $available (ещё $queued в очереди отправки) — при закрытии '
+      'потребуется пополнение';
+
   static const String outOfStock =
       'Нет на складе — списывать будет нечего, потребуется пополнение';
+
+  static String outOfStockWithQueued(String queued) =>
+      'Свободного остатка нет (в очереди отправки уже $queued) — потребуется '
+      'пополнение';
 
   // Окно завершения
   static const String finishBodyPrefix = 'Ремонт перейдёт в статус ';
@@ -705,6 +713,11 @@ class ConflictStrings {
   /// снимками.
   static const String recreateWithoutComponent =
       'Создать на всё оборудование';
+
+  /// Замена черновика ремонта после 400 «Норма расхода не найдена для
+  /// выбранного оборудования»: создаёт новый черновик без нормы расхода,
+  /// сохраняя комментарий, расход, компонент и снимки.
+  static const String recreateWithoutNorm = 'Создать без нормы расхода';
 
   // Текст для буфера обмена. Подписи развёрнутые: сообщение читает не
   // обходчик, а администратор, у которого приложения перед глазами нет.
@@ -844,9 +857,19 @@ class InspectionConsumptionStrings {
   static String shortagePosition(String name, String available) =>
       '$name (на складе $available)';
 
+  static String shortagePositionWithQueued(
+    String name,
+    String available,
+    String queued,
+  ) =>
+      '$name (доступно $available, ещё $queued в очереди)';
+
   /// Позиции, которой на складе нет вовсе, остаток не пишем — «на складе 0»
   /// читается хуже, чем прямая формулировка.
   static String shortagePositionEmpty(String name) => '$name (нет на складе)';
+
+  static String shortagePositionEmptyWithQueued(String name, String queued) =>
+      '$name (нет свободного остатка, в очереди уже $queued)';
 }
 
 /// Тексты очереди отправки осмотров: причины отказа и полоса на главной.
@@ -940,6 +963,14 @@ class ScanQueueStrings {
   /// Фотография в осмотре превышает серверный лимит 10 МБ (413).
   static const String errorPhotoTooLarge =
       'Фото больше 10 МБ — переснимите его.';
+
+  /// Файл не является поддерживаемым изображением (`file_validation.py`).
+  static const String errorPhotoInvalidFormat =
+      'Файл не является изображением — переснимите фото.';
+
+  /// Пустой файл изображения (`file_validation.py`).
+  static const String errorPhotoEmpty =
+      'Снимок пустой — переснимите фото.';
 
   static const String rejectedTitle = 'Осмотры не отправлены';
   static const String rejectedAction = 'Разобраться';
@@ -1082,6 +1113,34 @@ class ScanConflictStrings {
   static const String photoTooLargeFinalHint =
       'Снимок превышает допустимый размер 10 МБ, а других данных в осмотре '
       'нет. Удалите запись и переснимите фото.';
+  static const String photoRefusedWithDataHint =
+      'Сервер не принял фотографию (превышен размер, повреждён файл или '
+      'неподдерживаемый формат). Можно отправить осмотр без фото либо удалить '
+      'его и переснять заново.';
+  static const String photoRefusedFinalHint =
+      'Сервер не принял фотографию, а других данных в осмотре нет. Удалите '
+      'запись и переснимите фото.';
+
+  /// Подсказка при отказе 400 «Один или несколько ЗИП не найдены»: позиция
+  /// удалена или недоступна в справочнике, её можно убрать из расхода прямо на
+  /// экране конфликта.
+  static const String missingSparePartHint =
+      'Одна или несколько позиций ЗИП удалены или перенесены на сервере. '
+      'Удалите недоступную позицию из расхода и нажмите «Отправить '
+      'исправленное».';
+  static const String missingSparePartFixedHint =
+      'Список ЗИП обновлён — нажмите «Отправить исправленное».';
+
+  /// Отправить осмотр без привязки к удалённой типовой неисправности
+  /// (`404 Fault not found`), сохранив фото, комментарий, задачу и расход.
+  static const String sendWithoutFault = 'Отправить без неисправности';
+  static const String missingFaultWithDataHint =
+      'Выбранная типовая неисправность удалена на сервере. Можно отправить '
+      'осмотр без привязки к ней, сохранив комментарий, фото и остальные '
+      'данные.';
+  static const String missingFaultFinalHint =
+      'Выбранная типовая неисправность удалена на сервере, а других данных в '
+      'осмотре нет. Удалите запись и при необходимости создайте новый осмотр.';
 
   /// Подсказки для окончательных отказов (без кнопки «Повторить отправку»).
   static const String reworkOutdatedHint =
@@ -1373,6 +1432,36 @@ class ProblemReportStrings {
       'Задача по проблеме на «$equipment» не будет создана. Доставка '
       'связанного осмотра с комментарием и фото на сервер не подтверждена.';
 
+  /// Заявка создана на сервере (`serverUuid != null`), но фотографии к ней не
+  /// прикрепились: запись не удаляется молча, а показывается в «Ошибках
+  /// отправки» с миниатюрами и причиной.
+  static const String photoRejectedTitle = 'Фото заявки не отправлены';
+  static const String photoRejectedTaken =
+      'Заявка создана, но фото не прикрепились — задачу уже взяли в работу.';
+  static const String photoRejectedNoRights =
+      'Заявка создана, но фото не прикрепились — у вашей роли нет прав на '
+      'загрузку фото к задаче.';
+  static const String photoRejectedNotFound =
+      'Заявка создана, но фото не прикрепились — задачу на сервере уже '
+      'удалили.';
+  static const String photoRejectedTooLarge =
+      'Заявка создана, но фото не прикрепились — снимок больше 10 МБ.';
+  static const String photoRejectedInvalidFile =
+      'Заявка создана, но фото не прикрепились — снимок повреждён или не '
+      'является изображением.';
+  static const String photoRejectedOther =
+      'Заявка создана, но фото к ней не удалось загрузить на сервер.';
+  static const String photoRejectedHint =
+      'Сама задача по проблеме уже создана на сервере — не загрузились только '
+      'прикреплённые снимки. Повторите отправку позже или удалите запись.';
+  static const String photoRejectedFinalHint =
+      'Сама задача по проблеме уже создана на сервере — повторно прикрепить '
+      'эти снимки сервер не позволит. Сохраните важное или удалите запись.';
+  static const String deletePhotosOnlyTitle = 'Удалить неотправленные фото?';
+  static String deletePhotosOnlyBody(String equipment) =>
+      'Сама заявка по «$equipment» уже создана на сервере и останется там. '
+      'Будут удалены только неотправленные фотографии из локальной очереди.';
+
   static const String close = 'Закрыть';
 }
 
@@ -1400,7 +1489,7 @@ class DialogStrings {
 
   static const String nothingToSendTitle = 'Не отправлено';
   static const String nothingToSendBody =
-      'Укажите данные обхода: комментарий, проблему, задачу или наработку.';
+      'Укажите данные обхода: комментарий, фото, проблему, задачу или наработку.';
 
   static const String toRepairs = 'К ремонтам';
   static const String repairInProgressTitle = 'Оборудование в ремонте';

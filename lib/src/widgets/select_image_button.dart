@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../src/widgets/square_button.dart';
 import '../../strings.dart';
+import '../utils/photo_downscale.dart';
 import '../utils/photo_validation.dart';
 import 'controller_listener_mixin.dart';
 
@@ -128,7 +129,8 @@ class _SelectImageButton extends State<SelectImageButton>
                     imageQuality: 80,
                   );
                   if (image == null) return;
-                  final bytes = await image.readAsBytes();
+                  final rawBytes = await image.readAsBytes();
+                  final bytes = await downscalePhotoIfTooLarge(rawBytes);
                   final error = validatePhotoBytes(bytes);
                   if (error != null) {
                     if (context.mounted) {

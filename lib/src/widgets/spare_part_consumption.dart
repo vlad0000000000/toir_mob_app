@@ -4,6 +4,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../global_state.dart';
 import '../../strings.dart';
+import '../data/data_provider.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../utils/quantity_format.dart';
@@ -113,26 +114,40 @@ class ConsumptionShortage {
   final String sparePartUuid;
   final String sparePartName;
 
-  /// Остаток по локальному справочнику. Ноль — списывать нечего вовсе, и это
-  /// другая по тяжести беда, чем «есть, но меньше».
+  /// Остаток по локальному справочнику за вычетом уже стоящих в офлайн-очереди
+  /// списаний осмотров. Ноль — свободного остатка нет вовсе, и это другая по
+  /// тяжести беда, чем «есть, но меньше».
   final double available;
 
   final String unitLabel;
+
+  /// Количество той же позиции, уже зарезервированное в неотклонённых осмотрах
+  /// локальной очереди отправки.
+  final double queuedReserved;
 
   const ConsumptionShortage({
     required this.sparePartUuid,
     required this.sparePartName,
     required this.available,
     required this.unitLabel,
+    this.queuedReserved = 0,
   });
+
+  bool get hasQueuedReservation => queuedReserved > 0;
 
   /// «3 шт» — остаток с единицей измерения, если она известна.
   String get availableLabel => unitLabel.isEmpty
       ? formatConsumptionQuantity(available)
       : '${formatConsumptionQuantity(available)} $unitLabel';
+
+  /// «3 шт» — количество, уже стоящее в очереди отправки.
+  String get queuedReservedLabel => unitLabel.isEmpty
+      ? formatConsumptionQuantity(queuedReserved)
+      : '${formatConsumptionQuantity(queuedReserved)} $unitLabel';
 }
 
-/// Позиции расхода, которых на складе меньше, чем указано.
+/// Позиции расхода, которых на складе меньше, чем указано (с учётом уже
+/// поставленных в офлайн-очередь списаний осмотров).
 ///
 /// Считается по локальному справочнику — без сети это последние
 /// синхронизированные остатки, и утверждать по ним, что списание не пройдёт,
@@ -144,18 +159,25 @@ class ConsumptionShortage {
 /// 409 — тот самый, который приложение уже умело предсказать, но никому об
 /// этом не говорило.
 List<ConsumptionShortage> consumptionShortages(List<ConsumptionLine> lines) {
+  final dp = GlobalState.dataProvider;
+  final reserved = dp.queuedSparePartReservations();
   final result = <ConsumptionShortage>[];
   for (final item in lines) {
     if (item.quantity <= 0) continue;
-    final part = GlobalState.dataProvider.sparePartByUuid(item.sparePartUuid);
+    final part = dp.sparePartByUuid(item.sparePartUuid);
     // Позиции нет в каталоге — сравнивать не с чем. Молчим: это не «не
     // хватает», это «не знаем».
-    if (part == null || item.quantity <= part.quantity) continue;
+    if (part == null) continue;
+    final queued = reserved[item.sparePartUuid] ?? 0;
+    final rawEffective = roundConsumptionQuantity(part.quantity - queued);
+    final effectiveAvailable = rawEffective < 0 ? 0.0 : rawEffective;
+    if (item.quantity <= effectiveAvailable) continue;
     result.add(ConsumptionShortage(
       sparePartUuid: item.sparePartUuid,
       sparePartName: item.sparePartName,
-      available: part.quantity,
+      available: effectiveAvailable,
       unitLabel: part.unitLabel,
+      queuedReserved: queued,
     ));
   }
   return result;
@@ -383,9 +405,18 @@ class SparePartConsumptionSection extends StatelessWidget {
           const SizedBox(height: AppConstants.spacingSM),
           _ShortageBanner(
             title: shortage.sparePartName,
-            text: shortage.available <= 0
-                ? RepairCardStrings.outOfStock
-                : RepairCardStrings.shortage(shortage.availableLabel),
+            text: shortage.hasQueuedReservation
+                ? (shortage.available <= 0
+                    ? RepairCardStrings.outOfStockWithQueued(
+                        shortage.queuedReservedLabel,
+                      )
+                    : RepairCardStrings.shortageWithQueued(
+                        shortage.availableLabel,
+                        shortage.queuedReservedLabel,
+                      ))
+                : (shortage.available <= 0
+                    ? RepairCardStrings.outOfStock
+                    : RepairCardStrings.shortage(shortage.availableLabel)),
             warning: shortage.available > 0,
             danger: shortage.available <= 0,
           ),

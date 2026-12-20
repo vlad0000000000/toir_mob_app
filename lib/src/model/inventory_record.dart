@@ -449,7 +449,7 @@ class UsageParameter {
   /// `Numeric(15, 2)` (`backend/schemas/numeric.py`).
   static const double maxUsageValue = 9999999999999.99;
 
-  String? validate(value, {allowCurrentValue = false}) {
+  String? validate(value, {allowCurrentValue = false, double? minValue}) {
     if (value == null || value.isEmpty) {
       return 'Значение не может быть пустым';
     }
@@ -478,14 +478,22 @@ class UsageParameter {
       return 'Не больше двух знаков после запятой';
     }
     final double v = parsed;
+    final bool queuedHigher = minValue != null && minValue > currentValue;
+    final double floor = queuedHigher ? minValue : currentValue;
     if (prohibitDecrease) {
       if (allowCurrentValue) {
-        if (v < currentValue) {
-          return 'Значение должно быть больше текущего';
+        if (v < floor) {
+          return queuedHigher
+              ? 'Значение не может быть меньше введённого в очереди '
+                  '(${formatQuantity(floor)})'
+              : 'Значение должно быть больше текущего';
         }
       } else {
-        if (v <= currentValue) {
-          return 'Значение должно быть больше текущего';
+        if (v <= floor) {
+          return queuedHigher
+              ? 'Значение должно быть больше введённого в очереди '
+                  '(${formatQuantity(floor)})'
+              : 'Значение должно быть больше текущего';
         }
       }
     } else if (!allowCurrentValue && v == currentValue) {

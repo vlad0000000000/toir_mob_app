@@ -439,11 +439,12 @@ extension RepairApi on API {
           );
           continue;
         }
+        final media = detectPhotoMediaType(decoded);
         request.files.add(http.MultipartFile.fromBytes(
           'files',
           decoded,
-          filename: 'repair_photo_$i.jpg',
-          contentType: MediaType('image', 'jpeg'),
+          filename: 'repair_photo_$i.${media.extension}',
+          contentType: MediaType('image', media.subtype),
         ));
       } catch (e) {
         firstValidationError ??=
@@ -500,16 +501,10 @@ extension RepairApi on API {
         response.statusCode == 201) {
       return;
     }
-    const utf8Decoder = Utf8Decoder(allowMalformed: true);
-    final notOpen = RepairNotOpenException.fromResponse(
-      response.statusCode,
-      utf8Decoder.convert(response.bodyBytes),
-    );
-    if (notOpen != null) throw notOpen;
-    throw Exception(_serverDetail(
+    _throwServerError(
       response,
       'Не удалось удалить фото: ${response.statusCode}',
-    ));
+    );
   }
 
   /// Взять свободный ролевой ремонт на себя.
@@ -547,15 +542,10 @@ extension RepairApi on API {
       final Map<String, dynamic> data = jsonDecode(decodedBytes);
       return Repair.fromJson(data);
     }
-    // Работа версии ограничена — свой тип: текст тот же формат
-    // («Exception: …»), а плашка на главной появится сразу.
-    if (response.statusCode == WorkBlockedException.status) {
-      _throwServerError(response, MobileSupportStrings.workBlockedShort);
-    }
-    throw Exception(_serverDetail(
+    _throwServerError(
       response,
       'Не удалось взять ремонт в работу: ${response.statusCode}',
-    ));
+    );
   }
 
   /// Сохранить комментарий и фактический расход; при [submitForReview] —

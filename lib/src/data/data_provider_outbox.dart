@@ -407,6 +407,7 @@ extension DataProviderOutbox on DataProvider {
         // расхода висел бы с пометкой «Не отправлено» до самой даты начала,
         // хотя сервер его уже принял.
         if (!current.hasWorkAfterCreate) {
+          _pendingRepairFailureState.remove(current.localId);
           final completed = await completePendingRepair(
             current,
             uploadedPhotos: uploadedPhotos,
@@ -476,6 +477,19 @@ extension DataProviderOutbox on DataProvider {
                 reason: mergedPhotoErrors.values.first,
                 conflictKind: RepairConflictKind.photosRejected.code,
               );
+            } else if (photoResult.escalatableFailure &&
+                remaining.isNotEmpty &&
+                !next.isRejected &&
+                _recordEscalatableOutboxFailure(
+                    _pendingRepairFailureState, current.localId)) {
+              next = next.markRejected(
+                reason: 'Сервер длительное время не принимает фотографии '
+                    'черновика ремонта. Повторите отправку позже или удалите '
+                    'запись.',
+              );
+              _outboxLog.severe(
+                  'фотографии черновика ремонта ${current.localId} '
+                  'эскалированы в отклонённые после устойчивых ошибок 500');
             }
             await pendingRepairBox.put(next.localId, next);
             return next;
@@ -505,6 +519,7 @@ extension DataProviderOutbox on DataProvider {
         if (!commentChanged &&
             current.consumptions.isEmpty &&
             !current.submitForReview) {
+          _pendingRepairFailureState.remove(current.localId);
           final completed = await completePendingRepair(
             current,
             uploadedPhotos: uploadedPhotos,
@@ -524,7 +539,10 @@ extension DataProviderOutbox on DataProvider {
               current.localId,
               latest
                   .copyWith(serverUuid: current.serverUuid ?? latest.serverUuid)
-                  .markRejected(reason: repairNoRightsMessage),
+                  .markRejected(
+                    reason: repairNoRightsMessage,
+                    conflictKind: RepairConflictKind.noRights.code,
+                  ),
             );
           });
           continue;
@@ -554,6 +572,7 @@ extension DataProviderOutbox on DataProvider {
         // с тем же `repairFinishKey` или `isSubmissionDelivered` чисто
         // завершит запись в его собственной очереди.
         if (switched()) continue;
+        _pendingRepairFailureState.remove(current.localId);
         final completed = await completePendingRepair(
           current,
           uploadedPhotos: uploadedPhotos,
@@ -575,10 +594,34 @@ extension DataProviderOutbox on DataProvider {
           continue;
         }
         if (isRetryableRepairError(e)) {
+          if (_isEscalatableServerFailure(e) &&
+              _recordEscalatableOutboxFailure(
+                  _pendingRepairFailureState, current.localId)) {
+            await _draftSwap.runExclusive(() async {
+              final latest = pendingRepairBox.get(current.localId);
+              if (latest == null) return;
+              await pendingRepairBox.put(
+                current.localId,
+                latest
+                    .copyWith(
+                      serverUuid: current.serverUuid ?? latest.serverUuid,
+                    )
+                    .markRejected(
+                      reason: 'Сервер длительное время не принимает черновик '
+                          'ремонта. Повторите отправку позже или удалите '
+                          'запись.',
+                    ),
+              );
+            });
+            _outboxLog.severe(
+                'черновик ремонта ${current.localId} эскалирован в '
+                'отклонённые после устойчивых ошибок 500: $e');
+          }
           // Связи нет или сервер ещё дожёвывает наш прошлый запрос с тем же
           // ключом — оставляем как есть, даже попытку не засчитываем.
           continue;
         }
+        _pendingRepairFailureState.remove(current.localId);
         // Созданный ремонт ещё запланирован (часы телефона отстают от
         // сервера) — ждём начала, как и выше. На рассмотрении или закрыт —
         // обычный отказ ниже, с причиной по статусу.
@@ -943,8 +986,12 @@ extension DataProviderOutbox on DataProvider {
   /// [stop] — проверка конвейера «сменился аккаунт или вышли» (`switched()`:
   /// поколение кэша и номер сессии): сработала — следующий снимок не шлём
   /// (ушёл бы с чужим токеном или без него), он остаётся в оставшихся.
-  Future<({List<String> left, Map<String, String> rejectedPhotos})>
-      _uploadPhotos(
+  Future<
+      ({
+        List<String> left,
+        Map<String, String> rejectedPhotos,
+        bool escalatableFailure,
+      })> _uploadPhotos(
     String repairUuid,
     List<String> paths, {
     required bool Function() stop,
@@ -953,6 +1000,7 @@ extension DataProviderOutbox on DataProvider {
     final left = <String>[];
     final rejectedPhotos = <String, String>{};
     var failed = false;
+    var escalatableFailure = false;
     for (final path in paths) {
       if (skipPaths.contains(path)) {
         // Снимок уже отклонён сервером в прошлом проходе — сохраняем файл на
@@ -1043,27 +1091,35 @@ extension DataProviderOutbox on DataProvider {
           );
           continue;
         }
+        if (_isEscalatableServerFailure(e)) {
+          escalatableFailure = true;
+        }
         failed = true;
         left.add(path);
         _outboxLog.warning(
             'снимок $path не загрузился в ремонт $repairUuid: $e');
       }
     }
-    return (left: left, rejectedPhotos: rejectedPhotos);
+    return (
+      left: left,
+      rejectedPhotos: rejectedPhotos,
+      escalatableFailure: escalatableFailure,
+    );
   }
 
   /// Удаляет снимки, убранные обходчиком без связи. Возвращает те, что
-  /// удалить не удалось.
+  /// удалить не удалось, и признак устойчивой ошибки сервера (500).
   ///
   /// Отсутствие снимка на сервере (его уже удалили с другого устройства) —
   /// это успех, а не ошибка: цель достигнута.
-  Future<List<String>> _deletePhotos(
+  Future<({List<String> left, bool escalatableFailure})> _deletePhotos(
     String repairUuid,
     List<String> photoUuids, {
     required bool Function() stop,
   }) async {
     final left = <String>[];
     var failed = false;
+    var escalatableFailure = false;
     for (final uuid in photoUuids) {
       // Сменился аккаунт или вышли — как у загрузки: дальше не шлём.
       if (failed || stop()) {
@@ -1075,19 +1131,28 @@ extension DataProviderOutbox on DataProvider {
         await api.deleteRepairPhoto(repairUuid, uuid);
       } catch (e) {
         if (repairErrorMessage(e) == _photoNotFoundMessage) continue;
-        // Ремонт ушёл из «Открыт» — не сбой связи: решает вызывающий (ждать
-        // начала или пометить правку). Удалённое уже вычеркнуто им не будет:
-        // повтор удаления безвреден (404 — успех).
-        if (e is RepairNotOpenException) rethrow;
+        // Ремонт ушёл из «Открыт», удалён, закрыт, нет прав/доступа или
+        // версия ограничена — не сбой связи: решает вызывающий (ждать начала
+        // или пометить правку с точной причиной). Повтор удаления уже
+        // удалённых ранее кадров безвреден (404 по снимку — успех).
+        if (e is RepairNotOpenException ||
+            e is AccessDeniedException ||
+            e is WorkBlockedException ||
+            (e is ServerFailureException && !e.isTransient)) {
+          rethrow;
+        }
         if (e is AuthExpiredException) {
           _authExpiredFlag.raise(requestSession: session);
+        }
+        if (_isEscalatableServerFailure(e)) {
+          escalatableFailure = true;
         }
         failed = true;
         left.add(uuid);
         _outboxLog.warning('снимок $uuid не удалён из ремонта $repairUuid: $e');
       }
     }
-    return left;
+    return (left: left, escalatableFailure: escalatableFailure);
   }
 
   /// Ищет ремонт, занявший оборудование: сервер отвечает «Equipment is already
@@ -1294,7 +1359,14 @@ extension DataProviderOutbox on DataProvider {
       // Отказ валидации длины описания (> 500 символов) сам не пройдёт при
       // повторной синхронизации: оставляем отклонённым, чтобы не ломать
       // каждый ручной проход синхронизации.
-      if ((task.description ?? '').length > 500) {
+      if ((task.serverUuid ?? '').isEmpty &&
+          (task.description ?? '').length > 500) {
+        continue;
+      }
+      // Окончательный отказ по фото созданной заявки (409 задачу уже взяли,
+      // 404/410 удалена, > 10 МБ или битый файл) сам не пройдёт.
+      if ((task.serverUuid ?? '').isNotEmpty &&
+          isFinalProblemPhotoRejectionReason(task.rejectedReason)) {
         continue;
       }
       _periodicTaskFailureState.remove(entry.key.toString());
@@ -1311,6 +1383,7 @@ extension DataProviderOutbox on DataProvider {
     final draft = pendingRepairBox.get(localId);
     if (draft == null) return;
     API.retryConnectionNow();
+    _pendingRepairFailureState.remove(localId);
     await pendingRepairBox.put(localId, draft.clearRejection());
     await syncPendingRepairsFresh();
   }
@@ -1389,21 +1462,40 @@ extension DataProviderOutbox on DataProvider {
       // попасть объект с уже вычеркнутыми снимками и удалениями, а не
       // исходный — иначе следующая попытка проделает ту же работу заново.
       var current = update;
+      final failureKey = updateKeyOf(current);
       try {
         // Фотографии — до PATCH, а не после. PATCH может перевести ремонт в
         // «На рассмотрении», и после этого сервер снимки уже не примет.
+        // Внутри шага фото сначала выполняем удаления, чтобы освободить слоты
+        // на сервере (лимит 10 снимков), и только если все удаления прошли —
+        // загружаем новые кадры.
         if (current.hasPhotoWork) {
-          final photoResult = await _uploadPhotos(
-            current.repairUuid,
-            current.photoPaths,
-            stop: switched,
-            skipPaths: current.photoErrors.keys.toSet(),
-          );
-          final deletesLeft = await _deletePhotos(
-            current.repairUuid,
-            current.deletedPhotoUuids,
-            stop: switched,
-          );
+          final deleteResult = current.deletedPhotoUuids.isEmpty
+              ? (left: const <String>[], escalatableFailure: false)
+              : await _deletePhotos(
+                  current.repairUuid,
+                  current.deletedPhotoUuids,
+                  stop: switched,
+                );
+          final ({
+            List<String> left,
+            Map<String, String> rejectedPhotos,
+            bool escalatableFailure,
+          }) photoResult;
+          if (deleteResult.left.isEmpty && !switched()) {
+            photoResult = await _uploadPhotos(
+              current.repairUuid,
+              current.photoPaths,
+              stop: switched,
+              skipPaths: current.photoErrors.keys.toSet(),
+            );
+          } else {
+            photoResult = (
+              left: List<String>.from(current.photoPaths),
+              rejectedPhotos: const <String, String>{},
+              escalatableFailure: false,
+            );
+          }
           // Вычёркиваем ушедшее из записи **в боксе**, а не из своей копии:
           // пока грузились снимки, обходчик мог добавить новые или поменять
           // правку — запись своей копией их бы затёрла.
@@ -1413,7 +1505,7 @@ extension DataProviderOutbox on DataProvider {
             stored: stored,
             sent: current,
             photosLeft: photoResult.left,
-            deletesLeft: deletesLeft,
+            deletesLeft: deleteResult.left,
           );
           final mergedPhotoErrors = <String, String>{
             for (final entry in current.photoErrors.entries)
@@ -1436,6 +1528,20 @@ extension DataProviderOutbox on DataProvider {
                 conflictKind: RepairConflictKind.photosRejected.code,
               );
             }
+          } else if ((deleteResult.escalatableFailure ||
+                  photoResult.escalatableFailure) &&
+              current.hasPhotoWork &&
+              !current.isRejected &&
+              _recordEscalatableOutboxFailure(
+                  _pendingRepairUpdateFailureState, failureKey)) {
+            current = current.markRejected(
+              reason: 'Сервер длительное время не принимает фотографии '
+                  'ремонта. Повторите отправку позже или отмените правку.',
+              conflictKind: RepairConflictKind.other.code,
+            );
+            _outboxLog.severe(
+                'фотографии правки ремонта ${current.repairUuid} эскалированы '
+                'в отклонённые после устойчивых ошибок 500');
           }
           await pendingRepairUpdateBox.put(updateKeyOf(current), current);
           if (current.hasPhotoWork || current.isRejected) {
@@ -1465,7 +1571,10 @@ extension DataProviderOutbox on DataProvider {
           // после подтверждения фото завершаем её без PATCH полей, чтобы не
           // перезаписать чужие изменения на сервере без `If-Match`.
           final dropped = await _dropPhotosOnlyUpdate(current);
-          if (dropped) sent++;
+          if (dropped) {
+            _pendingRepairUpdateFailureState.remove(failureKey);
+            sent++;
+          }
           continue;
         }
         // Расход есть, а права на ЗИП уже нет — не отправляем урезанной:
@@ -1486,7 +1595,7 @@ extension DataProviderOutbox on DataProvider {
             current,
             (stored) => stored.markRejected(
               reason: repairNoRightsMessage,
-              conflictKind: RepairConflictKind.other.code,
+              conflictKind: RepairConflictKind.noRights.code,
             ),
           );
           continue;
@@ -1591,6 +1700,7 @@ extension DataProviderOutbox on DataProvider {
         );
         // Правку могли поменять в карточке, пока шёл запрос, — тогда новая
         // остаётся в очереди ([_dropSentUpdate]).
+        _pendingRepairUpdateFailureState.remove(failureKey);
         await _dropSentUpdate(current, result: repair);
         sent++;
       } catch (e) {
@@ -1601,7 +1711,25 @@ extension DataProviderOutbox on DataProvider {
           _authExpiredFlag.raise(requestSession: session);
           continue;
         }
-        if (isRetryableRepairError(e)) continue;
+        if (isRetryableRepairError(e)) {
+          if (_isEscalatableServerFailure(e) &&
+              _recordEscalatableOutboxFailure(
+                  _pendingRepairUpdateFailureState, failureKey)) {
+            await _markQueuedEdit(
+              current,
+              (stored) => stored.markRejected(
+                reason: 'Сервер длительное время не принимает правку ремонта. '
+                    'Повторите отправку позже или отмените правку.',
+                conflictKind: RepairConflictKind.other.code,
+              ),
+            );
+            _outboxLog.severe(
+                'правка ремонта ${current.repairUuid} эскалирована в '
+                'отклонённые после устойчивых ошибок 500: $e');
+          }
+          continue;
+        }
+        _pendingRepairUpdateFailureState.remove(failureKey);
         // Ремонт изменили после того, как обходчик открыл карточку (412 на
         // `If-Match`, бэкенд `d22727e` / `e44b56a`).
         if (e is StaleRevisionException) {
@@ -2002,6 +2130,7 @@ extension DataProviderOutbox on DataProvider {
       // Черновик убираем из бокса напрямую: deletePendingRepair снёс бы и файлы
       // снимков, которые только что перешли к правке.
       await pendingRepairBox.delete(draft.localId);
+      _pendingRepairFailureState.remove(draft.localId);
       if (_draftSwap.clearSuperseded(draft.localId)) {
         await _persistSupersededDraftIds(_draftSwap.supersededIds);
       }
@@ -2040,7 +2169,32 @@ extension DataProviderOutbox on DataProvider {
   ///   к уже идущей операции.
   Future<PendingRepair?> recreateDraftWithoutComponent(
     PendingRepair draft,
-  ) {
+  ) =>
+      _recreateDraftReplacement(
+        draft,
+        replacementIdOf: PendingRepair.withoutComponentId,
+        transform: (source) => source.withoutComponent(),
+      );
+
+  /// Выход из тупика черновика ремонта после `400 "Норма расхода не найдена
+  /// для выбранного оборудования"`: создаёт замену без нормы расхода
+  /// ([PendingRepair.withoutNorm]) с детерминированным ключом
+  /// ([PendingRepair.withoutNormId]) под тем же координатором замков, что и
+  /// [recreateDraftWithoutComponent].
+  Future<PendingRepair?> recreateDraftWithoutNorm(
+    PendingRepair draft,
+  ) =>
+      _recreateDraftReplacement(
+        draft,
+        replacementIdOf: PendingRepair.withoutNormId,
+        transform: (source) => source.withoutNorm(),
+      );
+
+  Future<PendingRepair?> _recreateDraftReplacement(
+    PendingRepair draft, {
+    required String Function(String sourceLocalId) replacementIdOf,
+    required PendingRepair Function(PendingRepair source) transform,
+  }) {
     // Фиксируем владельца и сервер синхронно ДО ожидания замка.
     final ownerUuid = draft.ownerUuid ?? _currentUserUuid;
     final ownerServer = draft.ownerServer ?? API.baseUrl;
@@ -2051,7 +2205,7 @@ extension DataProviderOutbox on DataProvider {
         // удалить, обновить фото или успеть создать ремонт на сервере.
         final current = pendingRepairBox.get(draft.localId);
         if ((current?.serverUuid ?? '').isNotEmpty) return current!;
-        final replacementId = PendingRepair.withoutComponentId(draft.localId);
+        final replacementId = replacementIdOf(draft.localId);
         final existing = pendingRepairBox.get(replacementId);
         if (existing == null && current == null) {
           // Исходник уже удалён (или завершён) — не воскрешаем его из копии
@@ -2062,14 +2216,14 @@ extension DataProviderOutbox on DataProvider {
         // экране комментарий и расход — так свежие снимки и владелец не
         // потеряются.
         final replacement = existing ??
-            current!
-                .copyWith(
-                  comment: draft.comment,
-                  consumptions: List<RepairConsumption>.from(
-                    draft.consumptions,
-                  ),
-                )
-                .withoutComponent();
+            transform(
+              current!.copyWith(
+                comment: draft.comment,
+                consumptions: List<RepairConsumption>.from(
+                  draft.consumptions,
+                ),
+              ),
+            );
         replacement.ownerUuid ??= current?.ownerUuid ?? ownerUuid;
         replacement.ownerServer ??= current?.ownerServer ?? ownerServer;
         if (existing == null) {
@@ -2087,6 +2241,7 @@ extension DataProviderOutbox on DataProvider {
         if (!originalDeleted) {
           try {
             await pendingRepairBox.delete(draft.localId);
+            _pendingRepairFailureState.remove(draft.localId);
             originalDeleted = true;
             if (_draftSwap.clearSuperseded(draft.localId)) {
               await _persistSupersededDraftIds(_draftSwap.supersededIds);
@@ -2122,8 +2277,10 @@ extension DataProviderOutbox on DataProvider {
     final update = pendingUpdateFor(repairUuid);
     if (update == null) return;
     API.retryConnectionNow();
+    final key = updateKeyOf(update);
+    _pendingRepairUpdateFailureState.remove(key);
     await pendingRepairUpdateBox.put(
-      updateKeyOf(update),
+      key,
       update.clearRejection(),
     );
     await syncPendingRepairUpdatesFresh();
@@ -2141,6 +2298,7 @@ extension DataProviderOutbox on DataProvider {
     var etag = update.serverEtag;
     var state = update.serverState;
     API.retryConnectionNow();
+    _pendingRepairUpdateFailureState.remove(key);
     // Если в старом конфликте остался слабый `W/...` или тег не пришёл с 412,
     // перечитываем сильный `X-Edit-ETag`: при совпадении снимка отправляем,
     // иначе обновляем конфликт для повторного подтверждения обходчика.
@@ -2322,6 +2480,12 @@ extension DataProviderOutbox on DataProvider {
         refreshRejectedUsageCount();
         _outboxLog
             .severe('наработка $key отклонена сервером: ${usage.lastError}');
+        // При отказе «меньше текущего» подтягиваем свежие значения счётчиков,
+        // чтобы экран конфликта показал реальное серверное значение, а не кэш.
+        if (isFinalUsageRefusalReason(usage.lastError) &&
+            !API.isServerKnownUnreachable) {
+          unawaited(syncInventory());
+        }
       } finally {
         _inFlightQueueKeys.remove(key);
       }
@@ -2511,6 +2675,7 @@ extension DataProviderOutbox on DataProvider {
         // Пытаемся отправить
         if (await api.sendScan(queued)) {
           // Успешно - удаляем из всех хранилищ
+          _scanFailureState.remove(flightKey);
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
           final deliveredEventId = queued.eventId;
@@ -2536,8 +2701,19 @@ extension DataProviderOutbox on DataProvider {
             await applyLocalStockWriteOff(scan.actualConsumptions);
           }
         } else {
-          // Неуспешно - оставляем в pending с timestamp, вернется через 120 секунд
-          // Ничего не делаем, скан уже в scanPendingBox с timestamp
+          if (_recordEscalatableOutboxFailure(_scanFailureState, flightKey)) {
+            sent.lastError =
+                'Сервер длительное время не принимает осмотр. '
+                'Повторите отправку позже или удалите запись.';
+            sent.lastShortages = null;
+            await _moveScan(sent, from: scanPendingBox, to: scanBox);
+            await stringBox.delete(timestampKey);
+            refreshRejectedScansCount();
+            _outboxLog.severe(
+                'осмотр ${scan.key()} эскалирован в отклонённые после серии '
+                'невалидных ответов сервера');
+          }
+          // Неуспешно — оставляем в pending с timestamp, вернётся через 120 с.
         }
       } catch (e) {
         // Аккаунт сменился или вышли, пока шёл запрос: отказ мог прийти на
@@ -2563,6 +2739,7 @@ extension DataProviderOutbox on DataProvider {
           continue;
         }
         if (isScanAlreadyDelivered(e)) {
+          _scanFailureState.remove(flightKey);
           // Сервер отвечает «Закрытый осмотр нельзя изменить» — значит наш
           // предыдущий запрос дошёл, а ответ на него потерялся. Осмотр на
           // месте: убираем из очереди ровно так же, как при успехе, иначе
@@ -2592,6 +2769,7 @@ extension DataProviderOutbox on DataProvider {
           continue;
         }
         if (!isRetryableScanError(e)) {
+          _scanFailureState.remove(flightKey);
           // Сервер ответил и отказал — например «Недостаточно ЗИП на складе».
           // Повторять бессмысленно: до правки данных ответ будет тот же, а
           // осмотр иначе крутился бы в очереди вечно, никак этого не
@@ -2635,6 +2813,24 @@ extension DataProviderOutbox on DataProvider {
           refreshRejectedScansCount();
           _outboxLog.severe(
               'осмотр ${scan.key()} отклонён сервером: ${sent.lastError}');
+          continue;
+        }
+        // Временный сбой: устойчивые 500 / FormatException за >= 30 минут
+        // (>= 5 попыток) эскалируем в «Ошибки отправки», чтобы один сломанный
+        // осмотр с `usageUpdates` не держал навсегда наработку и ТО по станку.
+        // Временные 502/503/504/408/429 и обрывы сети сюда не попадают.
+        if (_isEscalatableServerFailure(e) &&
+            _recordEscalatableOutboxFailure(_scanFailureState, flightKey)) {
+          sent.lastError =
+              'Сервер длительное время не принимает осмотр. '
+              'Повторите отправку позже или удалите запись.';
+          sent.lastShortages = null;
+          await _moveScan(sent, from: scanPendingBox, to: scanBox);
+          await stringBox.delete(timestampKey);
+          refreshRejectedScansCount();
+          _outboxLog.severe(
+              'осмотр ${scan.key()} эскалирован в отклонённые после устойчивых '
+              'ошибок 500: $e');
           continue;
         }
         // Временный сбой: оставляем в pending с timestamp, вернётся сам.
@@ -2704,6 +2900,130 @@ extension DataProviderOutbox on DataProvider {
         await to.put(key, scan);
         await from.delete(key);
       });
+
+  /// Суммарный резерв ЗИП (`spare_part_uuid -> quantity`) по неотклонённым
+  /// первичным осмотрам текущего пользователя в локальной очереди (`scanBox` +
+  /// `scanPendingBox`, дедупликация по ключу).
+  ///
+  /// Доработки (`isRework`) не включаются: их прежний расход уже учтён в
+  /// складском остатке сервера. Черновики и правки ремонтов также не
+  /// включаются, поскольку сервер списывает ЗИП ремонта только при закрытии
+  /// администратором.
+  Map<String, double> queuedSparePartReservations() {
+    final result = <String, double>{};
+    final seenKeys = <String>{};
+
+    void collectFromBox(Box<Scan> box) {
+      if (!box.isOpen) return;
+      for (final entry in box.toMap().entries) {
+        final key = entry.key.toString();
+        if (!seenKeys.add(key)) continue;
+        final scan = entry.value;
+        if (!isMine(scan) || scan.isRejected || scan.isRework) continue;
+        final raw = (scan.actualConsumptions ?? '').trim();
+        if (raw.isEmpty) continue;
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is! List) continue;
+          for (final item in decoded) {
+            if (item is! Map) continue;
+            final uuid = (item['spare_part_uuid'] ?? '').toString().trim();
+            final rawQty = item['quantity'];
+            final qty = rawQty is num
+                ? rawQty.toDouble()
+                : double.tryParse(rawQty?.toString() ?? '');
+            if (uuid.isEmpty || qty == null || qty <= 0) continue;
+            final sum = (result[uuid] ?? 0) + qty;
+            result[uuid] = (sum * 10000).roundToDouble() / 10000;
+          }
+        } catch (_) {}
+      }
+    }
+
+    try {
+      collectFromBox(scanBox);
+      collectFromBox(scanPendingBox);
+    } catch (_) {
+      return result;
+    }
+    return result;
+  }
+
+  /// Последнее/максимальное неотправленное показание счётчика [parameterUuid]
+  /// оборудования [equipmentUuid] в локальной очереди текущего пользователя
+  /// (включая `usageUpdates` внутри осмотров).
+  ///
+  /// При [prohibitDecrease] возвращает максимальное значение в очереди, чтобы
+  /// повторный офлайн-скан того же оборудования не пропускал заниженное число
+  /// до сервера (`400 Cannot decrease current_value`). Без запрета уменьшения
+  /// возвращает самое свежее по `createdAt` показание.
+  double? queuedUsageBaseline(
+    String equipmentUuid,
+    String parameterUuid, {
+    required bool prohibitDecrease,
+  }) {
+    if (equipmentUuid.isEmpty || parameterUuid.isEmpty) return null;
+    double? bestValue;
+    DateTime? bestTime;
+
+    void consider(double value, String? rawCreatedAt) {
+      if (!value.isFinite) return;
+      if (prohibitDecrease) {
+        if (bestValue == null || value > bestValue!) {
+          bestValue = value;
+        }
+        return;
+      }
+      final ts = rawCreatedAt == null || rawCreatedAt.isEmpty
+          ? null
+          : DateTime.tryParse(rawCreatedAt);
+      if (bestValue == null ||
+          (ts != null && (bestTime == null || !ts.isBefore(bestTime!)))) {
+        bestValue = value;
+        bestTime = ts;
+      }
+    }
+
+    try {
+      for (final box in [scanUsageBox, scanUsagePendingBox]) {
+        if (!box.isOpen) continue;
+        for (final item in box.values) {
+          if (item.isRejected || !isMine(item)) continue;
+          if (item.equipmentUuid != equipmentUuid ||
+              item.usageParameterUuid != parameterUuid) {
+            continue;
+          }
+          final v = item.usageParameterValue;
+          if (v != null) consider(v, item.createdAt);
+        }
+      }
+      for (final box in [scanBox, scanPendingBox]) {
+        if (!box.isOpen) continue;
+        for (final scan in box.values) {
+          if (scan.isRejected || !isMine(scan)) continue;
+          if (scan.equipmentUuid != equipmentUuid) continue;
+          final raw = scan.usageUpdates;
+          if (raw == null || raw.isEmpty) continue;
+          try {
+            final decoded = jsonDecode(raw);
+            if (decoded is! List) continue;
+            for (final entry in decoded) {
+              if (entry is! Map) continue;
+              if (entry['usage_parameter_uuid'] != parameterUuid) continue;
+              final rawVal = entry['current_value'];
+              final parsed = rawVal is num
+                  ? rawVal.toDouble()
+                  : double.tryParse('$rawVal');
+              if (parsed != null) consider(parsed, scan.createdAt);
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {
+      return null;
+    }
+    return bestValue;
+  }
 
   /// По оборудованию [entry] ещё не уехало более раннее показание — в любой
   /// из двух очередей. Правило — [hasEarlierUsage]; здесь только сбор того,
@@ -2890,6 +3210,7 @@ extension DataProviderOutbox on DataProvider {
       // отказа по другой причине экран показал бы позиции, к которым новый
       // отказ отношения не имеет.
       scan.lastShortages = null;
+      _scanFailureState.remove(key);
       await scanBox.put(key, scan);
       return true;
     });
@@ -2932,6 +3253,7 @@ extension DataProviderOutbox on DataProvider {
       final next = scan.withComponent(null, null, resetComponent: resetsTarget)
         ..lastError = null
         ..lastShortages = null;
+      _scanFailureState.remove(key);
       await scanBox.put(key, next);
       return true;
     });
@@ -2960,6 +3282,7 @@ extension DataProviderOutbox on DataProvider {
       final next = scan.withoutUsageUpdates()
         ..lastError = null
         ..lastShortages = null;
+      _scanFailureState.remove(key);
       await scanBox.put(key, next);
       return true;
     });
@@ -2989,6 +3312,37 @@ extension DataProviderOutbox on DataProvider {
       final next = scan.withoutFiles()
         ..lastError = null
         ..lastShortages = null;
+      _scanFailureState.remove(key);
+      await scanBox.put(key, next);
+      return true;
+    });
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
+  }
+
+  /// Отправляет отклонённый осмотр без удалённой типовой неисправности
+  /// (`404 Fault not found`), сохраняя задачу, комментарий, фото, расход ЗИП и
+  /// наработку. Ключ записи в `scanBox` сохраняется через фиксацию `storageKey`
+  /// в [Scan.withoutFault].
+  Future<ScanRetryOutcome> resendScanWithoutFault(String key) async {
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null ||
+          !scan.isRejected ||
+          !DataProvider._ownedBy(scan, stamp) ||
+          (scan.faultUuid ?? '').isEmpty) {
+        return false;
+      }
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      final next = scan.withoutFault()
+        ..lastError = null
+        ..lastShortages = null;
+      _scanFailureState.remove(key);
       await scanBox.put(key, next);
       return true;
     });
@@ -3119,6 +3473,7 @@ extension DataProviderOutbox on DataProvider {
       )
         ..lastError = null
         ..lastShortages = null;
+      _scanFailureState.remove(key);
       await scanBox.put(key, next);
       return true;
     });
@@ -3169,6 +3524,7 @@ extension DataProviderOutbox on DataProvider {
         await scanPendingBox.delete(key);
         await stringBox.delete('scan_pending_$key');
       }
+      _scanFailureState.remove(key);
       await scanBox.delete(key);
       if (taskUuid.isNotEmpty) {
         // Общая отметка «ждать наработку» прошлой версии — только если по
@@ -3382,19 +3738,45 @@ extension DataProviderOutbox on DataProvider {
               'заявка ${task.key()} отклонена по компоненту: $e');
           continue;
         }
-        // Заявка доставлена, а снимки сервер не примет уже никогда (задачу
-        // взяли в работу, нет права) — или создание отклонено так, что
-        // повтор ответит тем же (задачу по ключу удалили, такая уже есть).
-        // Ждать нечего: убираем запись, причина — в журнал.
-        if ((created && !isRetryableProblemPhotoError(e)) ||
-            (!created && isProblemReportSettled(e))) {
+        // Заявка создана на сервере (`created == true`), но фото сервер
+        // отклонил по существу (409 задачу взяли, 403 нет прав, 413/400/404):
+        // не удаляем снимки молча — переводим в «Ошибки отправки» с причиной
+        // и миниатюрами, чтобы обходчик знал об этом (или повторил при 403).
+        if (created && !isRetryableProblemPhotoError(e)) {
+          _periodicTaskFailureState.remove(flightKey);
+          final hasPhotos = (current.photos ?? const <String>[]).isNotEmpty;
+          if (hasPhotos) {
+            final photoReason = problemReportPhotoRejectionReason(e);
+            await periodicTaskBox.put(
+              task.key(),
+              current.withRejection(photoReason),
+            );
+            await periodicTaskPendingBox.delete(task.key());
+            await stringBox.delete(timestampKey);
+            refreshRejectedProblemReportsCount();
+            _outboxLog.severe(
+              'снимки заявки ${current.serverUuid} не приняты сервером, '
+              'сохранены в «Ошибки отправки»: $e',
+            );
+          } else {
+            await periodicTaskPendingBox.delete(task.key());
+            await stringBox.delete(timestampKey);
+            _outboxLog.severe(
+              'снимки заявки ${current.serverUuid} не приняты сервером, '
+              'заявка доставлена без них: $e',
+            );
+          }
+          continue;
+        }
+        // Создание отклонено так, что повтор ответит тем же (410 задачу по
+        // ключу удалили, 409 такая уже есть / конфликт ключа).
+        if (!created && isProblemReportSettled(e)) {
           _periodicTaskFailureState.remove(flightKey);
           await periodicTaskPendingBox.delete(task.key());
           await stringBox.delete(timestampKey);
-          _outboxLog.severe(created
-              ? 'снимки заявки ${current.serverUuid} не приняты сервером, '
-                  'заявка доставлена без них: $e'
-              : 'заявка ${task.key()} не создана, повтор бесполезен: $e');
+          _outboxLog.severe(
+            'заявка ${task.key()} не создана, повтор бесполезен: $e',
+          );
           continue;
         }
         // Отказ по существу (оборудования не видно, нет права, данные не
@@ -3460,7 +3842,8 @@ extension DataProviderOutbox on DataProvider {
   /// `FormatException`.
   static bool _isEscalatableServerFailure(Object error) =>
       error is FormatException ||
-      (error is ServerFailureException && error.statusCode == 500);
+      (error is ServerFailureException && error.statusCode == 500) ||
+      scanErrorStatusCode(error) == 500;
 
   /// Фиксирует ошибку для [key] и возвращает `true`, только когда накопилось
   /// >= [DataProvider.maxConsecutiveOutboxFailures] попыток И прошло >=

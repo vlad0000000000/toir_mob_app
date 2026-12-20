@@ -87,11 +87,12 @@ extension ScanApi on API {
         if (photoError != null) {
           throw Exception('Снимок ${i + 1}: $photoError');
         }
+        final media = detectPhotoMediaType(bytes);
         request.files.add(http.MultipartFile.fromBytes(
           'files',
           bytes,
-          filename: 'image_$i.jpg',
-          contentType: MediaType('image', 'jpeg'),
+          filename: 'image_$i.${media.extension}',
+          contentType: MediaType('image', media.subtype),
         ));
       }
     }
@@ -124,27 +125,14 @@ extension ScanApi on API {
           AccessDeniedException.fromResponse(response.statusCode, responseBody);
       if (denied != null) throw denied;
 
-      // Отказы с машинным кодом (бэкенд `811c4dc`) — по коду, а не по
-      // тексту: пропущенный экземпляр и ключ события, который ещё
-      // выполняется (повторить) или ушёл с другим телом (окончательно).
+      // Типизированный отказ сервера с кодом ответа и машинным кодом:
+      // очередь по нему отличает временные 5xx/408/429 от отказа по существу
+      // и устойчивых 500, а `scanErrorMessage` показывает понятную причину.
       final code = serverErrorCode(responseBody);
-      if (code == inspectionMissedCode ||
-          code == idempotencyKeyInProgressCode ||
-          code == idempotencyKeyConflictCode ||
-          isComponentRefusalCode(code)) {
-        throw ServerFailureException(
-          response.statusCode,
-          _detailFromBody(responseBody, 'Не удалось отправить осмотр'),
-          errorCode: code,
-        );
-      }
-
-      // Код ответа приклеиваем к сообщению: по нему очередь отличает
-      // временный сбой сервера (5xx) от отказа по существу (4xx). Из текста
-      // для обходчика метку вырезает `scanErrorMessage`.
-      throw Exception(
-        '${_detailFromBody(responseBody, 'Не удалось отправить осмотр')}'
-        ' [HTTP ${response.statusCode}]',
+      throw ServerFailureException(
+        response.statusCode,
+        _detailFromBody(responseBody, 'Не удалось отправить осмотр'),
+        errorCode: code,
       );
     }
 

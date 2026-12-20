@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../utils/photo_downscale.dart';
 import '../utils/photo_validation.dart';
 
 /// Черновик формы осмотра, сохранённый прямо перед запуском системной камеры.
@@ -220,11 +221,12 @@ class InspectionCameraDraftStore {
       if (bytes == null || bytes.isEmpty) {
         return const RecoveredCameraPhotoBytes();
       }
-      final error = validatePhotoBytes(bytes);
+      final prepared = await downscalePhotoIfTooLarge(bytes);
+      final error = validatePhotoBytes(prepared);
       if (error != null) {
         return RecoveredCameraPhotoBytes(errorMessage: error);
       }
-      return RecoveredCameraPhotoBytes(bytes: bytes);
+      return RecoveredCameraPhotoBytes(bytes: prepared);
     } catch (_) {
       return const RecoveredCameraPhotoBytes(
         errorMessage:

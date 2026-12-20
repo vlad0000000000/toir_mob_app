@@ -422,6 +422,43 @@ class Scan implements QueueOwned {
         storageKey: storageKey ?? key(),
       );
 
+  /// Копия без привязки к типовой неисправности (`faultUuid: ''`) с
+  /// фиксацией [storageKey].
+  ///
+  /// Используется на экране конфликта при отказе `404 Fault not found`, чтобы
+  /// отправить остальные данные осмотра (задачу, комментарий, фото, расход ЗИП
+  /// или наработку) без потери работы.
+  Scan withoutFault() => Scan(
+        files: files,
+        periodicTaskUuid: periodicTaskUuid,
+        equipmentUuid: equipmentUuid,
+        resultStatus: resultStatus,
+        comment: comment,
+        faultUuid: '',
+        isOtherFault: isOtherFault,
+        taskUuid: taskUuid,
+        priority: priority,
+        createdAt: createdAt,
+        closedAt: closedAt,
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+        lastError: lastError,
+        lastShortages: lastShortages,
+        eventId: eventId,
+        usageKeys: usageKeys,
+        usageUpdates: usageUpdates,
+        reviewRevision: reviewRevision,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        taskTitle: taskTitle,
+        equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        resetComponent: resetComponent,
+        storageKey: storageKey ?? key(),
+      );
+
   /// Копия с ключом события [id] — для записи прошлой версии без [eventId]
   /// перед первой отправкой (ревью 01.12.2026): иначе повтор после
   /// потерянного ответа создал бы второй осмотр. Остальное — как есть, ключ

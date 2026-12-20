@@ -409,11 +409,12 @@ extension TaskApi on API {
           _apiLog.severe('Невалидное фото заявки $i: $validationError');
           continue;
         }
+        final media = detectPhotoMediaType(decoded);
         request.files.add(http.MultipartFile.fromBytes(
           'files',
           decoded,
-          filename: 'image_$i.jpg',
-          contentType: MediaType('image', 'jpeg'),
+          filename: 'image_$i.${media.extension}',
+          contentType: MediaType('image', media.subtype),
         ));
       } catch (e) {
         firstValidationError ??=

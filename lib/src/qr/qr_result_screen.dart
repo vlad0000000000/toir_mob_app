@@ -697,7 +697,7 @@ class _QRResultScreenState extends State<QRResultScreen>
     if (canCreateDirectInspection &&
         ((hasDesc && hasOtherProblem && hasPriority) ||
             (hasTypicalProblem) ||
-            (hasDesc &&
+            ((hasDesc || (images.isNotEmpty && maintenanceUsage == null)) &&
                 !hasOtherProblem &&
                 !hasPriority &&
                 !hasTypicalProblem &&
@@ -1240,11 +1240,22 @@ class _QRResultScreenState extends State<QRResultScreen>
             consumptionController.value ?? const <ConsumptionLine>[]);
     final shortageList = [
       for (final shortage in shortages)
-        shortage.available <= 0
-            ? InspectionConsumptionStrings.shortagePositionEmpty(
-                shortage.sparePartName)
-            : InspectionConsumptionStrings.shortagePosition(
-                shortage.sparePartName, shortage.availableLabel),
+        shortage.hasQueuedReservation
+            ? (shortage.available <= 0
+                ? InspectionConsumptionStrings.shortagePositionEmptyWithQueued(
+                    shortage.sparePartName,
+                    shortage.queuedReservedLabel,
+                  )
+                : InspectionConsumptionStrings.shortagePositionWithQueued(
+                    shortage.sparePartName,
+                    shortage.availableLabel,
+                    shortage.queuedReservedLabel,
+                  ))
+            : (shortage.available <= 0
+                ? InspectionConsumptionStrings.shortagePositionEmpty(
+                    shortage.sparePartName)
+                : InspectionConsumptionStrings.shortagePosition(
+                    shortage.sparePartName, shortage.availableLabel)),
     ].join(', ');
 
     // Без особых обстоятельств — простое «Отправить осмотр?». Расход не

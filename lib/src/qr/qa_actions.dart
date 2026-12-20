@@ -160,8 +160,14 @@ class _QRActionsState extends State<QRActions> {
           router.push('/repair_draft/$withoutComponentId');
           return true;
         }
+        final withoutNormId = PendingRepair.withoutNormId(draftLocalId);
+        if (dp.pendingRepairBox.containsKey(withoutNormId)) {
+          router.push('/repair_draft/$withoutNormId');
+          return true;
+        }
         final completedServerUuid = dp.completedDraftServerUuid(draftLocalId) ??
-            dp.completedDraftServerUuid(withoutComponentId);
+            dp.completedDraftServerUuid(withoutComponentId) ??
+            dp.completedDraftServerUuid(withoutNormId);
         if (completedServerUuid != null && completedServerUuid.isNotEmpty) {
           router.push('/repairs/$completedServerUuid');
           return true;

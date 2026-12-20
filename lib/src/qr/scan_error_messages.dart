@@ -43,11 +43,8 @@ String scanErrorMessage(Object error) {
     if (reason != null) return reason;
   }
   final raw = _stripExceptionPrefix(error.toString()).trim();
-  for (final entry in _translations.entries) {
-    if (raw == entry.key || raw.contains(entry.key)) {
-      return entry.value;
-    }
-  }
+  final translated = _translateKnownScanError(raw);
+  if (translated != null) return translated;
   return _looksRussian(raw) ? raw : ScanQueueStrings.errorGeneric;
 }
 
@@ -74,9 +71,20 @@ String scanRejectionMessage(Object error, {required bool closesTask}) =>
 /// Только для закрытия задачи: 404 на прямом осмотре значит «оборудование не
 /// найдено», у него своя причина. И не временный сбой: без связи кода ответа
 /// нет, 5xx — повтор.
-bool isTaskWithdrawnError(Object error, {required bool closesTask}) =>
-    closesTask &&
-    (scanErrorStatusCode(error) == 404 || isInspectionMissedError(error));
+bool isTaskWithdrawnError(Object error, {required bool closesTask}) {
+  if (!closesTask) return false;
+  if (isInspectionMissedError(error)) return true;
+  if (scanErrorStatusCode(error) != 404) return false;
+  // 404 на PATCH бывает не только при снятой задаче, но и при удалённой
+  // типовой неисправности или удалённом параметре наработки: их нужно
+  // обрабатывать отдельно, не маскируя под «задачу сняли».
+  final raw = error.toString();
+  if (raw.contains('Fault not found') ||
+      raw.contains('was not found for inspection equipment')) {
+    return false;
+  }
+  return true;
+}
 
 /// Сервер сам сказал, что экземпляр снят как пропущенный (409
 /// `inspection_missed`, бэкенд `811c4dc`) — причина известна без второго
@@ -120,10 +128,58 @@ bool isKeyConflictReason(String? stored) {
       translated == _legacyKeyConflict;
 }
 
-/// Сохранённая причина — фотография превышает 10 МБ (`File exceeds 10 MB`).
-bool isPhotoTooLargeReason(String? stored) =>
-    stored != null &&
-    scanStoredReason(stored) == ScanQueueStrings.errorPhotoTooLarge;
+/// Сохранённая причина — фотография превышает 10 МБ (`File exceeds 10 MB` /
+/// `too large. Maximum size is 10MB`).
+bool isPhotoTooLargeReason(String? stored) {
+  final text = (stored ?? '').trim();
+  if (text.isEmpty) return false;
+  final translated = scanStoredReason(text);
+  return translated == ScanQueueStrings.errorPhotoTooLarge ||
+      text.contains('Фото больше 10 МБ') ||
+      translated.contains('Фото больше 10 МБ');
+}
+
+/// Сохранённая причина — сервер или локальная проверка отклонили фотографию
+/// (размер > 10 МБ, пустой файл, битый base64 или не-изображение): осмотр
+/// можно отправить без фотографий, если в нём есть другие данные.
+bool isPhotoRefusalReason(String? stored) {
+  final text = (stored ?? '').trim();
+  if (text.isEmpty) return false;
+  if (isPhotoTooLargeReason(text)) return true;
+  final translated = scanStoredReason(text);
+  if (translated == ScanQueueStrings.errorPhotoInvalidFormat ||
+      translated == ScanQueueStrings.errorPhotoEmpty) {
+    return true;
+  }
+  return _photoRefusalMarkers.any(
+    (marker) => text.contains(marker) || translated.contains(marker),
+  );
+}
+
+/// Сохранённая причина — одна или несколько позиций ЗИП удалены/не найдены
+/// (`400 "Один или несколько ЗИП не найдены"`): обходчик может убрать
+/// пропавшую позицию на экране конфликта и отправить исправленный расход.
+bool isMissingSparePartReason(String? stored) {
+  final text = (stored ?? '').trim();
+  if (text.isEmpty) return false;
+  final translated = scanStoredReason(text);
+  return _missingSparePartMarkers.any(
+    (marker) => text.contains(marker) || translated.contains(marker),
+  );
+}
+
+/// Сохранённая причина — выбранная типовая неисправность удалена или относится
+/// к другому оборудованию (`404 Fault not found`): осмотр можно отправить без
+/// привязки к типовой неисправности, сохранив остальные данные.
+bool isMissingFaultReason(String? stored) {
+  final text = (stored ?? '').trim();
+  if (text.isEmpty) return false;
+  final translated = scanStoredReason(text);
+  return text.contains('Fault not found') ||
+      text.contains('Fault belongs to another equipment') ||
+      translated == 'Типовая неисправность не найдена' ||
+      translated == 'Неисправность относится к другому оборудованию';
+}
 
 /// Причина отказа, уже лежащая в очереди, — для показа на экране.
 ///
@@ -136,11 +192,8 @@ bool isPhotoTooLargeReason(String? stored) =>
 String scanStoredReason(String? stored) {
   final raw = _stripExceptionPrefix((stored ?? '').trim()).trim();
   if (raw.isEmpty) return ScanQueueStrings.errorGeneric;
-  for (final entry in _translations.entries) {
-    if (raw == entry.key || raw.contains(entry.key)) {
-      return entry.value;
-    }
-  }
+  final translated = _translateKnownScanError(raw);
+  if (translated != null) return translated;
   return _looksRussian(raw) ? raw : ScanQueueStrings.errorGeneric;
 }
 
@@ -315,6 +368,20 @@ String _stripExceptionPrefix(String text) {
 
 bool _looksRussian(String text) => RegExp('[а-яА-ЯёЁ]').hasMatch(text);
 
+final RegExp _emptyFilePattern = RegExp(r'^File .+ is empty$');
+
+String? _translateKnownScanError(String raw) {
+  for (final entry in _translations.entries) {
+    if (raw == entry.key || raw.contains(entry.key)) {
+      return entry.value;
+    }
+  }
+  if (_emptyFilePattern.hasMatch(raw)) {
+    return ScanQueueStrings.errorPhotoEmpty;
+  }
+  return null;
+}
+
 /// Ключи — точные строки из `backend/api/v1/company/fault_inspection.py` и
 /// `backend/crud/fault_inspection.py`.
 const Map<String, String> _translations = {
@@ -373,7 +440,25 @@ const Map<String, String> _translations = {
   'Idempotency-Key was already used with a different request':
       _legacyKeyConflict,
   'File exceeds 10 MB': ScanQueueStrings.errorPhotoTooLarge,
+  'too large. Maximum size is': ScanQueueStrings.errorPhotoTooLarge,
+  'must be an image': ScanQueueStrings.errorPhotoInvalidFormat,
+  'One or more spare parts were not found':
+      'Часть позиций ЗИП не найдена. Обновите справочник и повторите.',
 };
+
+const List<String> _photoRefusalMarkers = [
+  'Снимок пустой',
+  'Снимок повреждён',
+  'повреждён и не может быть отправлен',
+  'не является изображением',
+  'Файл не является изображением',
+];
+
+const List<String> _missingSparePartMarkers = [
+  'Один или несколько ЗИП не найдены',
+  'Часть позиций ЗИП не найдена',
+  'One or more spare parts were not found',
+];
 
 const List<String> _usageRefusalMarkers = [
   'Cannot decrease current_value',
@@ -404,6 +489,8 @@ bool isUsageRefusalReason(String? stored) {
 const List<String> _finalUsageRefusalMarkers = [
   'Cannot decrease current_value',
   'Наработка меньше текущей',
+  'was not found for inspection equipment',
+  'Параметр наработки не найден у этого оборудования',
   'no more than 2 decimal places',
   'Наработка указана точнее сотых',
   'A closed inspection cannot accept new usage_updates',

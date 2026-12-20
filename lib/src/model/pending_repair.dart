@@ -381,6 +381,49 @@ class PendingRepair implements QueueOwned {
     );
   }
 
+  /// Детерминированный ключ (`Idempotency-Key`) для замены черновика
+  /// [sourceLocalId] на версию без нормы расхода.
+  static String withoutNormId(String sourceLocalId) =>
+      GlobalState.digest(jsonEncode({
+        'recreated_from': sourceLocalId,
+        'without_norm': true,
+      }));
+
+  /// Тот же черновик, но без привязки к норме расхода: выход из `400
+  /// "Норма расхода не найдена для выбранного оборудования"`. Сохраняет
+  /// комментарий, фактический расход, компонент, дату начала, флаг
+  /// «запланировать», снимки и владельца.
+  PendingRepair withoutNorm() {
+    final nextLocalId = withoutNormId(localId);
+    return PendingRepair(
+      localId: nextLocalId,
+      equipmentUuid: equipmentUuid,
+      equipmentName: equipmentName,
+      startedAt: startedAt,
+      createdAt: createdAt,
+      consumptionNormUuid: null,
+      consumptionNormName: null,
+      comment: comment,
+      consumptions: List<RepairConsumption>.from(consumptions),
+      attempts: 0,
+      lastError: null,
+      conflictRepairUuid: null,
+      conflictKind: null,
+      serverUuid: null,
+      photoPaths: List<String>.from(photoPaths),
+      submitForReview: submitForReview,
+      normItems: const [],
+      createComment: null,
+      createNormUuid: null,
+      schedule: schedule,
+      ownerUuid: ownerUuid,
+      ownerServer: ownerServer,
+      componentUuid: componentUuid,
+      componentPath: componentPath,
+      componentKind: componentKind,
+    );
+  }
+
   /// Поля формы совпадают с переданной версией: комментарий, расход и флаг
   /// отправки на проверку. Используется при завершении фоновой отправки, чтобы
   /// не удалить черновик, если обходчик успел сохранить более свежую правку.

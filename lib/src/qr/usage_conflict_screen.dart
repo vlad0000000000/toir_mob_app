@@ -8,6 +8,7 @@ import '../../global_state.dart';
 import '../../strings.dart';
 import '../data/data_provider.dart';
 import '../design/app_constants.dart';
+import '../http/api.dart';
 import '../model/usage_update.dart';
 import '../repairs/repair_delete_dialog.dart';
 import '../utils/company_time.dart';
@@ -37,7 +38,24 @@ class _UsageConflictScreenState extends State<UsageConflictScreen> {
   Timer? _copiedTimer;
 
   @override
+  void initState() {
+    super.initState();
+    GlobalState.dataProvider.inventoryRevision.addListener(_onInventoryChanged);
+    if (GlobalState.isAuthorized &&
+        isFinalUsageRefusalReason(widget.usage.lastError) &&
+        !API.isServerKnownUnreachable) {
+      unawaited(GlobalState.dataProvider.syncInventory());
+    }
+  }
+
+  void _onInventoryChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
   void dispose() {
+    GlobalState.dataProvider.inventoryRevision
+        .removeListener(_onInventoryChanged);
     _copiedTimer?.cancel();
     super.dispose();
   }
@@ -121,6 +139,15 @@ class _UsageConflictScreenState extends State<UsageConflictScreen> {
         return (
           title: RejectedQueueStrings.usageFinalTitle,
           body: RejectedQueueStrings.usageFinalHint,
+        );
+      }
+      final isParamMissing = lower.contains('параметр наработки не найден') ||
+          lower.contains('was not found for inspection equipment');
+      if (isParamMissing) {
+        return (
+          title: raw.isEmpty ? RejectedQueueStrings.usageDetailTitle : raw,
+          body: 'Этот счётчик удалён у оборудования на сервере. Повторная '
+              'отправка не пройдёт — удалите запись.',
         );
       }
       return (

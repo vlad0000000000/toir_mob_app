@@ -87,16 +87,26 @@ class _ProblemReportConflictScreenState
 
   ({String title, String body}) _reasonCopy(
     PeriodicTaskRequest task, {
+    required bool photosOnlyFailure,
+    required bool finalPhotoFailure,
     required bool tooLong,
     required bool canRecreateWithoutComponent,
   }) {
+    final stored = problemReportStoredReason(task.rejectedReason);
+    if (photosOnlyFailure) {
+      return (
+        title: stored,
+        body: finalPhotoFailure
+            ? ProblemReportStrings.photoRejectedFinalHint
+            : ProblemReportStrings.photoRejectedHint,
+      );
+    }
     if (tooLong) {
       return (
         title: RejectedQueueStrings.requestTooLongTitle,
         body: RejectedQueueStrings.requestTooLongHint,
       );
     }
-    final stored = problemReportStoredReason(task.rejectedReason);
     if (canRecreateWithoutComponent) {
       return (
         title: stored,
@@ -235,12 +245,17 @@ class _ProblemReportConflictScreenState
     if (_busy) return;
     final fresh = _currentTask;
     final equipment = _equipmentName(fresh);
+    final photosOnlyFailure = (fresh.serverUuid ?? '').isNotEmpty;
     final confirmed = await confirmRepairDelete(
       context,
-      title: ProblemReportStrings.deleteTitle,
-      body: fresh.linkedScanDelivered
-          ? ProblemReportStrings.deleteBody(equipment)
-          : ProblemReportStrings.deleteBodyUnconfirmed(equipment),
+      title: photosOnlyFailure
+          ? ProblemReportStrings.deletePhotosOnlyTitle
+          : ProblemReportStrings.deleteTitle,
+      body: photosOnlyFailure
+          ? ProblemReportStrings.deletePhotosOnlyBody(equipment)
+          : fresh.linkedScanDelivered
+              ? ProblemReportStrings.deleteBody(equipment)
+              : ProblemReportStrings.deleteBodyUnconfirmed(equipment),
       note: RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !mounted) return;
@@ -296,12 +311,18 @@ class _ProblemReportConflictScreenState
         : '${RejectedQueueStrings.requestDatePrefix} $timestamp';
     final component = (task.componentPath ?? '').trim();
     final description = (task.description ?? '').trim();
-    final tooLong = (task.description ?? '').length > 500;
-    final canRecreateWithoutComponent = !tooLong &&
+    final photosOnlyFailure = (task.serverUuid ?? '').isNotEmpty;
+    final finalPhotoFailure = photosOnlyFailure &&
+        isFinalProblemPhotoRejectionReason(task.rejectedReason);
+    final tooLong = !photosOnlyFailure && (task.description ?? '').length > 500;
+    final canRecreateWithoutComponent = !photosOnlyFailure &&
+        !tooLong &&
         task.componentUuid != null &&
         isComponentRefusalReason(task.rejectedReason);
     final reasonCopy = _reasonCopy(
       task,
+      photosOnlyFailure: photosOnlyFailure,
+      finalPhotoFailure: finalPhotoFailure,
       tooLong: tooLong,
       canRecreateWithoutComponent: canRecreateWithoutComponent,
     );
@@ -338,6 +359,10 @@ class _ProblemReportConflictScreenState
               children: [
                 for (final bytes in _photos)
                   ConflictPhotoStatusTile(
+                    hasError: photosOnlyFailure,
+                    statusLabel: photosOnlyFailure
+                        ? RejectedQueueStrings.repairPhotoFailed
+                        : null,
                     image: Image.memory(bytes, fit: BoxFit.cover),
                     onTap: () => _showPhoto(bytes),
                   ),
@@ -350,7 +375,11 @@ class _ProblemReportConflictScreenState
     return Scaffold(
       appBar: AppBar(
         leading: const BackButton(),
-        title: const Text(RejectedQueueStrings.requestDetailTitle),
+        title: Text(
+          photosOnlyFailure
+              ? ProblemReportStrings.photoRejectedTitle
+              : RejectedQueueStrings.requestDetailTitle,
+        ),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
           child: Divider(
@@ -399,7 +428,7 @@ class _ProblemReportConflictScreenState
               loading: _busy && !_deleting,
               onPressed: _busy ? null : _recreateWithoutComponent,
             )
-          else if (!tooLong)
+          else if (!tooLong && !finalPhotoFailure)
             ConflictPrimaryButton(
               label: _busy && !_deleting
                   ? ScanConflictStrings.sending

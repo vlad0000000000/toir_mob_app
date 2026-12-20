@@ -39,7 +39,8 @@ class RepairCameraDraft {
     if (draftId.isNotEmpty) {
       if (targetDraftId.isNotEmpty) {
         return draftId == targetDraftId ||
-            PendingRepair.withoutComponentId(draftId) == targetDraftId;
+            PendingRepair.withoutComponentId(draftId) == targetDraftId ||
+            PendingRepair.withoutNormId(draftId) == targetDraftId;
       }
       final resolved = (resolvedServerUuid ?? '').trim();
       return resolved.isNotEmpty && resolved == repairUuid.trim();

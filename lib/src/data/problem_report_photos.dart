@@ -46,6 +46,7 @@ bool isProblemReportComponentRefusal(Object error) =>
 
 bool isProblemReportSettled(Object error) =>
     error is ServerFailureException &&
+    !error.isTransient &&
     (error.statusCode == 410 || error.statusCode == 409);
 
 /// Создание заявки отклонено по существу: фоновый повтор каждые 120 секунд
@@ -120,9 +121,66 @@ String problemReportRejectionReason(Object error) {
     if (reason != null) return reason;
   }
   final status = error is ServerFailureException ? error.statusCode : null;
-  return switch (status) {
-    404 => ProblemReportStrings.rejectedNotFound,
-    403 => ProblemReportStrings.rejectedNoRights,
-    _ => ProblemReportStrings.rejectedOther,
-  };
+  if (status == 404) return ProblemReportStrings.rejectedNotFound;
+  if (status == 403) return ProblemReportStrings.rejectedNoRights;
+  if (error is ServerFailureException) {
+    final detail = error.message.trim();
+    if (detail.isNotEmpty && _looksRussian(detail)) {
+      return detail;
+    }
+  }
+  return ProblemReportStrings.rejectedOther;
 }
+
+/// Причина отказа загрузки фотографий уже созданной заявки (`serverUuid != null`).
+///
+/// Фотографии не выбрасываются молча: запись остаётся в «Ошибках отправки» с
+/// миниатюрами и понятным объяснением, что сама задача создана, не прикрепились
+/// только снимки.
+String problemReportPhotoRejectionReason(Object error) {
+  if (error is AccessDeniedException && error.isNoRights) {
+    return ProblemReportStrings.photoRejectedNoRights;
+  }
+  final status = error is ServerFailureException ? error.statusCode : null;
+  if (status == 403) return ProblemReportStrings.photoRejectedNoRights;
+  if (status == 409) return ProblemReportStrings.photoRejectedTaken;
+  if (status == 404 || status == 410) {
+    return ProblemReportStrings.photoRejectedNotFound;
+  }
+  final raw = error is ServerFailureException
+      ? error.message.trim()
+      : error.toString().trim();
+  if (status == 413 ||
+      raw.contains('File exceeds 10 MB') ||
+      raw.contains('too large. Maximum size is') ||
+      raw.contains('Фото больше 10 МБ')) {
+    return ProblemReportStrings.photoRejectedTooLarge;
+  }
+  if (raw.contains('must be an image') ||
+      RegExp(r'^File .+ is empty$').hasMatch(raw) ||
+      raw.contains('повреждён') ||
+      raw.contains('не является изображением') ||
+      raw.contains('Снимок пустой')) {
+    return ProblemReportStrings.photoRejectedInvalidFile;
+  }
+  if (error is ServerFailureException &&
+      raw.isNotEmpty &&
+      _looksRussian(raw)) {
+    return 'Заявка создана, но фото не прикрепились: $raw';
+  }
+  return ProblemReportStrings.photoRejectedOther;
+}
+
+/// Окончательный отказ загрузки фото к уже созданной заявке: повтор тех же
+/// файлов бессмыслен (задачу взяли в работу/удалили, файл > 10 МБ или битый).
+/// Отказ по правам (403) и эскалированный 500 сюда не входят — их можно
+/// повторить.
+bool isFinalProblemPhotoRejectionReason(String? stored) {
+  final text = (stored ?? '').trim();
+  return text == ProblemReportStrings.photoRejectedTaken ||
+      text == ProblemReportStrings.photoRejectedNotFound ||
+      text == ProblemReportStrings.photoRejectedTooLarge ||
+      text == ProblemReportStrings.photoRejectedInvalidFile;
+}
+
+bool _looksRussian(String text) => RegExp('[а-яА-ЯёЁ]').hasMatch(text);

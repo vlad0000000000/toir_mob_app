@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -22,6 +22,7 @@ import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/usage_unit.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
 import 'package:qr_scan_industry/src/model/user.dart';
+import 'package:qr_scan_industry/src/qr/result_controls.dart';
 import 'package:qr_scan_industry/src/utils/photo_validation.dart';
 
 import 'support/test_data_provider.dart';
@@ -358,6 +359,47 @@ void main() {
       expect(sentBody!['comment'], 'Новый комментарий');
       expect(sentBody!.containsKey('actual_consumptions'), isFalse);
       expect(provider.pendingRepairUpdateBox.isEmpty, isTrue);
+    });
+  });
+
+  group('Utf16LengthLimitingFormatter — ограничение комментария 500 символами', () {
+    const formatter = Utf16LengthLimitingFormatter(problemDescriptionLimit);
+
+    test('не даёт ввести или вставить больше 500 символов', () {
+      final atLimit = TextEditingValue(
+        text: 'а' * 500,
+        selection: const TextSelection.collapsed(offset: 500),
+      );
+      final typedExtra = TextEditingValue(
+        text: '${'а' * 500}б',
+        selection: const TextSelection.collapsed(offset: 501),
+      );
+      final kept = formatter.formatEditUpdate(atLimit, typedExtra);
+      expect(kept.text.length, 500);
+      expect(kept.text, atLimit.text);
+
+      final pastedLong = TextEditingValue(
+        text: 'в' * 700,
+        selection: const TextSelection.collapsed(offset: 700),
+      );
+      final truncated = formatter.formatEditUpdate(
+        TextEditingValue.empty,
+        pastedLong,
+      );
+      expect(truncated.text.length, 500);
+      expect(truncated.text, 'в' * 500);
+    });
+
+    test('учитывает составные эмодзи и не разрывает графему пополам', () {
+      // 👨‍🔧 занимает 5 UTF-16 code units (3 Unicode code points).
+      final prefix = 'а' * 498;
+      final pasted = TextEditingValue(
+        text: '$prefix👨‍🔧',
+        selection: TextSelection.collapsed(offset: prefix.length + 5),
+      );
+      final result = formatter.formatEditUpdate(TextEditingValue.empty, pasted);
+      expect(result.text.length, lessThanOrEqualTo(500));
+      expect(result.text, prefix);
     });
   });
 }

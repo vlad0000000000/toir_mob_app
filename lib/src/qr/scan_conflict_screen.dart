@@ -63,6 +63,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   bool? _frozenComponentRefused;
   bool? _frozenCanResendWithoutUsage;
   bool? _frozenCanResendWithoutFiles;
+  bool? _frozenCanResendWithoutFault;
 
   final ScrollController _scrollController = ScrollController();
 
@@ -95,15 +96,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     return false;
   }
 
-  /// Правку предлагаем только при нехватке на складе — единственном отказе,
-  /// который обходчик может устранить сам, уменьшив количества. У остальных
-  /// причин («задача не найдена», «нет доступа») расход ни при чём, и
-  /// редактируемый блок только сбивал бы с толку.
-  ///
-  /// Пустой список правку не отключает: убрав последнюю позицию, обходчик
-  /// иначе остался бы без кнопки «Добавить позицию» и не смог бы вернуть её
-  /// обратно.
-  bool get _canEditConsumption => _isStockShortage;
+  /// Правку предлагаем при нехватке на складе и при удалённой/недоступной
+  /// позиции ЗИП (`400 "Один или несколько ЗИП не найдены"`): в обоих случаях
+  /// обходчик может поправить или убрать проблемную позицию прямо здесь и
+  /// отправить осмотр снова.
+  bool get _canEditConsumption => _isStockShortage || _isMissingSparePart;
 
   @override
   void initState() {
@@ -179,6 +176,17 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// Фотография превышает серверный лимит 10 МБ (`File exceeds 10 MB`).
   bool get _isPhotoTooLarge => isPhotoTooLargeReason(_effectiveError);
 
+  /// Сервер или локальная проверка отклонили фотографию (размер, пустой файл,
+  /// битый кадр, неподдерживаемый формат).
+  bool get _isPhotoRefused => isPhotoRefusalReason(_effectiveError);
+
+  /// Одна или несколько позиций ЗИП удалены или не найдены на сервере.
+  bool get _isMissingSparePart => isMissingSparePartReason(_effectiveError);
+
+  /// Выбранная типовая неисправность удалена или относится к другому
+  /// оборудованию (`404 Fault not found`).
+  bool get _isMissingFault => isMissingFaultReason(_effectiveError);
+
   /// Повторный отказ по компоненту, когда сбросить компонент уже нельзя
   /// (например, `resetComponent == true` или компонент уже `null`).
   bool get _isComponentRefusedFinal =>
@@ -206,7 +214,8 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _isReworkOutdated ||
       _isKeyConflict ||
       _isComponentRefusedFinal ||
-      (_isPhotoTooLarge && !_canResendWithoutFiles);
+      (_isPhotoRefused && !_canResendWithoutFiles) ||
+      (_isMissingFault && !_canResendWithoutFault);
 
   /// Отказ по компоненту (бэкенд `c5d685d`): повтор как есть даст тот же
   /// ответ — вместо него «Отправить на всё оборудование» или «на цель
@@ -229,13 +238,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         ),
       );
 
-  /// Отказ из-за размера фото (> 10 МБ), при том что в осмотре есть другие
-  /// данные (задача, комментарий, проблема, расход ЗИП или наработка), которые
-  /// можно отправить без фотографий.
+  /// Отказ из-за фотографии (размер > 10 МБ, формат, пустой или повреждённый
+  /// файл), при том что в осмотре есть другие данные (задача, комментарий,
+  /// проблема, расход ЗИП или наработка), которые можно отправить без фото.
   bool get _canResendWithoutFiles =>
       _isBusy && _frozenCanResendWithoutFiles != null
           ? _frozenCanResendWithoutFiles!
-          : _isPhotoTooLarge &&
+          : _isPhotoRefused &&
               (_scan.files?.isNotEmpty ?? false) &&
               ((_scan.taskUuid ?? '').isNotEmpty ||
                   _hasUserComment ||
@@ -246,6 +255,25 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
 
   Future<void> _resendWithoutFiles() => _runRetry(
         () => GlobalState.dataProvider.resendScanWithoutFiles(
+          widget.scan.key(),
+        ),
+      );
+
+  /// Отказ из-за удалённой типовой неисправности (`404 Fault not found`),
+  /// когда в осмотре есть другие данные, которые можно отправить без неё.
+  bool get _canResendWithoutFault =>
+      _isBusy && _frozenCanResendWithoutFault != null
+          ? _frozenCanResendWithoutFault!
+          : _isMissingFault &&
+              (_scan.faultUuid ?? '').isNotEmpty &&
+              ((_scan.taskUuid ?? '').isNotEmpty ||
+                  _hasUserComment ||
+                  (_scan.files?.isNotEmpty ?? false) ||
+                  (_scan.actualConsumptions ?? '').isNotEmpty ||
+                  (_scan.usageUpdates ?? '').isNotEmpty);
+
+  Future<void> _resendWithoutFault() => _runRetry(
+        () => GlobalState.dataProvider.resendScanWithoutFault(
           widget.scan.key(),
         ),
       );
@@ -708,39 +736,55 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
 
   String _reasonHintText({required bool stockFixed}) => stockFixed
       ? ScanConflictStrings.stockFixedHint
-      : _isClosedByOther
-          ? ScanConflictStrings.closedByOtherHint
-          : _isTakenByOther
-              ? ScanConflictStrings.takenByOtherHint
-              : _isTakenOrClosedLegacy
-                  ? ScanConflictStrings.takenOrClosedHint
-                  : isNoRightsReason(_effectiveError)
-                      ? ScanConflictStrings.noRightsHint
-                      : _isWithdrawn
-                          ? ScanConflictStrings.withdrawnHint
-                          : _isMissed
-                              ? ScanConflictStrings.missedHint
-                              : _isReworkOutdated
-                                  ? ScanConflictStrings.reworkOutdatedHint
-                                  : _isKeyConflict
-                                      ? ScanConflictStrings.keyConflictHint
-                                      : _isComponentRefused
-                                          ? InspectionComponentStrings
-                                              .refusedHint
-                                          : _isComponentRefusedFinal
-                                              ? ScanConflictStrings
-                                                  .componentRefusedFinalHint
-                                              : _canResendWithoutFiles
+      : _isMissingSparePart
+          ? (_hasChanges
+              ? ScanConflictStrings.missingSparePartFixedHint
+              : ScanConflictStrings.missingSparePartHint)
+          : _isClosedByOther
+              ? ScanConflictStrings.closedByOtherHint
+              : _isTakenByOther
+                  ? ScanConflictStrings.takenByOtherHint
+                  : _isTakenOrClosedLegacy
+                      ? ScanConflictStrings.takenOrClosedHint
+                      : isNoRightsReason(_effectiveError)
+                          ? ScanConflictStrings.noRightsHint
+                          : _isWithdrawn
+                              ? ScanConflictStrings.withdrawnHint
+                              : _isMissed
+                                  ? ScanConflictStrings.missedHint
+                                  : _isReworkOutdated
+                                      ? ScanConflictStrings.reworkOutdatedHint
+                                      : _isKeyConflict
+                                          ? ScanConflictStrings.keyConflictHint
+                                          : _isComponentRefused
+                                              ? InspectionComponentStrings
+                                                  .refusedHint
+                                              : _isComponentRefusedFinal
                                                   ? ScanConflictStrings
-                                                      .photoTooLargeWithDataHint
-                                                  : _isPhotoTooLarge
-                                                      ? ScanConflictStrings
-                                                          .photoTooLargeFinalHint
-                                                      : _canResendWithoutUsage
+                                                      .componentRefusedFinalHint
+                                                  : _canResendWithoutFiles
+                                                      ? (_isPhotoTooLarge
                                                           ? ScanConflictStrings
-                                                              .usageRefusedHint
+                                                              .photoTooLargeWithDataHint
                                                           : ScanConflictStrings
-                                                              .genericHint;
+                                                              .photoRefusedWithDataHint)
+                                                      : _isPhotoRefused
+                                                          ? (_isPhotoTooLarge
+                                                              ? ScanConflictStrings
+                                                                  .photoTooLargeFinalHint
+                                                              : ScanConflictStrings
+                                                                  .photoRefusedFinalHint)
+                                                          : _canResendWithoutFault
+                                                              ? ScanConflictStrings
+                                                                  .missingFaultWithDataHint
+                                                              : _isMissingFault
+                                                                  ? ScanConflictStrings
+                                                                      .missingFaultFinalHint
+                                                                  : _canResendWithoutUsage
+                                                                      ? ScanConflictStrings
+                                                                          .usageRefusedHint
+                                                                      : ScanConflictStrings
+                                                                          .genericHint;
 
   // ── правка расхода ────────────────────────────────────────────────────
 
@@ -873,6 +917,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     final componentRefused = _isComponentRefused;
     final canResendWithoutUsage = _canResendWithoutUsage;
     final canResendWithoutFiles = _canResendWithoutFiles;
+    final canResendWithoutFault = _canResendWithoutFault;
     setState(() {
       _isBusy = true;
       _isDeleting = deleting;
@@ -881,6 +926,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _frozenComponentRefused = componentRefused;
       _frozenCanResendWithoutUsage = canResendWithoutUsage;
       _frozenCanResendWithoutFiles = canResendWithoutFiles;
+      _frozenCanResendWithoutFault = canResendWithoutFault;
     });
   }
 
@@ -893,6 +939,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _frozenComponentRefused = null;
       _frozenCanResendWithoutUsage = null;
       _frozenCanResendWithoutFiles = null;
+      _frozenCanResendWithoutFault = null;
       if (reloadConsumptions) {
         _lines = _consumptionsFromScan();
         _originalQuantities = _quantitiesOf(_lines);
@@ -1140,21 +1187,21 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
           child: Padding(
             padding: const EdgeInsets.only(top: 2),
             child: () {
-              final hasOversized = _isPhotoTooLarge &&
-                  _photos.any((b) => b.length > maxUploadPhotoBytes);
+              final hasInvalid = _isPhotoRefused &&
+                  _photos.any((b) => validatePhotoBytes(b) != null);
               return Wrap(
                 spacing: 12,
                 runSpacing: 12,
                 children: [
                   for (final bytes in _photos)
                     () {
-                      final isFailed = _isPhotoTooLarge &&
-                          (hasOversized
-                              ? bytes.length > maxUploadPhotoBytes
+                      final isFailed = _isPhotoRefused &&
+                          (hasInvalid
+                              ? validatePhotoBytes(bytes) != null
                               : true);
                       return ConflictPhotoStatusTile(
                         hasError: isFailed,
-                        statusLabel: _isPhotoTooLarge
+                        statusLabel: _isPhotoRefused
                             ? (isFailed
                                 ? RejectedQueueStrings.repairPhotoFailed
                                 : RejectedQueueStrings.repairPhotoUploaded)
@@ -1191,15 +1238,17 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 onChangeQuantity: _changeQuantity,
                 onSetQuantity: _setQuantity,
                 onRemove: _removePosition,
-                secondaryAction: ConsumptionSecondaryAction(
-                  icon: Icons.south_rounded,
-                  iconAsset: AppSvgIcon.arrowDownFromLine,
-                  iconSize: 16,
-                  label: ScanConflictStrings.reduceToAvailable,
-                  below: true,
-                  onPressed:
-                      _isBusy || !_canReduce ? null : _reduceToAvailable,
-                ),
+                secondaryAction: _isStockShortage
+                    ? ConsumptionSecondaryAction(
+                        icon: Icons.south_rounded,
+                        iconAsset: AppSvgIcon.arrowDownFromLine,
+                        iconSize: 16,
+                        label: ScanConflictStrings.reduceToAvailable,
+                        below: true,
+                        onPressed:
+                            _isBusy || !_canReduce ? null : _reduceToAvailable,
+                      )
+                    : null,
               )
             : _lines.isEmpty
                 ? Text(
@@ -1579,6 +1628,27 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                       _isBusy && !_isDeleting
                           ? ScanConflictStrings.sending
                           : ScanConflictStrings.sendWithoutFiles,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+              ] else if (_canResendWithoutFault) ...[
+                SizedBox(
+                  height: 52,
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    onPressed: _isBusy ? null : _resendWithoutFault,
+                    icon: _isBusy && !_isDeleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const AppSvgIcon(AppSvgIcon.sendPaperPlane, size: 19),
+                    label: Text(
+                      _isBusy && !_isDeleting
+                          ? ScanConflictStrings.sending
+                          : ScanConflictStrings.sendWithoutFault,
                     ),
                   ),
                 ),

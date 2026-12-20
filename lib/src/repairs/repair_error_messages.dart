@@ -61,6 +61,9 @@ String repairErrorMessage(Object error) {
       return entry.value;
     }
   }
+  if (_emptyFilePattern.hasMatch(raw)) {
+    return 'Снимок пустой — переснимите фото.';
+  }
   // Уже по-русски — отдаём как есть. Иначе не мучаем пользователя
   // английским и служебными кодами.
   return _looksRussian(raw) ? raw : 'Не удалось выполнить действие';
@@ -78,6 +81,8 @@ String _stripExceptionPrefix(String text) {
 }
 
 bool _looksRussian(String text) => RegExp('[а-яА-ЯёЁ]').hasMatch(text);
+
+final RegExp _emptyFilePattern = RegExp(r'^File .+ is empty$');
 
 /// Перевод «Equipment is already in repair».
 ///
@@ -164,6 +169,14 @@ const String repairDraftComponentUnavailableMessage =
     'Компонент больше недоступен. Создайте ремонт на всё оборудование или '
     'удалите черновик.';
 
+/// Причина отказа черновика в офлайн-очереди, когда выбранная норма расхода
+/// удалена или больше не относится к этому оборудованию (`400` из
+/// `backend/crud/repair.py`). В черновике сменить норму нельзя — предлагаем
+/// пересоздать ремонт без нормы расхода или удалить черновик.
+const String repairDraftNormUnavailableMessage =
+    'Норма расхода больше недоступна для этого оборудования. Создайте ремонт '
+    'без нормы расхода или удалите черновик.';
+
 /// Отказ сервера по недоступному компоненту (409 `inactive_component` или
 /// 422 `invalid_component`).
 bool isComponentUnavailableError(Object error) =>
@@ -171,11 +184,19 @@ bool isComponentUnavailableError(Object error) =>
     (error.errorCode == inactiveComponentCode ||
         error.errorCode == invalidComponentCode);
 
+/// Отказ сервера по недоступной норме расхода (`400 "Норма расхода не найдена
+/// для выбранного оборудования"`).
+bool isNormUnavailableError(Object error) {
+  final raw = _stripExceptionPrefix(error.toString()).trim();
+  return raw.contains('Норма расхода не найдена для выбранного оборудования') ||
+      raw.contains('Consumption norm not found');
+}
+
 /// Определяет вид и текст отказа черновика создания ремонта для очереди.
 ///
 /// При [hasServerRepair] (`serverUuid != null`) ремонт уже создан на сервере:
-/// вид `componentUnavailable` не выставляется, чтобы карточка не предлагала
-/// пересоздать второй ремонт.
+/// вид `componentUnavailable`/`normUnavailable` не выставляется, чтобы
+/// карточка не предлагала пересоздать второй ремонт.
 ({RepairConflictKind kind, String reason}) classifyDraftRejection(
   Object error, {
   bool hasServerRepair = false,
@@ -184,6 +205,12 @@ bool isComponentUnavailableError(Object error) =>
     return (
       kind: RepairConflictKind.componentUnavailable,
       reason: repairDraftComponentUnavailableMessage,
+    );
+  }
+  if (!hasServerRepair && isNormUnavailableError(error)) {
+    return (
+      kind: RepairConflictKind.normUnavailable,
+      reason: repairDraftNormUnavailableMessage,
     );
   }
   if (isPermanentRepairError(error)) {
@@ -212,6 +239,12 @@ RepairConflictKind resolveDraftConflictKind(
   if (stored != RepairConflictKind.other) return stored;
   if (draft.lastError == repairDraftComponentUnavailableMessage) {
     return RepairConflictKind.componentUnavailable;
+  }
+  if (draft.lastError == repairDraftNormUnavailableMessage ||
+      (draft.lastError ?? '').contains(
+        'Норма расхода не найдена для выбранного оборудования',
+      )) {
+    return RepairConflictKind.normUnavailable;
   }
   if (isPermanentRepairReason(draft.lastError)) {
     return RepairConflictKind.permanent;
@@ -413,6 +446,11 @@ const Map<String, String> _translations = {
       PhotoUploadRejectedException.defaultMessage,
   'No repair photos could be saved':
       'Не удалось сохранить фотографии на сервере. Повторим позже.',
+  'File exceeds 10 MB':
+      'Фото больше 10 МБ — уменьшите или переснимите его.',
+  'too large. Maximum size is':
+      'Фото больше 10 МБ — уменьшите или переснимите его.',
+  'must be an image': 'Файл не является изображением — переснимите фото.',
 
   // Даты
   'Completion date cannot be earlier than start date':

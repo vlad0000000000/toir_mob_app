@@ -76,6 +76,75 @@ bool hasKnownImageSignature(Uint8List bytes) {
   return false;
 }
 
+/// Определяет MIME-подтип и расширение изображения по магическим байтам.
+///
+/// Сервер в `backend/utilities/file_validation.py` проверяет
+/// `content_type.startswith("image/")` и реальное содержимое (JPEG/PNG/WebP/
+/// GIF/BMP/HEIC/HEIF/AVIF), поэтому отправлять реальный тип вместо жёсткого
+/// `image/jpeg` корректнее и не вводит хранилище/прокси в заблуждение.
+({String subtype, String extension}) detectPhotoMediaType(Uint8List bytes) {
+  if (bytes.length >= 3 &&
+      bytes[0] == 0xFF &&
+      bytes[1] == 0xD8 &&
+      bytes[2] == 0xFF) {
+    return (subtype: 'jpeg', extension: 'jpg');
+  }
+  if (bytes.length >= 8 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47 &&
+      bytes[4] == 0x0D &&
+      bytes[5] == 0x0A &&
+      bytes[6] == 0x1A &&
+      bytes[7] == 0x0A) {
+    return (subtype: 'png', extension: 'png');
+  }
+  if (bytes.length >= 6 &&
+      bytes[0] == 0x47 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x38 &&
+      (bytes[4] == 0x37 || bytes[4] == 0x39) &&
+      bytes[5] == 0x61) {
+    return (subtype: 'gif', extension: 'gif');
+  }
+  if (bytes.length >= 12 &&
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x45 &&
+      bytes[10] == 0x42 &&
+      bytes[11] == 0x50) {
+    return (subtype: 'webp', extension: 'webp');
+  }
+  if (bytes.length >= 14 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+    return (subtype: 'bmp', extension: 'bmp');
+  }
+  if (bytes.length >= 12 &&
+      bytes[4] == 0x66 &&
+      bytes[5] == 0x74 &&
+      bytes[6] == 0x79 &&
+      bytes[7] == 0x70) {
+    final brand = String.fromCharCodes(bytes.sublist(8, 12));
+    if (brand == 'avif' || brand == 'avis') {
+      return (subtype: 'avif', extension: 'avif');
+    }
+    if (brand == 'mif1' || brand == 'msf1') {
+      return (subtype: 'heif', extension: 'heif');
+    }
+    if (brand == 'heic' ||
+        brand == 'heix' ||
+        brand == 'hevc' ||
+        brand == 'hevx') {
+      return (subtype: 'heic', extension: 'heic');
+    }
+  }
+  return (subtype: 'jpeg', extension: 'jpg');
+}
+
 /// Проверяет сырые байты снимка перед сохранением и отправкой.
 /// Возвращает `null`, если снимок валиден, иначе человекочитаемую причину.
 String? validatePhotoBytes(Uint8List bytes) {

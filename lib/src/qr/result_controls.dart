@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' as scheduler;
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:qr_scan_industry/settings.dart';
 import '../../global_state.dart';
@@ -17,6 +17,7 @@ import '../../src/widgets/component_path_text.dart';
 import '../../src/widgets/select_image_button.dart';
 import '../../src/widgets/select_task_button.dart';
 import '../../strings.dart';
+import '../data/data_provider.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../http/api.dart';
@@ -28,6 +29,7 @@ import '../model/usage_update.dart';
 import '../repairs/equipment_component_picker.dart';
 import '../repairs/spare_part_picker_sheet.dart';
 import '../utils/any_controller.dart';
+import '../utils/photo_downscale.dart';
 import '../utils/photo_validation.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/no_access.dart';
@@ -76,9 +78,46 @@ List<Task> configuredConsumptionTasksOf(EquipmentDetailController controller) =>
         if (task.sparePartUsage?.isConfigured == true) task,
     ];
 
-/// Максимальная длина описания заявки «Проблема» (`PeriodicTaskCreateSchema`
-/// на бэкенде: `Field(None, max_length=500)`).
+/// Максимальная длина комментария осмотра и описания заявки «Проблема»
+/// (`PeriodicTaskCreateSchema` на бэкенде: `Field(None, max_length=500)`).
 const int problemDescriptionLimit = 500;
+
+/// Ограничивает ввод по `String.length` (UTF-16 code units), не разрывая
+/// графемы и суррогатные пары. Стандартный `maxLength` в Flutter считает
+/// графемы (`characters`), поэтому составные эмодзи могли бы пройти лимит 500
+/// в UI и нарушить серверный `max_length=500` (Unicode code points) или
+/// проверку `trimmedDesc.length <= 500` при отправке.
+class Utf16LengthLimitingFormatter extends TextInputFormatter {
+  final int maxCodeUnits;
+
+  const Utf16LengthLimitingFormatter(this.maxCodeUnits);
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    if (newValue.text.length <= maxCodeUnits) return newValue;
+    if (oldValue.text.length == maxCodeUnits &&
+        newValue.text.length > oldValue.text.length) {
+      return oldValue;
+    }
+    final buffer = StringBuffer();
+    var units = 0;
+    for (final grapheme in newValue.text.characters) {
+      if (units + grapheme.length > maxCodeUnits) break;
+      buffer.write(grapheme);
+      units += grapheme.length;
+    }
+    final truncated = buffer.toString();
+    final clampedOffset =
+        newValue.selection.extentOffset.clamp(0, truncated.length);
+    return TextEditingValue(
+      text: truncated,
+      selection: TextSelection.collapsed(offset: clampedOffset),
+    );
+  }
+}
 
 /// Связывает экран осмотра со встроенным редактором наработки ([_UsageList]):
 /// при нажатии «Отправить» фиксирует несохранённый ввод или возвращает ошибку
@@ -931,7 +970,11 @@ class _ResultControlsState extends State<ResultControls> {
             TextFormField(
               minLines: 3,
               maxLines: 6,
-              maxLength: showPriority ? problemDescriptionLimit : null,
+              maxLength: problemDescriptionLimit,
+              maxLengthEnforcement: MaxLengthEnforcement.enforced,
+              inputFormatters: const [
+                Utf16LengthLimitingFormatter(problemDescriptionLimit),
+              ],
               controller: widget.descController,
               decoration: InputDecoration(
                 hintText: 'Опишите состояние, наблюдения или дефекты',
@@ -1475,13 +1518,30 @@ class _UsageListState extends State<_UsageList> {
     return null;
   }
 
+  double? _queuedValueFor(UsageParameter p) =>
+      GlobalState.dataProvider.queuedUsageBaseline(
+        widget.machine.uuid,
+        p.uuid,
+        prohibitDecrease: p.prohibitDecrease,
+      );
+
+  double _effectiveBaselineFor(UsageParameter p) {
+    final queued = _queuedValueFor(p);
+    if (queued == null) return p.currentValue;
+    if (p.prohibitDecrease) {
+      return queued > p.currentValue ? queued : p.currentValue;
+    }
+    return queued;
+  }
+
   void _onControllerChanged() {
     if (_updatingController) return;
     for (final p in widget.parameters) {
       if (_expanded == p.uuid) continue;
       final tc = _edit[p.uuid];
       if (tc == null) continue;
-      final expected = formatQuantity(_draftValueFor(p) ?? p.currentValue);
+      final expected =
+          formatQuantity(_draftValueFor(p) ?? _effectiveBaselineFor(p));
       if (tc.text != expected) {
         tc.text = expected;
       }
@@ -1505,7 +1565,7 @@ class _UsageListState extends State<_UsageList> {
     for (final p in widget.parameters) {
       final tc = TextEditingController();
       final draft = _draftValueFor(p);
-      tc.text = formatQuantity(draft ?? p.currentValue);
+      tc.text = formatQuantity(draft ?? _effectiveBaselineFor(p));
       _edit[p.uuid] = tc;
       _focus[p.uuid] = FocusNode();
     }
@@ -1529,7 +1589,7 @@ class _UsageListState extends State<_UsageList> {
       _edit.putIfAbsent(p.uuid, () {
         final draft = _draftValueFor(p);
         return TextEditingController(
-          text: formatQuantity(draft ?? p.currentValue),
+          text: formatQuantity(draft ?? _effectiveBaselineFor(p)),
         );
       });
       _focus.putIfAbsent(p.uuid, FocusNode.new);
@@ -1557,14 +1617,19 @@ class _UsageListState extends State<_UsageList> {
       final tc = _edit[p.uuid];
       if (tc == null) continue;
       final draft = _draftValueFor(p);
-      final acceptedText = formatQuantity(draft ?? p.currentValue);
+      final baseline = _effectiveBaselineFor(p);
+      final acceptedText = formatQuantity(draft ?? baseline);
       if (tc.text.trim() == acceptedText) continue;
-      final err = p.validate(tc.text, allowCurrentValue: true);
+      final err = p.validate(
+        tc.text,
+        allowCurrentValue: true,
+        minValue: p.prohibitDecrease ? baseline : null,
+      );
       if (err != null) continue;
       final v = parseQuantity(tc.text);
       if (v == null || v == draft) continue;
       list.removeWhere((u) => u.usageParameterUuid == p.uuid);
-      if (v != p.currentValue) {
+      if (v != baseline) {
         list.add(UsageUpdate(
           equipmentUuid: widget.machine.uuid,
           usageParameterUuid: p.uuid,
@@ -1590,13 +1655,18 @@ class _UsageListState extends State<_UsageList> {
       final tc = _edit[p.uuid];
       if (tc == null) continue;
       final draft = _draftValueFor(p);
-      final acceptedText = formatQuantity(draft ?? p.currentValue);
+      final baseline = _effectiveBaselineFor(p);
+      final acceptedText = formatQuantity(draft ?? baseline);
       final rawText = tc.text.trim();
       final isTouched =
           rawText != acceptedText || _errors[p.uuid] != null || _expanded == p.uuid;
       if (!isTouched) continue;
 
-      final err = p.validate(tc.text, allowCurrentValue: true);
+      final err = p.validate(
+        tc.text,
+        allowCurrentValue: true,
+        minValue: p.prohibitDecrease ? baseline : null,
+      );
       if (err != null) {
         if (_errors[p.uuid] != err) {
           _errors[p.uuid] = err;
@@ -1613,7 +1683,7 @@ class _UsageListState extends State<_UsageList> {
       final v = parseQuantity(tc.text)!;
       if (v != draft) {
         list.removeWhere((u) => u.usageParameterUuid == p.uuid);
-        if (v != p.currentValue) {
+        if (v != baseline) {
           list.add(UsageUpdate(
             equipmentUuid: widget.machine.uuid,
             usageParameterUuid: p.uuid,
@@ -1659,7 +1729,12 @@ class _UsageListState extends State<_UsageList> {
 
   void _save(UsageParameter p) {
     final tc = _edit[p.uuid]!;
-    final err = p.validate(tc.text, allowCurrentValue: true);
+    final baseline = _effectiveBaselineFor(p);
+    final err = p.validate(
+      tc.text,
+      allowCurrentValue: true,
+      minValue: p.prohibitDecrease ? baseline : null,
+    );
     if (err != null) {
       setState(() => _errors[p.uuid] = err);
       return;
@@ -1670,7 +1745,7 @@ class _UsageListState extends State<_UsageList> {
     final list = (widget.controller.value ?? [])
         .where((u) => u.usageParameterUuid != p.uuid)
         .toList();
-    if (v != p.currentValue) {
+    if (v != baseline) {
       list.add(UsageUpdate(
         equipmentUuid: widget.machine.uuid,
         usageParameterUuid: p.uuid,
@@ -1686,7 +1761,7 @@ class _UsageListState extends State<_UsageList> {
 
   void _reset(UsageParameter p) {
     final tc = _edit[p.uuid]!;
-    tc.text = formatQuantity(p.currentValue);
+    tc.text = formatQuantity(_effectiveBaselineFor(p));
     final list = (widget.controller.value ?? [])
         .where((u) => u.usageParameterUuid != p.uuid)
         .toList();
@@ -1712,6 +1787,7 @@ class _UsageListState extends State<_UsageList> {
         edit: _edit[p.uuid]!,
         focusNode: _focus[p.uuid]!,
         draft: _draftValueFor(p),
+        queuedValue: _queuedValueFor(p),
         expanded: _expanded == p.uuid,
         error: _errors[p.uuid],
         onTap: () => _toggle(p),
@@ -1723,12 +1799,56 @@ class _UsageListState extends State<_UsageList> {
   }
 }
 
+/// Пропускает в поле наработки только цифры и один десятичный разделитель:
+/// до 13 целых цифр и до 2 знаков после разделителя (`Numeric(15, 2)` в БД).
+class UsageInputFormatter extends TextInputFormatter {
+  static const int _maxIntegerDigits = 13;
+  static const int _maxDecimals = 2;
+  static const String _digits = '0123456789';
+
+  const UsageInputFormatter();
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final buffer = StringBuffer();
+    var integerDigits = 0;
+    var hasSeparator = false;
+    var decimals = 0;
+    for (final char in newValue.text.split('')) {
+      if (_digits.contains(char)) {
+        if (hasSeparator) {
+          if (decimals >= _maxDecimals) continue;
+          decimals++;
+        } else {
+          if (integerDigits >= _maxIntegerDigits) continue;
+          integerDigits++;
+        }
+        buffer.write(char);
+      } else if (char == ',' || char == '.') {
+        if (hasSeparator) continue;
+        hasSeparator = true;
+        buffer.write(char);
+      }
+    }
+    final text = buffer.toString();
+    if (text == newValue.text) return newValue;
+    return TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+}
+
 class _UsageRow extends StatelessWidget {
   final UsageParameter param;
   final UsageUnit unit;
   final TextEditingController edit;
   final FocusNode focusNode;
   final double? draft;
+  final double? queuedValue;
   final bool expanded;
   final String? error;
   final VoidCallback onTap;
@@ -1741,6 +1861,7 @@ class _UsageRow extends StatelessWidget {
     required this.edit,
     required this.focusNode,
     required this.draft,
+    required this.queuedValue,
     required this.expanded,
     required this.error,
     required this.onTap,
@@ -1752,9 +1873,20 @@ class _UsageRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final current = formatQuantity(param.currentValue);
-    final isChanged = draft != null && draft != param.currentValue;
+    final baseline = queuedValue != null &&
+            (!param.prohibitDecrease || queuedValue! > param.currentValue)
+        ? queuedValue!
+        : param.currentValue;
+    final current = formatQuantity(baseline);
+    final isChanged = draft != null && draft != baseline;
     final short = unit.shortName.isEmpty ? '' : ' ${unit.shortName}';
+    final hasQueuedHigher = queuedValue != null &&
+        queuedValue != param.currentValue &&
+        (!param.prohibitDecrease || queuedValue! > param.currentValue);
+    final currentHint = hasQueuedHigher
+        ? 'Текущее: ${formatQuantity(param.currentValue)}$short '
+            '(в очереди: ${formatQuantity(queuedValue!)}$short)'
+        : 'Текущее: ${formatQuantity(param.currentValue)}$short';
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1854,7 +1986,7 @@ class _UsageRow extends StatelessWidget {
                       Padding(
                         padding: const EdgeInsets.only(bottom: 8),
                         child: Text(
-                          'Текущее: $current$short',
+                          currentHint,
                           style: tt.bodySmall
                               ?.copyWith(color: cs.onSurfaceVariant),
                         ),
@@ -1869,6 +2001,7 @@ class _UsageRow extends StatelessWidget {
                               keyboardType:
                                   const TextInputType.numberWithOptions(
                                       decimal: true),
+                              inputFormatters: const [UsageInputFormatter()],
                               decoration: InputDecoration(
                                 isDense: true,
                                 labelText: 'Новое значение',
@@ -1995,12 +2128,13 @@ class _PhotoStripState extends State<_PhotoStrip> {
         bytes = image == null ? null : await image.readAsBytes();
       }
       if (bytes == null) return;
-      final error = validatePhotoBytes(bytes);
+      final prepared = await downscalePhotoIfTooLarge(bytes);
+      final error = validatePhotoBytes(prepared);
       if (error != null) {
         _showPhotoError(error);
         return;
       }
-      target.value = base64Encode(bytes);
+      target.value = base64Encode(prepared);
     } catch (_) {
       _showPhotoError(
         'Не удалось получить фото — проверьте доступ к камере и попробуйте снова.',

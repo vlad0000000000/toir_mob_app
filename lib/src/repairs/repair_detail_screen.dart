@@ -29,6 +29,7 @@ import '../model/repair_conflict.dart';
 import '../utils/go_router_ext.dart';
 import '../utils/idempotency_key.dart';
 import '../utils/offline_error.dart';
+import '../utils/photo_downscale.dart';
 import '../utils/photo_validation.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/info_dialog.dart';
@@ -1409,7 +1410,8 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final resolvedServerUuid = (draftId != null && draftId.isNotEmpty)
         ? (dp.completedDraftServerUuid(draftId) ??
             dp.completedDraftServerUuid(
-                PendingRepair.withoutComponentId(draftId)))
+                PendingRepair.withoutComponentId(draftId)) ??
+            dp.completedDraftServerUuid(PendingRepair.withoutNormId(draftId)))
         : null;
     if (draft == null ||
         !draft.matchesCard(
@@ -1460,6 +1462,8 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       return;
     }
 
+    bytes = await downscalePhotoIfTooLarge(bytes);
+    if (!mounted) return;
     final photoError = validatePhotoBytes(bytes);
     if (photoError != null) {
       _showSnack(message: photoError, ok: false);
@@ -1550,6 +1554,42 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     if (provider.isStaleCacheGeneration(stamp.generation) ||
         provider.queueStamp().owner != stamp.owner) {
       if (mounted) setState(() => _isPhotoBusy = false);
+      return;
+    }
+    // Если по ремонту уже есть отложенные удаления снимков (например, в офлайне
+    // при лимите 10 фото убрали старые кадры), прямая загрузка обогнала бы их и
+    // получила ложный 400 «максимальное число фотографий». Прогоняем через
+    // очередь, которая сначала выполняет удаления, а затем загружает новый кадр.
+    final queuedUpdate = provider.pendingUpdateFor(repair.uuid, stamp: stamp);
+    if (queuedUpdate != null && queuedUpdate.deletedPhotoUuids.isNotEmpty) {
+      final wasRejected = queuedUpdate.isRejected;
+      try {
+        await provider.syncPendingRepairUpdatesFresh();
+        if (!mounted) return;
+        final after = provider.pendingUpdateFor(repair.uuid, stamp: stamp);
+        final rejectedReason = after?.photoErrors[path];
+        if (rejectedReason != null) {
+          _showSnack(message: rejectedReason, ok: false);
+        } else if (!wasRejected &&
+            after != null &&
+            after.isRejected &&
+            (after.lastError ?? '').isNotEmpty) {
+          _showSnack(message: after.lastError!, ok: false);
+        } else if (after == null || !after.photoPaths.contains(path)) {
+          try {
+            await _reloadAfterPhotoChange();
+          } catch (_) {}
+          if (mounted) {
+            _showSnack(message: RepairCardStrings.photoAdded, ok: true);
+          }
+        } else {
+          _showSnack(message: RepairCardStrings.photoQueued, ok: true);
+        }
+      } catch (e) {
+        if (mounted) _showSnack(message: _messageOf(e), ok: false);
+      } finally {
+        if (mounted && _isPhotoBusy) setState(() => _isPhotoBusy = false);
+      }
       return;
     }
     Object? uploadError;
@@ -2302,7 +2342,18 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// Выход из тупика черновика, чей компонент деактивировали или удалили:
   /// сохраняем новый черновик на всё оборудование (с текущими правками
   /// комментария, расхода и всеми снимками) и удаляем старый.
-  Future<void> _recreateWithoutComponent() async {
+  Future<void> _recreateWithoutComponent() => _recreateDraftReplacement(
+        (provider, source) => provider.recreateDraftWithoutComponent(source),
+      );
+
+  Future<void> _recreateWithoutNorm() => _recreateDraftReplacement(
+        (provider, source) => provider.recreateDraftWithoutNorm(source),
+      );
+
+  Future<void> _recreateDraftReplacement(
+    Future<PendingRepair?> Function(DataProvider provider, PendingRepair source)
+        recreate,
+  ) async {
     if (_isUnsentBusy || _isSaving || _isPhotoBusy) return;
     // Перечитываем актуальный черновик из бокса прямо перед заменой: в нём
     // могут быть только что добавленные или удалённые локальные снимки.
@@ -2326,7 +2377,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final provider = GlobalState.dataProvider;
     final PendingRepair? replacement;
     try {
-      replacement = await provider.recreateDraftWithoutComponent(source);
+      replacement = await recreate(provider, source);
     } catch (e) {
       if (!mounted) return;
       // Возвращаем управление, не трогая введённый комментарий и расход.
@@ -2844,6 +2895,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           onPressed: busy ? null : _recreateWithoutComponent,
           icon: const Icon(Icons.add_rounded, size: 20),
           label: const Text(ConflictStrings.recreateWithoutComponent),
+        );
+      }
+      if (kind.canRecreateWithoutNorm) {
+        return ElevatedButton.icon(
+          onPressed: busy ? null : _recreateWithoutNorm,
+          icon: const Icon(Icons.add_rounded, size: 20),
+          label: const Text(ConflictStrings.recreateWithoutNorm),
         );
       }
       final blocking = _blockingRepair(draft);

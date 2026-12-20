@@ -134,14 +134,21 @@ class PendingRepairSwapCoordinator {
   Future<void>? directSubmitDone(String localId) =>
       _directSubmits[localId]?.future;
 
-  /// Исходный черновик уже заменён версией «на всё оборудование», если в
-  /// хранилище лежит его детерминированная замена.
+  /// Исходный черновик уже заменён версией «на всё оборудование» или «без
+  /// нормы расхода», если в хранилище лежит его детерминированная замена.
   static bool isSuperseded(
     PendingRepair draft,
     bool Function(String key) containsKey,
   ) {
-    if ((draft.componentUuid ?? '').isEmpty) return false;
-    return containsKey(PendingRepair.withoutComponentId(draft.localId));
+    if ((draft.componentUuid ?? '').isNotEmpty &&
+        containsKey(PendingRepair.withoutComponentId(draft.localId))) {
+      return true;
+    }
+    if ((draft.consumptionNormUuid ?? '').isNotEmpty &&
+        containsKey(PendingRepair.withoutNormId(draft.localId))) {
+      return true;
+    }
+    return false;
   }
 
   /// Загружает сохранённый список `localId` заменённых исходников (при старте
@@ -200,10 +207,11 @@ class PendingRepairSwapCoordinator {
   }
 
   /// Ищет сведения о недавно отправленном черновике по [localId] или по ключу
-  /// его замены «на всё оборудование».
+  /// его замены («на всё оборудование» / «без нормы расхода»).
   CompletedDraftInfo? completedDraftFor(String localId) {
     return _completedDrafts[localId] ??
-        _completedDrafts[PendingRepair.withoutComponentId(localId)];
+        _completedDrafts[PendingRepair.withoutComponentId(localId)] ??
+        _completedDrafts[PendingRepair.withoutNormId(localId)];
   }
 
   /// Очищает историю завершённых черновиков (например, при смене аккаунта).
@@ -294,10 +302,17 @@ class PendingRepairSwapCoordinator {
         // Если исходник не удалось ни удалить, ни персистентно пометить на
         // диске, нельзя отправлять его замену: после перезапуска исходник
         // вернулся бы в список и очередь.
-        if (!markPersisted && (draft.componentUuid ?? '').isNotEmpty) {
-          blockedReplacementIds.add(
-            PendingRepair.withoutComponentId(draft.localId),
-          );
+        if (!markPersisted) {
+          if ((draft.componentUuid ?? '').isNotEmpty) {
+            blockedReplacementIds.add(
+              PendingRepair.withoutComponentId(draft.localId),
+            );
+          }
+          if ((draft.consumptionNormUuid ?? '').isNotEmpty) {
+            blockedReplacementIds.add(
+              PendingRepair.withoutNormId(draft.localId),
+            );
+          }
         }
       }
     }
