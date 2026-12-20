@@ -17,6 +17,42 @@ import '../model/repair_conflict.dart';
 /// ETag и тело `edit-state` строкой JSON — то, что видел обходчик.
 typedef RepairEditBase = ({String etag, String state});
 
+/// Сильный ETag в кавычках (`"abc"`), пригодный для `If-Match` (бэкенд
+/// `e44b56a`, спецификация 1.1). Слабые теги с префиксом `W/` (например,
+/// ослабленные прокси при gzip) и пустые строки не принимаются; префикс `W/`
+/// снимать нельзя.
+bool isStrongEditEtag(String? value) {
+  if (value == null) return false;
+  final trimmed = value.trim();
+  if (trimmed.length < 2) return false;
+  if (trimmed.startsWith('W/') || trimmed.startsWith('w/')) return false;
+  return trimmed.startsWith('"') && trimmed.endsWith('"');
+}
+
+/// Читает сильную версию для `If-Match` из заголовков ответа (спецификация
+/// 1.1):
+/// 1. Сначала `X-Edit-ETag` (не портится при сжатии ответа на прокси).
+/// 2. Запасной вариант на старом API — сильный `ETag` в кавычках.
+/// Слабый `W/...` считается отсутствующим (`null`).
+String? readStrongEditEtag(Map<String, String> headers) {
+  String? lookup(String name) {
+    final direct = headers[name];
+    if (direct != null) return direct;
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == name) return entry.value;
+    }
+    return null;
+  }
+
+  final editTag = lookup('x-edit-etag');
+  if (isStrongEditEtag(editTag)) return editTag!.trim();
+
+  final etag = lookup('etag');
+  if (isStrongEditEtag(etag)) return etag!.trim();
+
+  return null;
+}
+
 /// Состояние [current] из ответа 412 совпадает с основой [base] во всём,
 /// кроме `updated_at`.
 ///

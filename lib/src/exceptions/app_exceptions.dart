@@ -330,7 +330,11 @@ class StaleRevisionException extends ServerFailureException {
 
   /// `null` — не 412 или тело не того вида: такой ответ разбирается как
   /// обычный отказ.
-  static StaleRevisionException? fromResponse(int statusCode, String body) {
+  static StaleRevisionException? fromResponse(
+    int statusCode,
+    String body, {
+    Map<String, String>? headers,
+  }) {
     if (statusCode != 412) return null;
     try {
       final data = jsonDecode(body);
@@ -338,8 +342,46 @@ class StaleRevisionException extends ServerFailureException {
       final detail = data['detail'];
       if (detail is! Map || detail['code'] != code) return null;
       final current = detail['current'];
-      final etag = detail['current_etag'];
-      if (current is! Map || etag is! String || etag.isEmpty) return null;
+      final rawEtag = detail['current_etag'];
+      final bodyEtag = rawEtag is String ? rawEtag.trim() : '';
+      String? headerEtag;
+      if (headers != null) {
+        String? lookup(String name) {
+          final direct = headers[name];
+          if (direct != null) return direct;
+          for (final entry in headers.entries) {
+            if (entry.key.toLowerCase() == name) return entry.value;
+          }
+          return null;
+        }
+
+        bool strong(String? value) {
+          if (value == null) return false;
+          final t = value.trim();
+          return t.length >= 2 &&
+              !t.startsWith('W/') &&
+              !t.startsWith('w/') &&
+              t.startsWith('"') &&
+              t.endsWith('"');
+        }
+
+        final editTag = lookup('x-edit-etag');
+        if (strong(editTag)) {
+          headerEtag = editTag!.trim();
+        } else {
+          final etagHeader = lookup('etag');
+          if (strong(etagHeader)) headerEtag = etagHeader!.trim();
+        }
+      }
+      final bodyStrong = bodyEtag.length >= 2 &&
+          !bodyEtag.startsWith('W/') &&
+          !bodyEtag.startsWith('w/') &&
+          bodyEtag.startsWith('"') &&
+          bodyEtag.endsWith('"');
+      final etag = bodyStrong
+          ? bodyEtag
+          : (headerEtag ?? (bodyEtag.isNotEmpty ? bodyEtag : ''));
+      if (current is! Map || etag.isEmpty) return null;
       final message = detail['message'];
       return StaleRevisionException(
         message is String && message.trim().isNotEmpty ? message : code,

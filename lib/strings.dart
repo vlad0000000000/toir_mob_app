@@ -1578,6 +1578,16 @@ class TaskFilterStrings {
 
   /// Группа назначенных задач (`result_status == 'open'`).
   static const String assignedGroup = 'Назначенные задачи';
+
+  /// Раздел выбранных задач и переключение ветки в окне выбора задач по QR.
+  static const String selectedHeader = 'ВЫБРАНО';
+  static const String removeSelectedTooltip = 'Снять выбор';
+  static const String branchFilterLabel = 'Ветка';
+  static const String branchAllEquipment = 'Всё оборудование';
+  static const String branchEmptyTitle = 'В этой ветке нет задач';
+  static const String branchEmptyHint =
+      'Выберите другую ветку или вернитесь ко всему оборудованию.';
+  static const String nodeTasksHeader = 'ЗАДАЧИ УЗЛА';
 }
 
 /// Строки страничной карточки задачи и просмотра фото (макеты 4 и 5).
@@ -1796,6 +1806,16 @@ class AnnouncementStrings {
 
   static String visibleFrom(String date) => 'Показывается с $date';
   static String visibleUntil(String date) => 'Показывается до $date';
+
+  /// Персональное удаление обычного объявления (`kind == 'custom'`,
+  /// бэкенд `e44b56a`, спецификация 1.1).
+  static const String delete = 'Удалить';
+  static const String deleting = 'Удаление…';
+  static const String deleteHint = 'Объявление исчезнет только у вас';
+  static const String deleteQueuedOffline =
+      'Нет связи с сервером — объявление скрыто и удалится при появлении связи';
+  static const String deleteFailed =
+      'Не удалось удалить объявление. Попробуйте ещё раз.';
 }
 
 /// Компонент осмотра (бэкенд `c5d685d`): уточнение внутри цели задачи или

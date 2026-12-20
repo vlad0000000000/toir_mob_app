@@ -135,6 +135,12 @@ class ResultControls extends StatefulWidget {
   /// контроллера строки «Компонент» нет.
   final AnyController<EquipmentComponentItem>? componentController;
 
+  /// Активная ветка фильтра списка задач в модальном окне выбора по QR
+  /// (спецификация 1.1). Полностью отделена от [componentController]:
+  /// переключение ветки списка никогда не подставляет выбранную ветку в
+  /// `component_uuid` результата осмотра и не сбрасывает выбранные задачи.
+  final AnyController<EquipmentComponentItem>? branchFilterController;
+
   /// Вызывается перед открытием системной камеры, чтобы экран сохранил
   /// черновик формы на случай пересоздания Android Activity.
   final Future<void> Function(int slotIndex)? onBeforeCameraPick;
@@ -163,6 +169,7 @@ class ResultControls extends StatefulWidget {
     this.usageCommitter,
     this.allowProblem = true,
     this.componentController,
+    this.branchFilterController,
     this.onBeforeCameraPick,
     this.onAfterCameraPick,
     this.photoBytesPicker,
@@ -174,6 +181,35 @@ class ResultControls extends StatefulWidget {
 
 class _ResultControlsState extends State<ResultControls> {
   bool firstPaint = true;
+  EquipmentComponentItem? _localBranchFilter;
+  bool _branchFilterTouched = false;
+
+  EquipmentComponentItem? get _activeBranchFilter =>
+      widget.branchFilterController != null
+          ? widget.branchFilterController!.value
+          : _localBranchFilter;
+
+  void _setActiveBranchFilter(EquipmentComponentItem? branch) {
+    _branchFilterTouched = true;
+    if (widget.branchFilterController != null) {
+      widget.branchFilterController!.value = branch;
+    } else {
+      _localBranchFilter = branch;
+    }
+  }
+
+  void _openTasksModal() {
+    final initialBranch = _branchFilterTouched
+        ? _activeBranchFilter
+        : (_activeBranchFilter ?? widget.componentController?.value);
+    SelectTaskButton.showModal(
+      context,
+      widget.machine,
+      widget.equipmentDetailController,
+      initialBranch: initialBranch,
+      onBranchChanged: _setActiveBranchFilter,
+    );
+  }
 
   void _onValueChanged() => setState(() {});
 
@@ -382,6 +418,7 @@ class _ResultControlsState extends State<ResultControls> {
     loadState.dispose();
     if (choice == null || !mounted) return;
     controller.value = choice.component;
+    _setActiveBranchFilter(choice.component);
   }
 
   // ── Фактический расход ЗИП ────────────────────────────────────────────
@@ -643,8 +680,7 @@ class _ResultControlsState extends State<ResultControls> {
         // Между планированием и кадром экран могли закрыть — например
         // кнопкой «назад» сразу после скана.
         if (!mounted) return;
-        SelectTaskButton.showModal(
-            context, widget.machine, widget.equipmentDetailController);
+        _openTasksModal();
       });
     }
 
@@ -726,13 +762,7 @@ class _ResultControlsState extends State<ResultControls> {
                 value: taskValue,
                 valueColor: taskAccent,
                 enabled: _hasMachineTasks,
-                onTap: _hasMachineTasks
-                    ? () => SelectTaskButton.showModal(
-                          context,
-                          widget.machine,
-                          widget.equipmentDetailController,
-                        )
-                    : null,
+                onTap: _hasMachineTasks ? _openTasksModal : null,
                 lockedWhat: access.tasks ? null : AccessStrings.tasks,
               ),
               // Проблема без задачи — это прямой осмотр, право на него

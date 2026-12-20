@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:hive_ce/hive.dart';
+import '../../strings.dart';
 import '../../src/model/periodic_task_models.dart';
 import '../../src/model/responsible_user.dart';
 import '../../src/model/equipment_fault.dart';
@@ -90,6 +91,23 @@ class Task {
   /// — текущая цель экземпляра: до уточнения она и есть выданная.
   final String? issuedTargetComponentUuid;
 
+  /// Тип цели задачи при выдаче (`issued_target.kind`, спецификация 1.1):
+  /// `'equipment'`, `'block'`, `'node'` либо `null`, если снимка не было
+  /// (отличает явное назначение на всю машину от отсутствия сведений и
+  /// позволяет отличать блок от узла до загрузки дерева компонентов).
+  final String? issuedTargetKind;
+
+  /// Сегменты пути компонента на момент выдачи (`issued_target.path`,
+  /// спецификация 1.1): для `'equipment'` — пустой список, для компонента —
+  /// сегменты пути от корня до компонента, `null` — снимка не было.
+  final List<String>? issuedTargetPath;
+
+  /// UUID сегментов пути на момент выдачи (`issued_target.path_uuids`,
+  /// спецификация 1.1): для `'equipment'` — пустой список, для компонента —
+  /// цепочка UUID от корня до [issuedTargetComponentUuid], `null` — снимка
+  /// не было или старый снимок без `path_uuids`.
+  final List<String>? issuedTargetPathUuids;
+
   Task({
     required this.uuid,
     required this.resultStatus,
@@ -111,6 +129,9 @@ class Task {
     this.targetPathCodes,
     this.targetPathUuids,
     this.issuedTargetComponentUuid,
+    this.issuedTargetKind,
+    this.issuedTargetPath,
+    this.issuedTargetPathUuids,
   });
 
   /// Цель задачи из ответа сервера: снимок экземпляра важнее шаблона, как и
@@ -168,6 +189,98 @@ class Task {
     return template.pathUuids;
   }
 
+  /// [issuedTargetComponentUuid] строго из снимка выдачи экземпляра
+  /// (`issued_target ?? target`, без шаблона `periodic_task`).
+  static String? _issuedTargetComponentUuidOf(ComponentTarget? target) {
+    if (target == null) return null;
+    return target.isWholeEquipment ? '' : target.componentUuid!;
+  }
+
+  /// [issuedTargetKind] строго из снимка выдачи экземпляра.
+  static String? _issuedTargetKindOf(ComponentTarget? target) {
+    if (target == null) return null;
+    if (target.isWholeEquipment) return 'equipment';
+    if (target.kind == 'block' || target.kind == 'node') return target.kind;
+    return null;
+  }
+
+  /// [issuedTargetPath] строго из снимка выдачи экземпляра.
+  static List<String>? _issuedTargetPathOf(ComponentTarget? target) {
+    if (target == null) return null;
+    if (target.isWholeEquipment) return const [];
+    return target.path.isNotEmpty ? List.unmodifiable(target.path) : null;
+  }
+
+  /// [issuedTargetPathUuids] строго из снимка выдачи экземпляра.
+  static List<String>? _issuedTargetPathUuidsOf(ComponentTarget? target) {
+    if (target == null) return null;
+    if (target.isWholeEquipment) return const [];
+    return target.pathUuids.isNotEmpty ? target.pathUuids : null;
+  }
+
+  /// Явно назначена на всё оборудование при выдаче.
+  bool get isIssuedWholeEquipment =>
+      issuedTargetKind == 'equipment' ||
+      (issuedTargetKind == null && issuedTargetComponentUuid == '');
+
+  /// Привязка при выдаче неизвестна (старый снимок без `issued_target`/`target`
+  /// или кэш прошлой версии).
+  bool get isIssuedTargetUnknown =>
+      issuedTargetKind == null && issuedTargetComponentUuid == null;
+
+  /// Задача выдана на конкретный компонент (блок или узел).
+  bool get isIssuedComponent =>
+      issuedTargetComponentUuid != null &&
+      issuedTargetComponentUuid!.isNotEmpty;
+
+  /// Сегменты пути компонента на момент выдачи. Для записей кэша до появления
+  /// [issuedTargetPath] допускает [targetPathSegments] только если компонент
+  /// не менялся с момента выдачи (не было позднего уточнения результата).
+  List<String>? get effectiveIssuedTargetPath {
+    final stored = issuedTargetPath;
+    if (stored != null) {
+      final clean = [
+        for (final segment in stored)
+          if (segment.trim().isNotEmpty) segment.trim(),
+      ];
+      return clean;
+    }
+    if (isIssuedComponent &&
+        targetComponentUuid == issuedTargetComponentUuid &&
+        targetPathSegments != null &&
+        targetPathSegments!.isNotEmpty) {
+      return [
+        for (final segment in targetPathSegments!)
+          if (segment.trim().isNotEmpty) segment.trim(),
+      ];
+    }
+    return null;
+  }
+
+  /// Подпись пути задачи на момент выдачи (спецификация 1.1):
+  /// - компонент → `<Название машины> › Блок А › Насос` (если имя машины
+  ///   известно, иначе `Блок А › Насос`);
+  /// - явное назначение на всю машину → `Всё оборудование`;
+  /// - нет структурного снимка, но остался исторический `periodicTask.node` →
+  ///   показать как есть;
+  /// - сведений нет вовсе → `null`.
+  String? issuedTargetLabel({String? machineName}) {
+    if (isIssuedComponent) {
+      final segments = effectiveIssuedTargetPath;
+      if (segments == null || segments.isEmpty) return null;
+      final machine = (machineName ?? equipmentName)?.trim() ?? '';
+      final pathText = segments.join(kComponentPathSeparator);
+      return machine.isNotEmpty
+          ? '$machine$kComponentPathSeparator$pathText'
+          : pathText;
+    }
+    if (isIssuedWholeEquipment) {
+      return InspectionComponentStrings.wholeEquipment;
+    }
+    final legacyNode = periodicTask?.node?.trim() ?? '';
+    return legacyNode.isNotEmpty ? legacyNode : null;
+  }
+
   /// Подпись целевого узла/компонента для показа и поиска: приоритет у
   /// замороженного снимка осмотра ([targetPath]), при его отсутствии (`null`)
   /// — откат к шаблону (`periodicTask.target` / устаревший `periodicTask.node`).
@@ -207,6 +320,8 @@ class Task {
 
   factory Task.fromJson(Map<String, dynamic> json) {
     final target = ComponentTarget.fromJson(json['target']);
+    final issuedTarget =
+        ComponentTarget.fromJson(json['issued_target']) ?? target;
     return Task(
       comment: _parseComment(json['comment']),
       uuid: json['uuid'] as String,
@@ -263,9 +378,10 @@ class Task {
       // (`issued_target`, без него — `target`). Сервер (`set_inspection_component`)
       // к `periodic_task.target` не откатывается: у старых текстовых задач без
       // снимков экземпляра уточнение компонента запрещено (422).
-      issuedTargetComponentUuid: _targetComponentUuidOf(
-        ComponentTarget.fromJson(json['issued_target']) ?? target,
-      ),
+      issuedTargetComponentUuid: _issuedTargetComponentUuidOf(issuedTarget),
+      issuedTargetKind: _issuedTargetKindOf(issuedTarget),
+      issuedTargetPath: _issuedTargetPathOf(issuedTarget),
+      issuedTargetPathUuids: _issuedTargetPathUuidsOf(issuedTarget),
     );
   }
 
@@ -390,6 +506,27 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       issuedTargetComponentUuid = null;
     }
+    // Тип, путь и UUID пути на момент выдачи (`issued_target`, спецификация
+    // 1.1) — в самом конце, через независимые try/catch для совместимости с
+    // кэшем прошлых версий.
+    String? issuedTargetKind;
+    try {
+      issuedTargetKind = reader.read() as String?;
+    } catch (_) {
+      issuedTargetKind = null;
+    }
+    List<String>? issuedTargetPath;
+    try {
+      issuedTargetPath = (reader.read() as List?)?.cast<String>();
+    } catch (_) {
+      issuedTargetPath = null;
+    }
+    List<String>? issuedTargetPathUuids;
+    try {
+      issuedTargetPathUuids = (reader.read() as List?)?.cast<String>();
+    } catch (_) {
+      issuedTargetPathUuids = null;
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -411,6 +548,9 @@ class TaskAdapter extends TypeAdapter<Task> {
       targetPathCodes: targetPathCodes,
       targetPathUuids: targetPathUuids,
       issuedTargetComponentUuid: issuedTargetComponentUuid,
+      issuedTargetKind: issuedTargetKind,
+      issuedTargetPath: issuedTargetPath,
+      issuedTargetPathUuids: issuedTargetPathUuids,
     );
   }
 
@@ -451,5 +591,8 @@ class TaskAdapter extends TypeAdapter<Task> {
     writer.write(obj.targetPathCodes);
     writer.write(obj.targetPathUuids);
     writer.write(obj.issuedTargetComponentUuid);
+    writer.write(obj.issuedTargetKind);
+    writer.write(obj.issuedTargetPath);
+    writer.write(obj.issuedTargetPathUuids);
   }
 }

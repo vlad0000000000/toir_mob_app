@@ -623,15 +623,20 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final seq = ++_editBaseSeq;
     RepairEditBase? base;
     var failed = false;
+    var unsupported = false;
     try {
       base = await API().getRepairEditState(widget.repairUuid);
     } catch (error) {
       base = null;
-      failed = !isEditStateUnsupported(error);
+      unsupported = isEditStateUnsupported(error);
+      failed = !unsupported;
     }
     if (seq > _editBaseDoneSeq) _editBaseDoneSeq = seq;
     if (!mounted || seq != _editBaseSeq) return;
-    if (failed) {
+    // Если сервер поддерживает `edit-state` (200), но не отдал сильный ETag
+    // (например, прокси ослабил `ETag` в `W/...` без `X-Edit-ETag`), версию
+    // считаем неизвестной: защищённую запись без `If-Match` отправлять нельзя.
+    if (failed || (!unsupported && base == null)) {
       _editBase = (etag: unknownBaseEtag, state: '');
       _editBaseSpent = false;
       return;
@@ -2773,10 +2778,21 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         ),
       );
     }
+    // Конфликт 412 без полученного снимка/сильного ETag: не запираем в тупик
+    // через `isFinal` — оставляем кнопку «Повторить отправку», чтобы перечитать
+    // актуальный `edit-state` и показать отличия либо отправить правку.
+    final isIncompleteServerConflict = update != null &&
+        rejected &&
+        update.kind == RepairConflictKind.changedOnServer &&
+        !_isChangedOnServer(update, rejected);
     // Окончательный отказ повторять бессмысленно: сервер ответит тем же.
     // Пока связи нет, отказа ещё не было — «повторить» значит «отправить
     // сейчас», не дожидаясь очередного прохода очереди.
-    if (rejected && _conflictKind(draft, update).isFinal) return null;
+    if (rejected &&
+        !isIncompleteServerConflict &&
+        _conflictKind(draft, update).isFinal) {
+      return null;
+    }
     return ElevatedButton.icon(
       onPressed: busy ? null : () => _retryUnsent(draft, update),
       icon: _isUnsentRetrying
@@ -2918,7 +2934,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         ),
         const SizedBox(height: AppConstants.spacingSM),
       ],
-      if (_isChangedOnServer(update, rejected)) ...[
+      if (_isChangedOnServer(update, rejected) ||
+          (update != null &&
+              rejected &&
+              update.kind == RepairConflictKind.changedOnServer)) ...[
         SizedBox(
           width: double.infinity,
           height: AppConstants.buttonHeight,

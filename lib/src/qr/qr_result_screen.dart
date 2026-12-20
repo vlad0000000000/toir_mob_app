@@ -83,6 +83,10 @@ class _QRResultScreenState extends State<QRResultScreen>
   /// Компонент осмотра на весь пакет (бэкенд `c5d685d`). `null` — всё
   /// оборудование или цель задачи без уточнения.
   final componentController = AnyController<EquipmentComponentItem>();
+
+  /// Фильтр ветки списка задач в модальном выборе по QR (спецификация 1.1).
+  /// Отделён от [componentController]: смена ветки не меняет место результата.
+  final branchFilterController = AnyController<EquipmentComponentItem>();
   final equipmentController = EquipmentDetailController();
   final usageController = AnyController<List<UsageUpdate>>();
   final usageCommitter = UsageDraftCommitter();
@@ -974,6 +978,7 @@ class _QRResultScreenState extends State<QRResultScreen>
               priorityController: priorityController,
               problemController: problemController,
               componentController: componentController,
+              branchFilterController: branchFilterController,
               equipmentDetailController: equipmentController,
               usageController: usageController,
               consumptionController: consumptionController,
@@ -1679,6 +1684,7 @@ class _QRResultScreenState extends State<QRResultScreen>
     imageData3Controller.dispose();
     equipmentController.dispose();
     consumptionController.dispose();
+    branchFilterController.dispose();
     super.dispose();
   }
 }

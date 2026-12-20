@@ -1491,6 +1491,62 @@ extension DataProviderOutbox on DataProvider {
           await pendingRepairUpdateBox.put(updateKeyOf(current), current);
           if (switched()) continue;
         }
+        // Старая запись очереди (до `e44b56a`) могла сохранить слабый тег
+        // `W/...` из заголовка `ETag` после gzip-прокси. Снимать `W/` или
+        // отправлять слабый тег в `If-Match` нельзя: перечитываем актуальный
+        // `edit-state`. Если видимые поля не менялись — тихо обновляем тег на
+        // сильный с сохранением исходного ключа повтора; если изменились (или
+        // сильного тега нет) — переводим в конфликт и сохраняем черновик.
+        if (current.baseEtag != null &&
+            current.baseEtag != unknownBaseEtag &&
+            !isStrongEditEtag(current.baseEtag)) {
+          final freshBase = await api.getRepairEditState(current.repairUuid);
+          if (switched() || !_isQueued(current)) continue;
+          Map<String, dynamic>? freshMap;
+          if (freshBase != null) {
+            try {
+              final decoded = jsonDecode(freshBase.state);
+              if (decoded is Map) {
+                freshMap = Map<String, dynamic>.from(decoded);
+              }
+            } catch (_) {
+              freshMap = null;
+            }
+          }
+          if (freshBase != null &&
+              isStrongEditEtag(freshBase.etag) &&
+              freshMap != null &&
+              isSameRepairEditState(current.baseState, freshMap)) {
+            current = current.withBase(
+              etag: freshBase.etag,
+              state: freshBase.state,
+            );
+            await pendingRepairUpdateBox.put(updateKeyOf(current), current);
+            if (switched() || !_isQueued(current)) continue;
+          } else {
+            final server = await _fetchRepairQuietly(current.repairUuid);
+            if (switched() || !_isQueued(current)) continue;
+            if (_isDeliveredUpdate(current, server)) {
+              await _dropSentUpdate(current, result: server);
+              sent++;
+              continue;
+            }
+            final status = freshMap?['status'];
+            await _markQueuedEdit(
+              current,
+              (stored) => stored.markRejected(
+                reason: RepairCardStrings.changedOnServerReason,
+                serverStatus: status is String ? status : server?.status,
+                conflictKind: RepairConflictKind.changedOnServer.code,
+                serverEtag: freshBase != null && isStrongEditEtag(freshBase.etag)
+                    ? freshBase.etag
+                    : null,
+                serverState: freshBase?.state,
+              ),
+            );
+            continue;
+          }
+        }
         // Последняя сверка — непосредственно перед запросом, без `await`
         // между ней и отправкой: запись ключа выше тоже ожидание, и за него
         // могли сохранить форму или добавить снимок. Сверяется запись
@@ -1529,16 +1585,48 @@ extension DataProviderOutbox on DataProvider {
         }
         if (isRetryableRepairError(e)) continue;
         // Ремонт изменили после того, как обходчик открыл карточку (412 на
-        // `If-Match`, бэкенд `d22727e`).
+        // `If-Match`, бэкенд `d22727e` / `e44b56a`).
         if (e is StaleRevisionException) {
           if (!_isQueued(current)) continue;
-          final state = jsonEncode(e.current);
+          var resolvedCurrent = e.current;
+          var resolvedState = jsonEncode(e.current);
+          String? resolvedEtag =
+              isStrongEditEtag(e.currentEtag) ? e.currentEtag : null;
+          if (resolvedEtag == null) {
+            RepairEditBase? fresh;
+            try {
+              fresh = await api.getRepairEditState(current.repairUuid);
+            } catch (err) {
+              if (switched()) continue;
+              if (isRetryableRepairError(err)) continue;
+              fresh = null;
+            }
+            if (switched() || !_isQueued(current)) continue;
+            if (fresh != null && isStrongEditEtag(fresh.etag)) {
+              Map<String, dynamic>? freshMap;
+              try {
+                final decoded = jsonDecode(fresh.state);
+                if (decoded is Map) {
+                  freshMap = Map<String, dynamic>.from(decoded);
+                }
+              } catch (_) {}
+              if (freshMap != null) {
+                // Берём пару (etag, state) атомарно из одного ответа, чтобы
+                // не показать старый снимок поверх более нового ETag.
+                resolvedEtag = fresh.etag;
+                resolvedState = fresh.state;
+                resolvedCurrent = freshMap;
+              }
+            }
+          }
           // Сдвинулось только время изменения (например, от снимков этой же
-          // правки) — видимого нечего показывать, уходим на новый ETag.
-          if (isSameRepairEditState(current.baseState, e.current)) {
+          // правки) — видимого нечего показывать, уходим на новый сильный ETag.
+          if (resolvedEtag != null &&
+              isSameRepairEditState(current.baseState, resolvedCurrent)) {
             await _markQueuedEdit(
               current,
-              (stored) => stored.rebased(etag: e.currentEtag, state: state),
+              (stored) =>
+                  stored.rebased(etag: resolvedEtag!, state: resolvedState),
             );
             continue;
           }
@@ -1553,20 +1641,66 @@ extension DataProviderOutbox on DataProvider {
             sent++;
             continue;
           }
-          final status = e.current['status'];
+          final status = resolvedCurrent['status'];
           await _markQueuedEdit(
             current,
             (stored) => stored.markRejected(
               reason: RepairCardStrings.changedOnServerReason,
               serverStatus: status is String ? status : server?.status,
               conflictKind: RepairConflictKind.changedOnServer.code,
-              serverEtag: e.currentEtag,
-              serverState: state,
+              serverEtag: resolvedEtag,
+              serverState: resolvedState,
             ),
           );
           _outboxLog.severe(
               'правка ремонта ${current.repairUuid} отклонена: ремонт '
               'изменили на сервере');
+          continue;
+        }
+        // 412 `stale_revision` без снимка `detail.current` (спецификация 1.1):
+        // перечитываем карточку и актуальное состояние, сохраняя черновик.
+        if (e is ServerFailureException &&
+            e.statusCode == 412 &&
+            e.errorCode == StaleRevisionException.code) {
+          if (!_isQueued(current)) continue;
+          RepairEditBase? fresh;
+          try {
+            fresh = await api.getRepairEditState(current.repairUuid);
+          } catch (err) {
+            if (switched()) continue;
+            if (isRetryableRepairError(err)) continue;
+            fresh = null;
+          }
+          if (switched() || !_isQueued(current)) continue;
+          final server = await _fetchRepairQuietly(current.repairUuid);
+          if (switched() || !_isQueued(current)) continue;
+          if (_isDeliveredUpdate(current, server)) {
+            await _dropSentUpdate(current, result: server);
+            sent++;
+            continue;
+          }
+          String? status = server?.status;
+          if (fresh != null) {
+            try {
+              final decoded = jsonDecode(fresh.state);
+              if (decoded is Map && decoded['status'] is String) {
+                status = decoded['status'] as String;
+              }
+            } catch (_) {}
+          }
+          await _markQueuedEdit(
+            current,
+            (stored) => stored.markRejected(
+              reason: RepairCardStrings.changedOnServerReason,
+              serverStatus: status,
+              conflictKind: RepairConflictKind.changedOnServer.code,
+              serverEtag:
+                  fresh != null && isStrongEditEtag(fresh.etag)
+                      ? fresh.etag
+                      : null,
+              serverState: fresh?.state,
+            ),
+          );
           continue;
         }
         // Ремонт ушёл из «Открыт» — 409 `repair_not_open` со статусом
@@ -1974,16 +2108,57 @@ extension DataProviderOutbox on DataProvider {
 
   /// «Отправить мою правку» после 412 ([RepairConflictKind.changedOnServer]):
   /// обходчик видел, что на сервере сейчас, и отправляет свою правку поверх —
-  /// с ETag этого состояния. Изменят ремонт ещё раз — снова 412.
+  /// с сильным ETag этого состояния. Изменят ремонт ещё раз — снова 412.
   Future<void> resendRepairUpdateOverServer(String repairUuid) async {
     final update = pendingUpdateFor(repairUuid);
-    final etag = update?.serverEtag;
-    final state = update?.serverState;
-    if (update == null || etag == null || state == null) return;
+    if (update == null) return;
+    final session = _accessSession;
+    final generation = cacheGeneration;
+    final key = updateKeyOf(update);
+    var etag = update.serverEtag;
+    var state = update.serverState;
     API.retryConnectionNow();
+    // Если в старом конфликте остался слабый `W/...` или тег не пришёл с 412,
+    // перечитываем сильный `X-Edit-ETag`: при совпадении снимка отправляем,
+    // иначе обновляем конфликт для повторного подтверждения обходчика.
+    if (etag == null || !isStrongEditEtag(etag) || state == null) {
+      final fresh = await api.getRepairEditState(repairUuid);
+      if (session != _accessSession || isStaleCacheGeneration(generation)) {
+        return;
+      }
+      final latest = pendingRepairUpdateBox.get(key);
+      if (latest == null) return;
+      if (fresh == null || !isStrongEditEtag(fresh.etag)) return;
+      Map<String, dynamic>? freshMap;
+      try {
+        final decoded = jsonDecode(fresh.state);
+        if (decoded is Map) freshMap = Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+      final seenMatches = state != null &&
+          freshMap != null &&
+          isSameRepairEditState(state, freshMap);
+      if (!seenMatches) {
+        final status = freshMap?['status'];
+        await pendingRepairUpdateBox.put(
+          key,
+          latest.markRejected(
+            reason: RepairCardStrings.changedOnServerReason,
+            serverStatus: status is String ? status : latest.serverStatus,
+            conflictKind: RepairConflictKind.changedOnServer.code,
+            serverEtag: fresh.etag,
+            serverState: fresh.state,
+          ),
+        );
+        return;
+      }
+      etag = fresh.etag;
+      state = fresh.state;
+    }
+    final latest = pendingRepairUpdateBox.get(key);
+    if (latest == null) return;
     await pendingRepairUpdateBox.put(
-      updateKeyOf(update),
-      update.rebased(etag: etag, state: state),
+      key,
+      latest.rebased(etag: etag, state: state),
     );
     await syncPendingRepairUpdatesFresh();
   }

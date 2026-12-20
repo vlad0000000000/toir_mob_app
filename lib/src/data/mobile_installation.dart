@@ -115,6 +115,19 @@ String announcementReadsKey(String userUuid, String server) =>
     'announcement_reads@'
     '${GlobalState.digest(normalizeServerAddress(server))}:$userUuid';
 
+/// Ключ очереди недошедших удалений сервисных объявлений (спецификация 1.1):
+/// хранится отдельно от отметок о прочтении ([announcementReadsKey]) с
+/// привязкой к серверу, компании и учётной записи, чтобы после перезапуска
+/// исключить повторы от другого пользователя.
+String announcementDeletesKey(
+  String userUuid,
+  String server, {
+  String companyScope = '',
+}) =>
+    'announcement_deletes@'
+    '${GlobalState.digest(normalizeServerAddress(server))}:'
+    '${GlobalState.digest(companyScope)}:$userUuid';
+
 /// Сохранённый статус поддержки вместе с отпечатком сборки, к которой он
 /// относится ([MobileBuild.signature]).
 String encodeStoredSupportStatus(

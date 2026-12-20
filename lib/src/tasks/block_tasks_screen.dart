@@ -287,6 +287,8 @@ class BlockTasksBody extends StatelessWidget {
   final bool selectable;
   final bool Function(Task task)? isTaskSelected;
   final ValueChanged<Task>? onSelectTask;
+  final String? Function(Task task)? targetPathLabelOf;
+  final Widget? header;
   final Widget? footer;
 
   const BlockTasksBody({
@@ -297,6 +299,8 @@ class BlockTasksBody extends StatelessWidget {
     this.selectable = false,
     this.isTaskSelected,
     this.onSelectTask,
+    this.targetPathLabelOf,
+    this.header,
     this.footer,
   });
 
@@ -305,6 +309,7 @@ class BlockTasksBody extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
+        if (header != null) header!,
         if (block.checklists.isNotEmpty) ...[
           const TaskSectionLabel(
             TaskFilterStrings.wholeBlockHeader,
@@ -322,6 +327,7 @@ class BlockTasksBody extends StatelessWidget {
               selectable: selectable,
               isTaskSelected: isTaskSelected,
               onSelectTask: onSelectTask,
+              targetPathLabelOf: targetPathLabelOf,
               margin: EdgeInsets.fromLTRB(16, i == 0 ? 0 : 10, 16, 0),
             ),
         ],
@@ -335,6 +341,7 @@ class BlockTasksBody extends StatelessWidget {
               selectable: selectable,
               isTaskSelected: isTaskSelected,
               onSelectTask: onSelectTask,
+              targetPathLabelOf: targetPathLabelOf,
               margin: EdgeInsets.fromLTRB(16, i == 0 ? 0 : 10, 16, 0),
             ),
         ],

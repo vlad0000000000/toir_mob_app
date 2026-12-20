@@ -52,6 +52,30 @@ extension AnnouncementsApi on API {
     _throwServerError(response, 'Не удалось отметить объявление прочитанным');
   }
 
+  /// Персонально скрывает (удаляет) доставленное обычное объявление
+  /// (`kind == 'custom'`, включая важные) для текущей учётной записи
+  /// (бэкенд `e44b56a`). `204` — успех без разбора тела (повторное удаление
+  /// также отдаёт `204`). Для `release` сервер возвращает `404`.
+  Future<void> deleteAnnouncement(
+    String installationId,
+    String announcementUuid,
+  ) async {
+    _guardOffline();
+    if (API.jwtToken == null) {
+      throw Exception('Not authenticated');
+    }
+    final response = await _client
+        .delete(
+          Uri.parse(
+            '${API.baseUrl}/v1/system/announcements/$announcementUuid',
+          ).replace(queryParameters: {'surface': 'mobile'}),
+          headers: _announcementHeaders(installationId),
+        )
+        .timeout(API._readTimeout);
+    if (response.statusCode == 204) return;
+    _throwServerError(response, 'Не удалось удалить объявление');
+  }
+
   Map<String, dynamic> _jsonObject(http.Response response) {
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     final data = jsonDecode(utf8Decoder.convert(response.bodyBytes));

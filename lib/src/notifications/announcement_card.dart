@@ -273,92 +273,185 @@ Future<void> showAnnouncementDetail(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (ctx) => ValueListenableBuilder<List<Announcement>>(
-      valueListenable: AnnouncementsService.instance.current,
-      builder: (ctx, items, _) {
-        Announcement a = initial;
-        for (final item in items) {
-          if (item.uuid == initial.uuid) {
-            a = item;
-            break;
-          }
-        }
-        final uri = a.safeUpdateUri;
-        final from = a.visibleFrom;
-        final until = a.visibleUntil;
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.of(ctx).size.height * 0.85,
-            ),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(
-                AppConstants.spacingMD,
-                0,
-                AppConstants.spacingMD,
-                AppConstants.spacingMD,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    AnnouncementStrings.typeLabel(a.isRelease).toUpperCase(),
-                    style: tt.labelSmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                      letterSpacing: 0.8,
-                    ),
+    builder: (ctx) {
+      var isDeleting = false;
+      return StatefulBuilder(
+        builder: (ctx, setModalState) => ValueListenableBuilder<List<Announcement>>(
+          valueListenable: AnnouncementsService.instance.current,
+          builder: (ctx, items, _) {
+            Announcement a = initial;
+            for (final item in items) {
+              if (item.uuid == initial.uuid) {
+                a = item;
+                break;
+              }
+            }
+            final uri = a.safeUpdateUri;
+            final from = a.visibleFrom;
+            final until = a.visibleUntil;
+
+            Future<void> handleDelete() async {
+              if (isDeleting) return;
+              setModalState(() => isDeleting = true);
+              final messenger = ScaffoldMessenger.maybeOf(context);
+              AnnouncementDeleteResult? result;
+              var threw = false;
+              try {
+                result = await AnnouncementsService.instance
+                    .deleteAnnouncement(a.uuid);
+              } catch (_) {
+                threw = true;
+              } finally {
+                if (ctx.mounted &&
+                    (threw ||
+                        result == AnnouncementDeleteResult.failed ||
+                        result == AnnouncementDeleteResult.ignored)) {
+                  setModalState(() => isDeleting = false);
+                }
+              }
+              if (threw || result == AnnouncementDeleteResult.failed) {
+                messenger?.showSnackBar(
+                  const SnackBar(
+                    content: Text(AnnouncementStrings.deleteFailed),
+                    behavior: SnackBarBehavior.floating,
                   ),
-                  const SizedBox(height: AppConstants.spacingSM),
-                  Text(
-                    a.title.isEmpty ? '—' : a.title,
-                    style:
-                        tt.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
+                );
+                return;
+              }
+              if (result == AnnouncementDeleteResult.ignored) return;
+              if (!ctx.mounted) return;
+              Navigator.of(ctx).pop();
+              if (result == AnnouncementDeleteResult.queuedOffline) {
+                messenger?.showSnackBar(
+                  const SnackBar(
+                    content: Text(AnnouncementStrings.deleteQueuedOffline),
+                    behavior: SnackBarBehavior.floating,
                   ),
-                  if (a.body.isNotEmpty) ...[
-                    const SizedBox(height: AppConstants.spacingMD),
-                    Text(a.body, style: tt.bodyMedium),
-                  ],
-                  const SizedBox(height: AppConstants.spacingMD),
-                  _AnnouncementPills(
-                    announcement: a,
-                    leadingPills: [
-                      _Pill(
-                        label: a.isRead ? 'Просмотрена' : 'Новая',
-                        color: a.isRead ? cs.info : cs.primary,
+                );
+              } else if (result == AnnouncementDeleteResult.accessChanged) {
+                messenger?.showSnackBar(
+                  const SnackBar(
+                    content: Text(AnnouncementStrings.deleteFailed),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
+              }
+            }
+
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.85,
+                ),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(
+                    AppConstants.spacingMD,
+                    0,
+                    AppConstants.spacingMD,
+                    AppConstants.spacingMD,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        AnnouncementStrings.typeLabel(a.isRelease).toUpperCase(),
+                        style: tt.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          letterSpacing: 0.8,
+                        ),
                       ),
+                      const SizedBox(height: AppConstants.spacingSM),
+                      Text(
+                        a.title.isEmpty ? '—' : a.title,
+                        style: tt.headlineSmall
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      if (a.body.isNotEmpty) ...[
+                        const SizedBox(height: AppConstants.spacingMD),
+                        Text(a.body, style: tt.bodyMedium),
+                      ],
+                      const SizedBox(height: AppConstants.spacingMD),
+                      _AnnouncementPills(
+                        announcement: a,
+                        leadingPills: [
+                          _Pill(
+                            label: a.isRead ? 'Просмотрена' : 'Новая',
+                            color: a.isRead ? cs.info : cs.primary,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: AppConstants.spacingMD),
+                      if (from != null)
+                        metaRow(
+                          Icons.event_available_rounded,
+                          AnnouncementStrings.visibleFrom(_formatDate(from)),
+                        ),
+                      if (until != null)
+                        metaRow(
+                          Icons.schedule_rounded,
+                          AnnouncementStrings.visibleUntil(_formatDate(until)),
+                        ),
+                      if (a.isRelease && uri != null) ...[
+                        const SizedBox(height: AppConstants.spacingLG),
+                        SizedBox(
+                          width: double.infinity,
+                          height: AppConstants.buttonHeight,
+                          child: ElevatedButton.icon(
+                            onPressed: () => openStoreLink(ctx, uri),
+                            icon: const Icon(Icons.arrow_circle_up_rounded,
+                                size: 20),
+                            label: const Text(MobileSupportStrings.update),
+                          ),
+                        ),
+                      ],
+                      if (!a.isRelease) ...[
+                        const SizedBox(height: AppConstants.spacingLG),
+                        SizedBox(
+                          width: double.infinity,
+                          height: AppConstants.buttonHeight,
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: cs.error,
+                              side: BorderSide(
+                                color: cs.error.withValues(alpha: 0.55),
+                              ),
+                            ),
+                            onPressed: isDeleting ? null : handleDelete,
+                            icon: isDeleting
+                                ? SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: cs.error,
+                                    ),
+                                  )
+                                : const Icon(Icons.delete_outline_rounded,
+                                    size: 20),
+                            label: Text(
+                              isDeleting
+                                  ? AnnouncementStrings.deleting
+                                  : AnnouncementStrings.delete,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          AnnouncementStrings.deleteHint,
+                          style: tt.bodySmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
-                  const SizedBox(height: AppConstants.spacingMD),
-                  if (from != null)
-                    metaRow(
-                      Icons.event_available_rounded,
-                      AnnouncementStrings.visibleFrom(_formatDate(from)),
-                    ),
-                  if (until != null)
-                    metaRow(
-                      Icons.schedule_rounded,
-                      AnnouncementStrings.visibleUntil(_formatDate(until)),
-                    ),
-                  if (a.isRelease && uri != null) ...[
-                    const SizedBox(height: AppConstants.spacingLG),
-                    SizedBox(
-                      width: double.infinity,
-                      height: AppConstants.buttonHeight,
-                      child: ElevatedButton.icon(
-                        onPressed: () => openStoreLink(ctx, uri),
-                        icon: const Icon(Icons.arrow_circle_up_rounded,
-                            size: 20),
-                        label: const Text(MobileSupportStrings.update),
-                      ),
-                    ),
-                  ],
-                ],
+                ),
               ),
-            ),
-          ),
-        );
-      },
-    ),
+            );
+          },
+        ),
+      );
+    },
   );
 }

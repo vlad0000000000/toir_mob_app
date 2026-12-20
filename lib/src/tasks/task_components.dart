@@ -464,6 +464,7 @@ class TaskPeriodAccordionCard extends StatelessWidget {
   final bool selectable;
   final bool Function(Task task)? isTaskSelected;
   final ValueChanged<Task>? onSelectTask;
+  final String? Function(Task task)? targetPathLabelOf;
   final EdgeInsetsGeometry? margin;
 
   const TaskPeriodAccordionCard({
@@ -475,6 +476,7 @@ class TaskPeriodAccordionCard extends StatelessWidget {
     this.selectable = false,
     this.isTaskSelected,
     this.onSelectTask,
+    this.targetPathLabelOf,
     this.margin,
   });
 
@@ -571,6 +573,8 @@ class TaskPeriodAccordionCard extends StatelessWidget {
                         onSelect: onSelectTask == null
                             ? null
                             : () => onSelectTask!(checklist.tasks[i]),
+                        targetPathLabel:
+                            targetPathLabelOf?.call(checklist.tasks[i]),
                       ),
                     ],
                   ],
@@ -592,6 +596,10 @@ class TaskRowItem extends StatelessWidget {
   final bool selected;
   final VoidCallback? onSelect;
 
+  /// Необязательная подпись пути назначения на момент выдачи (спецификация
+  /// 1.1) — показывается в модальном выборе задач по QR-коду.
+  final String? targetPathLabel;
+
   const TaskRowItem({
     super.key,
     required this.task,
@@ -599,6 +607,7 @@ class TaskRowItem extends StatelessWidget {
     this.selectable = false,
     this.selected = false,
     this.onSelect,
+    this.targetPathLabel,
   });
 
   void _openCard(BuildContext context) {
@@ -665,6 +674,20 @@ class TaskRowItem extends StatelessWidget {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
+                    if (targetPathLabel != null &&
+                        targetPathLabel!.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        targetPathLabel!,
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          fontSize: 12,
+                          height: 1.25,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                     if (scopeLabel != null) ...[
                       const SizedBox(height: 2),
                       Text(
@@ -726,6 +749,7 @@ class TaskNodeAccordionCard extends StatelessWidget {
   final bool selectable;
   final bool Function(Task task)? isTaskSelected;
   final ValueChanged<Task>? onSelectTask;
+  final String? Function(Task task)? targetPathLabelOf;
   final EdgeInsetsGeometry? margin;
 
   /// Заменить круглую иконку узла на квадратную иконку блока (используется
@@ -740,6 +764,7 @@ class TaskNodeAccordionCard extends StatelessWidget {
     this.selectable = false,
     this.isTaskSelected,
     this.onSelectTask,
+    this.targetPathLabelOf,
     this.margin,
     this.asBlock = false,
   });
@@ -865,6 +890,7 @@ class TaskNodeAccordionCard extends StatelessWidget {
                           selectable: selectable,
                           isTaskSelected: isTaskSelected,
                           onSelectTask: onSelectTask,
+                          targetPathLabelOf: targetPathLabelOf,
                           margin: EdgeInsets.only(
                             top: i == 0 ? 4 : 6,
                             bottom: i == node.checklists.length - 1 ? 4 : 0,
@@ -887,6 +913,7 @@ class TaskNodeAccordionCard extends StatelessWidget {
                           selectable: selectable,
                           isTaskSelected: isTaskSelected,
                           onSelectTask: onSelectTask,
+                          targetPathLabelOf: targetPathLabelOf,
                         ),
                       ],
                     ],
@@ -911,6 +938,7 @@ class _SubnodeTreeSection extends StatelessWidget {
   final bool selectable;
   final bool Function(Task task)? isTaskSelected;
   final ValueChanged<Task>? onSelectTask;
+  final String? Function(Task task)? targetPathLabelOf;
 
   const _SubnodeTreeSection({
     required this.section,
@@ -919,6 +947,7 @@ class _SubnodeTreeSection extends StatelessWidget {
     required this.selectable,
     this.isTaskSelected,
     this.onSelectTask,
+    this.targetPathLabelOf,
   });
 
   @override
@@ -1014,6 +1043,7 @@ class _SubnodeTreeSection extends StatelessWidget {
                     selectable: selectable,
                     isTaskSelected: isTaskSelected,
                     onSelectTask: onSelectTask,
+                    targetPathLabelOf: targetPathLabelOf,
                     margin: EdgeInsets.only(
                       top: i == 0 ? 2 : 6,
                       bottom: i == section.checklists.length - 1 ? 2 : 0,

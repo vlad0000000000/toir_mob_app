@@ -459,6 +459,7 @@ Never _throwServerError(http.Response response, String fallback) {
   final stale = StaleRevisionException.fromResponse(
     response.statusCode,
     const Utf8Decoder(allowMalformed: true).convert(response.bodyBytes),
+    headers: response.headers,
   );
   if (stale != null) throw stale;
   // Отказ по модели доступа — с машинным кодом: «нет права» поправимо, «уже

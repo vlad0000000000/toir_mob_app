@@ -104,6 +104,53 @@ TaskComponentKey? taskComponentOf(Task task) {
   );
 }
 
+/// Компонент задачи для модального выбора по QR-коду строго по снимку выдачи
+/// (`issued_target`, спецификация 1.1):
+/// - задача, выданная на всё оборудование (в т.ч. уточнённая при доработке),
+///   всегда остаётся в общем списке машины (`null`);
+/// - задача с неизвестной привязкой (`issued_target == null` и без структурного
+///   `targetComponentUuid`), даже при наличии исторического `periodicTask.node`,
+///   остаётся в общем списке машины (`null`) — ветка не угадывается по тексту;
+/// - задача на компонент раскладывается строго по `issuedTarget*` без отката к
+///   актуальному шаблону `periodic_task` и без подмены на позднее уточнение.
+TaskComponentKey? issuedTaskComponentOf(Task task) {
+  if (task.isIssuedWholeEquipment) return null;
+  if (task.isIssuedComponent) {
+    final uuid = task.issuedTargetComponentUuid!;
+    final segments = task.effectiveIssuedTargetPath ?? const <String>[];
+    final codes = task.targetComponentUuid == uuid
+        ? (task.targetPathCodes ?? const <String?>[])
+        : const <String?>[];
+    if (segments.isNotEmpty) {
+      final chain = task.issuedTargetPathUuids ?? const <String>[];
+      return TaskComponentKey(
+        _pathKeyOf(segments),
+        segments.join(kComponentPathSeparator),
+        segments: segments,
+        codes: codes,
+        uuid: uuid,
+        pathUuids: chain.length == segments.length ? chain : const [],
+      );
+    }
+    return TaskComponentKey(
+      'uuid:$uuid',
+      '',
+      segments: const [''],
+      codes: codes,
+      uuid: uuid,
+    );
+  }
+  // Привязка выдачи неизвестна: для записей старого кэша (до появления
+  // `issuedTargetComponentUuid`), у которых уже есть структурный UUID цели,
+  // сохраняем прежнюю раскладку; текстовые `node` без UUID оставляем в общем
+  // списке машины.
+  final legacyUuid = task.targetComponentUuid;
+  if (legacyUuid != null && legacyUuid.isNotEmpty) {
+    return taskComponentOf(task);
+  }
+  return null;
+}
+
 /// Узел дерева компонентов в раскладке задач оборудования.
 ///
 /// Может содержать задачи, привязанные непосредственно к этому компоненту
@@ -212,6 +259,7 @@ TaskLayout buildTaskLayout(
   required String Function(Task task) groupNameOf,
   required int Function(String a, String b) compareGroups,
   required int Function(Task a, Task b) compareTasks,
+  TaskComponentKey? Function(Task task) componentOf = taskComponentOf,
 }) {
   final top = <String, List<Task>>{};
   final roots = <String, _MutableComponentNode>{};
@@ -226,7 +274,7 @@ TaskLayout buildTaskLayout(
   final uuidsAt = <String, Set<String>>{};
   for (final task in tasks) {
     if (groupNameOf(task).isEmpty) continue;
-    final component = taskComponentOf(task);
+    final component = componentOf(task);
     if (component == null || component.label.isEmpty) continue;
     final chain = component.pathUuids;
     for (var i = 0; i < component.segments.length; i++) {
@@ -243,7 +291,7 @@ TaskLayout buildTaskLayout(
   for (final task in tasks) {
     final group = groupNameOf(task);
     if (group.isEmpty) continue;
-    final component = taskComponentOf(task);
+    final component = componentOf(task);
     if (component == null) {
       (top[group] ??= []).add(task);
       continue;

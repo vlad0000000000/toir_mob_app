@@ -597,6 +597,7 @@ extension RepairApi on API {
     String body, {
     String? idempotencyKey,
     String? ifMatch,
+    void Function(String etag)? onEtag,
   }) async {
     _guardOffline();
     if (API.jwtToken == null) {
@@ -618,6 +619,8 @@ extension RepairApi on API {
         .timeout(API._readTimeout);
 
     if (response.statusCode == 200 || response.statusCode == 201) {
+      final nextEtag = readStrongEditEtag(response.headers);
+      if (nextEtag != null) onEtag?.call(nextEtag);
       const utf8Decoder = Utf8Decoder(allowMalformed: true);
       final decodedBytes = utf8Decoder.convert(response.bodyBytes);
       final Map<String, dynamic> data = jsonDecode(decodedBytes);
@@ -648,8 +651,8 @@ extension RepairApi on API {
       },
     ).timeout(API._readTimeout);
     if (response.statusCode == 200) {
-      final etag = response.headers['etag'];
-      if (etag == null || etag.isEmpty) return null;
+      final etag = readStrongEditEtag(response.headers);
+      if (etag == null) return null;
       const utf8Decoder = Utf8Decoder(allowMalformed: true);
       return (etag: etag, state: utf8Decoder.convert(response.bodyBytes));
     }

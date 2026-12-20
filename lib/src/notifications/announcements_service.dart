@@ -4,11 +4,36 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../../global_state.dart';
+import '../data/data_provider.dart';
 import '../data/mobile_installation.dart';
 import '../exceptions/app_exceptions.dart';
 import '../http/api.dart';
 import '../model/announcement.dart';
 import '../utils/offline_error.dart';
+
+/// Итог персонального удаления сервисного объявления
+/// ([AnnouncementsService.deleteAnnouncement]).
+enum AnnouncementDeleteResult {
+  /// Сервер подтвердил скрытие (`204`).
+  deleted,
+
+  /// Нет связи или временный сбой — карточка скрыта локально и поставлена в
+  /// отдельную оффлайн-очередь удалений.
+  queuedOffline,
+
+  /// Сервер ответил `404` — объявления уже нет, лента отправлена на перечитку.
+  notFound,
+
+  /// Сервер ответил `403` или `409 access_changed` — запущена перепроверка
+  /// доступа и обновление ленты.
+  accessChanged,
+
+  /// Невременный отказ сервера (например, 400/422) — скрытие отменено.
+  failed,
+
+  /// Действие не применимо (не авторизован или релизное объявление).
+  ignored,
+}
 
 /// Отладочный показ объявления о новой версии — посмотреть карточку и окно
 /// снизу без настоящего релиза в RuStore. Настоящее сервер покажет только
@@ -71,6 +96,10 @@ class AnnouncementsService {
   List<Announcement> _items = const [];
   final Set<String> _pendingRead = <String>{};
 
+  /// Отдельная оффлайн-очередь ожидающих персональных удалений (`kind=custom`),
+  /// не смешивается с [_pendingRead] и привязана к `(server, company, user)`.
+  final Set<String> _pendingDelete = <String>{};
+
   /// Прочитанные на телефоне в этой сессии — uuid → когда. Держатся, пока
   /// сервер сам не вернёт их прочитанными ([withLocalReads]).
   final Map<String, DateTime> _readLocally = <String, DateTime>{};
@@ -90,10 +119,14 @@ class AnnouncementsService {
   int _session = 0;
   bool _loaded = false;
 
-  ({String user, String server})? get _scope {
+  ({String user, String server, String company})? get _scope {
     final uuid = GlobalState.authUser?.uuid;
     if (uuid == null || uuid.isEmpty) return null;
-    return (user: uuid, server: API.baseUrl);
+    final companyId = GlobalState.dataProvider.company?.id;
+    final company = companyId != null
+        ? '$companyId'
+        : (GlobalState.authUser?.companyId?.trim() ?? '');
+    return (user: uuid, server: API.baseUrl, company: company);
   }
 
   /// Сохранённое и перечитка — при входе и открытии главной.
@@ -117,6 +150,19 @@ class AnnouncementsService {
       }
     } catch (_) {
       // Битая очередь — отметки потеряны, сервис работает дальше.
+    }
+    try {
+      final deletes = box.get(announcementDeletesKey(
+        scope.user,
+        scope.server,
+        companyScope: scope.company,
+      ));
+      if (deletes != null && deletes.isNotEmpty) {
+        final data = jsonDecode(deletes);
+        if (data is List) _pendingDelete.addAll(data.whereType<String>());
+      }
+    } catch (_) {
+      // Битая очередь — ожидающие удаления не мешают загрузке ленты.
     }
     try {
       final raw = box.get(announcementsCacheKey(scope.user, scope.server));
@@ -183,6 +229,8 @@ class AnnouncementsService {
     final session = _session;
     await _flushReads(id, session);
     if (session != _session) return;
+    await _flushDeletes(id, session);
+    if (session != _session) return;
     try {
       final data = await _api.getAnnouncements(id);
       if (session != _session) return;
@@ -190,7 +238,13 @@ class AnnouncementsService {
       // Подтверждённые сервером и пропавшие из списка — больше не держим
       // ([pruneLocalReads]).
       pruneLocalReads(_readLocally, fromServer);
-      _items = withLocalReads(fromServer, _readLocally);
+      _items = withLocalReads(
+        [
+          for (final item in fromServer)
+            if (!_pendingDelete.contains(item.uuid)) item,
+        ],
+        _readLocally,
+      );
       _fetchedAt = DateTime.now();
       _stale = false;
       _save(scope);
@@ -218,7 +272,7 @@ class AnnouncementsService {
     _timer = delay == null ? null : Timer(delay, () => unawaited(refresh()));
   }
 
-  void _save(({String user, String server}) scope) {
+  void _save(({String user, String server, String company}) scope) {
     unawaited(GlobalState.dataProvider.stringBox.put(
       announcementsCacheKey(scope.user, scope.server),
       jsonEncode([for (final a in _items) a.toJson()]),
@@ -235,6 +289,20 @@ class AnnouncementsService {
         : box.put(key, jsonEncode(_pendingRead.toList())));
   }
 
+  void _persistDeletes() {
+    final scope = _scope;
+    if (scope == null) return;
+    final box = GlobalState.dataProvider.stringBox;
+    final key = announcementDeletesKey(
+      scope.user,
+      scope.server,
+      companyScope: scope.company,
+    );
+    unawaited(_pendingDelete.isEmpty
+        ? box.delete(key)
+        : box.put(key, jsonEncode(_pendingDelete.toList())));
+  }
+
   /// Когда показали отладочное объявление и когда его «прочитали» — только
   /// в памяти ([previewReleaseAnnouncementEnabled]).
   DateTime? _previewShownAt;
@@ -244,7 +312,8 @@ class AnnouncementsService {
     final now = DateTime.now();
     final shown = sortAnnouncements([
       for (final a in visibleAnnouncements(_items, now))
-        _pendingRead.contains(a.uuid) ? a.markedRead(now) : a,
+        if (!_pendingDelete.contains(a.uuid))
+          _pendingRead.contains(a.uuid) ? a.markedRead(now) : a,
       if (previewReleaseAnnouncementEnabled)
         previewReleaseAnnouncement(
           _previewShownAt ??= now,
@@ -287,6 +356,128 @@ class AnnouncementsService {
   }
 
   bool _flushing = false;
+  bool _flushingDeletes = false;
+
+  /// Персонально скрывает обычное объявление (`kind == 'custom'`, включая
+  /// важные) только для текущей учётной записи (бэкенд `e44b56a`).
+  ///
+  /// Само удаление не отмечает объявление прочитанным и не меняет счётчик
+  /// непрочитанных при удалении уже прочитанной записи. При отсутствии сети
+  /// сохраняется в отдельной очереди удалений с привязкой к
+  /// `(server, company, user)`.
+  Future<AnnouncementDeleteResult> deleteAnnouncement(String uuid) async {
+    if (!GlobalState.isAuthorized) return AnnouncementDeleteResult.ignored;
+    if (uuid == previewReleaseAnnouncementUuid) {
+      return AnnouncementDeleteResult.ignored;
+    }
+    if (!_loaded) {
+      _loaded = true;
+      _restore();
+    }
+    final index = _items.indexWhere((a) => a.uuid == uuid);
+    if (index >= 0 && _items[index].isRelease) {
+      return AnnouncementDeleteResult.ignored;
+    }
+    final session = _session;
+    final scope = _scope;
+    final removedItem = index >= 0 ? _items[index] : null;
+    final removedReadLocally = _readLocally.remove(uuid);
+    if (index >= 0) {
+      _items = [..._items]..removeAt(index);
+    }
+    if (_pendingDelete.add(uuid)) _persistDeletes();
+    if (scope != null) _save(scope);
+    _publish();
+
+    void rollbackLocalRemoval() {
+      if (_pendingDelete.remove(uuid)) _persistDeletes();
+      if (removedItem != null && !_items.any((a) => a.uuid == uuid)) {
+        _items = [..._items, removedItem];
+      }
+      if (removedReadLocally != null) {
+        _readLocally[uuid] = removedReadLocally;
+      }
+      if (scope != null) _save(scope);
+      _publish();
+    }
+
+    final id = GlobalState.dataProvider.installationHeaderId;
+    if (id == null) return AnnouncementDeleteResult.queuedOffline;
+
+    try {
+      await _api.deleteAnnouncement(id, uuid);
+      if (session != _session) return AnnouncementDeleteResult.ignored;
+      if (_pendingDelete.remove(uuid)) _persistDeletes();
+      return AnnouncementDeleteResult.deleted;
+    } catch (error) {
+      if (session != _session) return AnnouncementDeleteResult.ignored;
+      if (error is ServerFailureException) {
+        if (error.statusCode == 404) {
+          if (_pendingDelete.remove(uuid)) _persistDeletes();
+          unawaited(refresh());
+          return AnnouncementDeleteResult.notFound;
+        }
+        if (error.statusCode == 403) {
+          rollbackLocalRemoval();
+          unawaited(_refreshAccessAndFeed(session));
+          return AnnouncementDeleteResult.accessChanged;
+        }
+        if (error.statusCode == 409) {
+          unawaited(_refreshAccessAndFeed(session));
+          return AnnouncementDeleteResult.accessChanged;
+        }
+      }
+      if (_isRetryable(error)) {
+        _stale = true;
+        return AnnouncementDeleteResult.queuedOffline;
+      }
+      rollbackLocalRemoval();
+      return AnnouncementDeleteResult.failed;
+    }
+  }
+
+  Future<void> _refreshAccessAndFeed(int session) async {
+    try {
+      await GlobalState.dataProvider.syncAccessProfile();
+    } catch (_) {}
+    if (session != _session) return;
+    await refresh();
+  }
+
+  Future<void> _flushDeletes(String installationId, int session) async {
+    if (_pendingDelete.isEmpty || _flushingDeletes) return;
+    _flushingDeletes = true;
+    try {
+      for (final uuid in _pendingDelete.toList()) {
+        if (session != _session) return;
+        try {
+          await _api.deleteAnnouncement(installationId, uuid);
+        } catch (error) {
+          if (session != _session) return;
+          if (_isRetryable(error)) return;
+          if (error is ServerFailureException) {
+            if (error.statusCode == 409) {
+              unawaited(GlobalState.dataProvider.syncAccessProfile());
+              return;
+            }
+            if (error.statusCode == 403) {
+              _pendingDelete.remove(uuid);
+              _persistDeletes();
+              unawaited(GlobalState.dataProvider.syncAccessProfile());
+              continue;
+            }
+            // 404: объявления уже нет — снимаем из очереди, дальше `_refreshOnce`
+            // перечитает актуальную ленту.
+          }
+        }
+        if (session != _session) return;
+        _pendingDelete.remove(uuid);
+        _persistDeletes();
+      }
+    } finally {
+      _flushingDeletes = false;
+    }
+  }
 
   Future<void> _flushReads(String installationId, int session) async {
     if (_pendingRead.isEmpty || _flushing) return;
@@ -329,6 +520,7 @@ class AnnouncementsService {
     _readLocally.clear();
     _items = const [];
     _pendingRead.clear();
+    _pendingDelete.clear();
     _fetchedAt = null;
     _stale = true;
     _loaded = false;
