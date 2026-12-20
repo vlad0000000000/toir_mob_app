@@ -9,6 +9,11 @@
   только у модалок.
 - **Крупные тап-таргеты** — ≥48px, 52–56px для главного CTA. Работа в перчатках.
 - **Светлая тема всегда**, портрет, русский язык.
+- **Никаких анимаций переходов между экранами.** Любая навигация со страницы на
+  страницу — мгновенная бесшовная перерисовка (`NoTransitionPage` в `GoRouter`,
+  `PageRouteBuilder` с `transitionDuration: Duration.zero` и
+  `reverseTransitionDuration: Duration.zero` при императивном `Navigator.push`,
+  плюс нулевой `PageTransitionsTheme` в `AppTheme`).
 - **Никаких `tabularFigures` глобально** — на Samsung One UI / Xiaomi MIUI
   ломает рендер кириллицы. Нужны моноширинные цифры — применяй локально через
   `copyWith(fontFeatures: ...)`.

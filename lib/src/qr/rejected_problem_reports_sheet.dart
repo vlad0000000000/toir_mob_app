@@ -6,6 +6,7 @@ import '../data/problem_report_photos.dart';
 import '../design/app_constants.dart';
 import '../model/periodic_task_request.dart';
 import '../repairs/repair_delete_dialog.dart';
+import '../widgets/component_path_text.dart';
 import 'scan_error_messages.dart';
 
 /// Лист разбора отклонённых заявок «Проблема» — по полосе на главной.
@@ -124,12 +125,6 @@ class _RejectedProblemReportsSheetState
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                ProblemReportStrings.sheetTitle,
-                textAlign: TextAlign.center,
-                style: tt.titleLarge,
-              ),
-              const SizedBox(height: AppConstants.spacingSM),
-              Text(
                 allScansDelivered
                     ? ProblemReportStrings.sheetHint
                     : ProblemReportStrings.sheetHintUnconfirmed,
@@ -169,7 +164,7 @@ class _RejectedProblemReportsSheetState
                       // Компонент заявки (бэкенд `c5d685d`) — по нему и отказ.
                       if ((task.componentPath ?? '').trim().isNotEmpty) ...[
                         const SizedBox(height: 2),
-                        Text(
+                        ComponentPathText(
                           task.componentPath!.trim(),
                           style: tt.bodySmall
                               ?.copyWith(color: cs.onSurfaceVariant),

@@ -5,6 +5,7 @@ import '../../src/app_bar/app_bar.dart';
 import '../../src/model/ppr.dart';
 import '../../src/model/task.dart';
 import '../design/app_constants.dart';
+import '../widgets/component_path_text.dart';
 import '../widgets/empty_state.dart';
 import 'equipment_detail_screen.dart' show pprGroupColor;
 import 'periodic_task_card.dart';
@@ -27,74 +28,102 @@ class _PprListScreenState extends State<PprListScreen> {
   final Set<String> _expanded = {};
   bool _autoExpanded = false;
 
+  /// Синхронизация идёт в фоне — показываем тонкую линию под шапкой, но
+  /// кэшированный список не прячем.
+  bool _isSyncing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncInBackground();
+    final provider = GlobalState.dataProvider;
+    provider.inventoryRevision.addListener(_onDataChanged);
+    provider.tasksRevision.addListener(_onDataChanged);
+    provider.accessProfile.addListener(_onDataChanged);
+  }
+
+  @override
+  void dispose() {
+    final provider = GlobalState.dataProvider;
+    provider.inventoryRevision.removeListener(_onDataChanged);
+    provider.tasksRevision.removeListener(_onDataChanged);
+    provider.accessProfile.removeListener(_onDataChanged);
+    super.dispose();
+  }
+
+  void _onDataChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _syncInBackground() async {
+    if (!GlobalState.allowSyncMainOnce) return;
+    setState(() => _isSyncing = true);
+    await GlobalState.syncMainOnce();
+    if (!mounted) return;
+    setState(() => _isSyncing = false);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: MyAppBar.build(context) as AppBar,
-      body: FutureBuilder<void>(
-        future: GlobalState.syncMainOnce(),
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
-            return Center(
-              child: CircularProgressIndicator(
-                color: Theme.of(context).colorScheme.primary,
-                strokeWidth: 8,
-                constraints:
-                    const BoxConstraints(minHeight: 128, minWidth: 128),
-              ),
-            );
-          }
+    final provider = GlobalState.dataProvider;
+    // Тот же источник, что и у кнопки «ППР» на главном экране, —
+    // кнопка не должна вести на пустой список.
+    final entries = provider
+        .pprsWithTasks()
+        .map((ppr) => _PprEntry(
+              ppr,
+              provider.getTasksForPpr(ppr.uuid),
+              provider.pprWaitingTasksForUser(ppr),
+            ))
+        // ППР, где задачи обходчика только ждут оборудование, тоже в
+        // списке (решение 18.11).
+        .where((entry) => entry.tasks.isNotEmpty || entry.waiting.isNotEmpty)
+        .toList();
 
-          final provider = GlobalState.dataProvider;
-          // Тот же источник, что и у кнопки «ППР» на главном экране, —
-          // кнопка не должна вести на пустой список.
-          final entries = provider
-              .pprsWithTasks()
-              .map((ppr) => _PprEntry(
-                    ppr,
-                    provider.getTasksForPpr(ppr.uuid),
-                    provider.pprWaitingTasksForUser(ppr),
-                  ))
-              // ППР, где задачи обходчика только ждут оборудование, тоже в
-              // списке (решение 18.11).
-              .where((entry) =>
-                  entry.tasks.isNotEmpty || entry.waiting.isNotEmpty)
-              .toList();
-
-          if (entries.isEmpty) {
-            return const EmptyState(
+    Widget content;
+    if (entries.isEmpty) {
+      content = _isSyncing
+          ? const SizedBox.shrink()
+          : const EmptyState(
               icon: Icons.event_repeat_rounded,
               title: 'Нет задач ППР',
               hint: 'В активных ППР нет задач, назначенных на вас.',
             );
-          }
+    } else {
+      if (!_autoExpanded && entries.length == 1) {
+        _autoExpanded = true;
+        _expanded.add(entries.first.ppr.uuid);
+      }
 
-          if (!_autoExpanded && entries.length == 1) {
-            _autoExpanded = true;
-            _expanded.add(entries.first.ppr.uuid);
-          }
+      content = ListView.builder(
+        padding: const EdgeInsets.symmetric(
+          vertical: AppConstants.spacingMD,
+        ),
+        itemCount: entries.length,
+        itemBuilder: (context, index) => _PprCard(
+          entry: entries[index],
+          expanded: _expanded.contains(entries[index].ppr.uuid),
+          onExpansionChanged: (value) {
+            setState(() {
+              final uuid = entries[index].ppr.uuid;
+              if (value) {
+                _expanded.add(uuid);
+              } else {
+                _expanded.remove(uuid);
+              }
+            });
+          },
+        ),
+      );
+    }
 
-          return ListView.builder(
-            padding: const EdgeInsets.symmetric(
-              vertical: AppConstants.spacingMD,
-            ),
-            itemCount: entries.length,
-            itemBuilder: (context, index) => _PprCard(
-              entry: entries[index],
-              expanded: _expanded.contains(entries[index].ppr.uuid),
-              onExpansionChanged: (value) {
-                setState(() {
-                  final uuid = entries[index].ppr.uuid;
-                  if (value) {
-                    _expanded.add(uuid);
-                  } else {
-                    _expanded.remove(uuid);
-                  }
-                });
-              },
-            ),
-          );
-        },
+    return Scaffold(
+      appBar: MyAppBar.build(context) as AppBar,
+      body: Column(
+        children: [
+          if (_isSyncing) const LinearProgressIndicator(minHeight: 2),
+          Expanded(child: content),
+        ],
       ),
     );
   }
@@ -404,7 +433,7 @@ class _PprWaitingSection extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(height: 2),
-                        Text(
+                        ComponentPathText(
                           [
                             task.equipmentName ??
                                 PprWaitingStrings.unknownEquipment,

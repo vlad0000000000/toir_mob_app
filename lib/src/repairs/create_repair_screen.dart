@@ -57,6 +57,7 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
   final _componentsLoad = ValueNotifier<EquipmentComponentsLoadState>(
     const EquipmentComponentsLoadState.loading(),
   );
+  final _componentsRefreshing = ValueNotifier<bool>(false);
   ConsumptionNorm? _norm;
   bool _isSaving = false;
 
@@ -229,6 +230,7 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     if (!silentRefresh) {
       _componentsLoad.value = const EquipmentComponentsLoadState.loading();
     }
+    _componentsRefreshing.value = true;
     final structureSeq = provider.beginEquipmentStructureWindow();
     try {
       final result =
@@ -326,6 +328,9 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
                 : RepairStrings.componentLoadFailed,
       );
     } finally {
+      if (mounted && seq == _componentsSeq) {
+        _componentsRefreshing.value = false;
+      }
       provider.endEquipmentStructureWindow(structureSeq);
     }
   }
@@ -367,6 +372,7 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     _startPassed?.cancel();
     _selectedComponentUuid.dispose();
     _componentsLoad.dispose();
+    _componentsRefreshing.dispose();
     _commentController.dispose();
     super.dispose();
   }
@@ -455,8 +461,16 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     final picked = await showEquipmentComponentPicker(
       context,
       loadState: _componentsLoad,
+      isRefreshing: _componentsRefreshing,
       selectedUuidListenable: _selectedComponentUuid,
-      showRefreshAction: true,
+      onOpenRefresh: () {
+        if (_componentsRefreshing.value) return;
+        unawaited(_loadComponents(
+          userRetry: _componentsLoad.value.status ==
+              EquipmentComponentsLoadStatus.error,
+          showUnavailableSnack: false,
+        ));
+      },
       onRetry: () => _loadComponents(
         userRetry: true,
         showUnavailableSnack: false,
@@ -1145,12 +1159,13 @@ class _NormPickerSheetState extends State<_NormPickerSheet> {
       height: MediaQuery.of(context).size.height * 0.7,
       child: Column(
         children: [
-          Text(RepairStrings.normSheetTitle, style: tt.titleLarge),
-          const SizedBox(height: AppConstants.spacingMD),
           Expanded(
             child: norms == null
-                ? Center(
-                    child: CircularProgressIndicator(color: cs.primary),
+                ? const Column(
+                    children: [
+                      LinearProgressIndicator(minHeight: 2),
+                      Expanded(child: SizedBox.shrink()),
+                    ],
                   )
                 : ListView(
                     padding: const EdgeInsets.fromLTRB(

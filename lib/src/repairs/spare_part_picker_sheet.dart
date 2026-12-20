@@ -111,8 +111,6 @@ class _SparePartPickerSheetState extends State<_SparePartPickerSheet> {
         ),
         child: Column(
           children: [
-            Text(RepairStrings.pickerTitle, style: tt.titleLarge),
-            const SizedBox(height: AppConstants.spacingMD),
             Padding(
               padding: const EdgeInsets.symmetric(
                 horizontal: AppConstants.spacingMD,

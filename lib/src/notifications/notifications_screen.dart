@@ -161,15 +161,15 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     final notices = _hideRead
         ? announcements.where((a) => !a.isRead).toList()
         : announcements;
-    // Пока сервер не ответил хоть раз — spinner, а не EmptyState.
-    // Также показываем spinner, если запрос вышел в полёт, но
-    // список ещё пустой (ручной pull-to-refresh с нуля). Объявления уже
-    // есть (кэш) — рисуем их сразу, ленту подгрузим следом.
+    final showTopProgress = loading || !loadedOnce;
+    // Пока сервер не ответил хоть раз — верхняя полоса загрузки, а не EmptyState.
+    // Также не мигаем заглушкой, если запрос вышел в полёт, но список ещё
+    // пустой. Объявления уже есть (кэш) — рисуем их сразу, ленту подгрузим следом.
+    Widget content;
     if (notices.isEmpty && (!loadedOnce || (loading && items.isEmpty))) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (items.isEmpty && notices.isEmpty) {
-      return RefreshIndicator(
+      content = const SizedBox.shrink();
+    } else if (items.isEmpty && notices.isEmpty) {
+      content = RefreshIndicator(
         onRefresh: _refresh,
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
@@ -187,40 +187,47 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
           ],
         ),
       );
-    }
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: ValueListenableBuilder<bool>(
-        valueListenable: _service.isLoadingMore,
-        builder: (context, loadingMore, ___) {
-          // Объявления и уведомления — одним списком по времени, новые
-          // сверху, без подъёма важных (`mergeFeed`, решение 19.11).
-          final feed = mergeFeed(notices, items);
-          return ListView.separated(
-            controller: _scrollController,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-            itemCount: feed.length + (loadingMore ? 1 : 0),
-            separatorBuilder: (_, __) => const SizedBox(height: 10),
-            itemBuilder: (context, i) {
-              if (i >= feed.length) {
-                return const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 16),
-                  child: Center(child: CircularProgressIndicator()),
+    } else {
+      content = RefreshIndicator(
+        onRefresh: _refresh,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _service.isLoadingMore,
+          builder: (context, loadingMore, ___) {
+            // Объявления и уведомления — одним списком по времени, новые
+            // сверху, без подъёма важных (`mergeFeed`, решение 19.11).
+            final feed = mergeFeed(notices, items);
+            return ListView.separated(
+              controller: _scrollController,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              itemCount: feed.length + (loadingMore ? 1 : 0),
+              separatorBuilder: (_, __) => const SizedBox(height: 10),
+              itemBuilder: (context, i) {
+                if (i >= feed.length) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: LinearProgressIndicator(minHeight: 2),
+                  );
+                }
+                final item = feed[i];
+                if (item.announcement case final announcement?) {
+                  return AnnouncementCard(announcement: announcement);
+                }
+                final n = item.notification!;
+                return NotificationCard(
+                  notification: n,
+                  onTap: () => _onTap(n),
                 );
-              }
-              final item = feed[i];
-              if (item.announcement case final announcement?) {
-                return AnnouncementCard(announcement: announcement);
-              }
-              final n = item.notification!;
-              return NotificationCard(
-                notification: n,
-                onTap: () => _onTap(n),
-              );
-            },
-          );
-        },
-      ),
+              },
+            );
+          },
+        ),
+      );
+    }
+    return Column(
+      children: [
+        if (showTopProgress) const LinearProgressIndicator(minHeight: 2),
+        Expanded(child: content),
+      ],
     );
   }
 

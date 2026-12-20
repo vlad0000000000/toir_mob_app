@@ -225,19 +225,10 @@ class _SparePartsScreenState extends State<SparePartsScreen> {
                 ),
               ),
             ),
+          if (_isSyncing) const LinearProgressIndicator(minHeight: 2),
           if (_isSyncing && catalogIsEmpty)
-            // Первичная загрузка: спиннер вместо EmptyState, иначе на холодном
-            // старте мелькает «Справочник ЗИП пуст», пока ответ ещё в полёте.
-            Expanded(
-              child: Center(
-                child: CircularProgressIndicator(
-                  color: cs.primary,
-                  strokeWidth: 8,
-                  constraints:
-                      const BoxConstraints(minHeight: 128, minWidth: 128),
-                ),
-              ),
-            )
+            // Первичная загрузка: показываем верхнюю линию без ложного EmptyState.
+            const Expanded(child: SizedBox.shrink())
           else
             Expanded(
               child: RefreshIndicator(

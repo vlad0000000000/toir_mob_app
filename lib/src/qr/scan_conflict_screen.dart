@@ -15,6 +15,7 @@ import '../model/scan.dart';
 import '../repairs/repair_delete_dialog.dart';
 import '../repairs/spare_part_picker_sheet.dart';
 import '../utils/company_time.dart';
+import '../widgets/component_path_text.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'scan_error_messages.dart';
@@ -935,22 +936,25 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 for (final bytes in _photos)
                   GestureDetector(
                     onTap: () => _showPhoto(bytes),
-                    child: Container(
+                    child: SizedBox(
                       width: 68,
                       height: 68,
-                      decoration: BoxDecoration(
-                        borderRadius:
-                            BorderRadius.circular(AppConstants.radiusSM),
-                        border: Border.all(color: cs.outlineVariant, width: 1),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: Image.memory(
-                        bytes,
-                        width: 68,
-                        height: 68,
-                        fit: BoxFit.cover,
-                        cacheWidth: 204,
-                        gaplessPlayback: true,
+                      child: Material(
+                        color: cs.surfaceContainerLow,
+                        clipBehavior: Clip.antiAlias,
+                        shape: RoundedRectangleBorder(
+                          borderRadius:
+                              BorderRadius.circular(AppConstants.radiusSM),
+                          side: BorderSide(color: cs.outlineVariant, width: 1),
+                        ),
+                        child: Image.memory(
+                          bytes,
+                          width: 68,
+                          height: 68,
+                          fit: BoxFit.cover,
+                          cacheWidth: 204,
+                          gaplessPlayback: true,
+                        ),
                       ),
                     ),
                   ),
@@ -1144,14 +1148,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
           const SizedBox(height: 20),
           const _Label(ScanConflictStrings.dataLabel),
           const SizedBox(height: AppConstants.spacingSM),
-          Container(
-            width: double.infinity,
-            decoration: BoxDecoration(
-              color: cs.surfaceContainerLowest,
-              borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-              border: Border.all(color: cs.outlineVariant, width: 1),
-            ),
+          Material(
+            color: cs.surfaceContainerLowest,
             clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+              side: BorderSide(color: cs.outlineVariant, width: 1),
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1203,7 +1206,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                             ),
                             if (headerSub != null) ...[
                               const SizedBox(height: 2),
-                              Text(
+                              ComponentPathText(
                                 headerSub,
                                 style: TextStyle(
                                   fontSize: 12.5,
@@ -1263,6 +1266,9 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                             ? cs.primaryContainer
                             : cs.surfaceContainerLowest,
                         foregroundColor: _dataCopied
+                            ? cs.onPrimaryContainer
+                            : cs.onSurface,
+                        iconColor: _dataCopied
                             ? cs.onPrimaryContainer
                             : cs.onSurface,
                         side: BorderSide(

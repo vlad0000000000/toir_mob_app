@@ -104,10 +104,11 @@ class _RepairHistoryScreenState extends State<RepairHistoryScreen> {
             : RepairHistoryStrings.title(id)),
       ),
       body: _loading && _entries == null
-          ? Center(
-              child: CircularProgressIndicator(
-                color: Theme.of(context).colorScheme.primary,
-              ),
+          ? const Column(
+              children: [
+                LinearProgressIndicator(minHeight: 2),
+                Expanded(child: SizedBox.shrink()),
+              ],
             )
           : RefreshIndicator(onRefresh: _load, child: _buildList()),
     );
@@ -308,44 +309,47 @@ class _ChangesCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Container(
+    return SizedBox(
       // Карточка на всю ширину ленты, строки прижаты влево: у всех событий
       // карточки одного размера, подписи и значения — в один столбец.
       width: double.infinity,
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
+      child: Material(
         color: cs.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-        border: Border.all(color: cs.outlineVariant),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final (index, change) in changes.indexed) ...[
-            if (index > 0) Divider(height: 1, color: cs.outlineVariant),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              // Подпись над значением, а не слева, как в вебе: на ширине
-              // телефона «было → стало» иначе не влезает в строку.
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    change.label,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      height: 1.3,
-                      color: cs.onSurface,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+          side: BorderSide(color: cs.outlineVariant),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final (index, change) in changes.indexed) ...[
+              if (index > 0) Divider(height: 1, color: cs.outlineVariant),
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                // Подпись над значением, а не слева, как в вебе: на ширине
+                // телефона «было → стало» иначе не влезает в строку.
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      change.label,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        height: 1.3,
+                        color: cs.onSurface,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  _ChangeValue(change: change),
-                ],
+                    const SizedBox(height: 6),
+                    _ChangeValue(change: change),
+                  ],
+                ),
               ),
-            ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

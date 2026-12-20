@@ -234,15 +234,9 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
     Widget body;
     if (items.isEmpty) {
       body = _isSyncing && baseRecords.isEmpty
-          // Пока идёт первая синхронизация, а показывать ещё нечего — спиннер.
-          ? Center(
-              child: CircularProgressIndicator(
-                color: Theme.of(context).colorScheme.primary,
-                strokeWidth: 8,
-                constraints:
-                    const BoxConstraints(minHeight: 128, minWidth: 128),
-              ),
-            )
+          // Пока идёт первая синхронизация, показываем верхнюю линию загрузки
+          // без ложного EmptyState.
+          ? const SizedBox.shrink()
           : _buildEmpty(baseRecords);
     } else {
       body = ListView.separated(
@@ -283,7 +277,7 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
 
     // Обновление в фоне — тонкой полоской сверху, чтобы список оставался на
     // экране и с ним можно было работать.
-    if (_isSyncing && items.isNotEmpty) {
+    if (_isSyncing) {
       body = Column(
         children: [
           const LinearProgressIndicator(minHeight: 2),

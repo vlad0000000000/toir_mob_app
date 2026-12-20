@@ -11,6 +11,7 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../notifications/notification_formatters.dart';
 import '../widgets/app_bottom_sheet.dart';
+import '../widgets/component_path_text.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'task_components.dart';
 import 'task_deadline.dart';
@@ -725,7 +726,8 @@ class _KeyFactsCard extends StatelessWidget {
                   children: [
                     for (var i = 0; i < componentSegments.length; i++) ...[
                       if (i > 0)
-                        _PathChevron(
+                        ComponentPathChevron(
+                          fontSize: 13,
                           color: cs.onSurfaceVariant,
                         ),
                       Row(
@@ -797,50 +799,6 @@ class _KeyFactsCard extends StatelessWidget {
       ),
     );
   }
-}
-
-class _PathChevron extends StatelessWidget {
-  final Color color;
-
-  const _PathChevron({required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 11,
-      height: 11,
-      child: CustomPaint(
-        painter: _PathChevronPainter(color: color),
-      ),
-    );
-  }
-}
-
-class _PathChevronPainter extends CustomPainter {
-  final Color color;
-
-  const _PathChevronPainter({required this.color});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final scale = size.width / 24.0;
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.6 * scale
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..isAntiAlias = true;
-    final path = Path()
-      ..moveTo(9 * scale, 5.5 * scale)
-      ..lineTo(15.5 * scale, 12 * scale)
-      ..lineTo(9 * scale, 18.5 * scale);
-    canvas.drawPath(path, paint);
-  }
-
-  @override
-  bool shouldRepaint(_PathChevronPainter oldDelegate) =>
-      oldDelegate.color != color;
 }
 
 class _FactCell extends StatelessWidget {

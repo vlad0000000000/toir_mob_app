@@ -6,6 +6,7 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../model/task.dart';
 import '../utils/search_text.dart';
+import '../widgets/component_path_text.dart';
 import '../widgets/filter_sheet.dart';
 import 'periodic_task_card.dart';
 import 'task_deadline.dart';
@@ -677,7 +678,7 @@ class TaskRowItem extends StatelessWidget {
                     if (targetPathLabel != null &&
                         targetPathLabel!.isNotEmpty) ...[
                       const SizedBox(height: 2),
-                      Text(
+                      ComponentPathText(
                         targetPathLabel!,
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,

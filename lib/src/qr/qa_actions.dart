@@ -587,9 +587,13 @@ class _QRActionsState extends State<QRActions> {
     final scan = pending.first;
     _seenConflicts.add(scan.key());
     _conflictOpen = true;
-    await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => ScanConflictScreen(scan: scan),
-    ));
+    await Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, __, ___) => ScanConflictScreen(scan: scan),
+      ),
+    );
     _conflictOpen = false;
     final stillRejected = GlobalState.dataProvider.scanBox
             .get(scan.key())
@@ -1596,19 +1600,6 @@ class _SettingsSheetState extends State<_SettingsSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            AppConstants.spacingMD,
-            0,
-            AppConstants.spacingMD,
-            12,
-          ),
-          child: Text(
-            'Настройки',
-            style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-            textAlign: TextAlign.center,
-          ),
-        ),
         Flexible(
           child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(
@@ -1749,25 +1740,11 @@ class _InfoSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tt = Theme.of(context).textTheme;
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            AppConstants.spacingMD,
-            0,
-            AppConstants.spacingMD,
-            12,
-          ),
-          child: Text(
-            DialogStrings.infoTitle,
-            style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-            textAlign: TextAlign.center,
-          ),
-        ),
         Flexible(
           child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(
@@ -1992,12 +1969,6 @@ class _RejectedUsageSheetState extends State<_RejectedUsageSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            UsageQueueStrings.sheetTitle,
-            textAlign: TextAlign.center,
-            style: tt.titleLarge,
-          ),
-          const SizedBox(height: AppConstants.spacingSM),
           Text(
             UsageQueueStrings.sheetHint,
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),

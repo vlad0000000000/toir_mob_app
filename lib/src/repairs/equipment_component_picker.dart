@@ -6,6 +6,7 @@ import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../model/component_target.dart';
 import '../widgets/app_bottom_sheet.dart';
+import '../widgets/component_path_text.dart';
 
 /// Результат шторки выбора компонента. Отдельный тип нужен, чтобы отличить
 /// «закрыли шторку» (`null`) от «выбрали Всё оборудование» (`component == null`).
@@ -161,24 +162,15 @@ class EquipmentComponentField extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     )
-                  : Text.rich(
-                      TextSpan(
-                        style: tt.bodyLarge,
-                        children: [
-                          for (var i = 0; i < segments.length - 1; i++)
-                            TextSpan(
-                              text: '${segments[i]}$kComponentPathSeparator',
-                              style: TextStyle(color: cs.onSurfaceVariant),
-                            ),
-                          TextSpan(
-                            text: segments.last,
-                            style: TextStyle(
-                              fontWeight: FontWeight.w500,
-                              color: cs.onSurface,
-                            ),
-                          ),
-                        ],
+                  : ComponentPathText.segments(
+                      segments,
+                      style: tt.bodyLarge,
+                      parentSegmentStyle: TextStyle(color: cs.onSurfaceVariant),
+                      lastSegmentStyle: TextStyle(
+                        fontWeight: FontWeight.w500,
+                        color: cs.onSurface,
                       ),
+                      separatorColor: cs.onSurfaceVariant,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -225,11 +217,12 @@ class EquipmentComponentField extends StatelessWidget {
 Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
   BuildContext context, {
   required ValueListenable<EquipmentComponentsLoadState> loadState,
+  ValueListenable<bool>? isRefreshing,
   String? selectedUuid,
   ValueListenable<String?>? selectedUuidListenable,
   required VoidCallback onRetry,
+  VoidCallback? onOpenRefresh,
   String? resetOptionLabel,
-  bool showRefreshAction = false,
 }) {
   return showModalBottomSheet<EquipmentComponentChoice>(
     context: context,
@@ -239,11 +232,12 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
     constraints: appBottomSheetConstraints(context),
     builder: (_) => EquipmentComponentPickerSheet(
       loadState: loadState,
+      isRefreshing: isRefreshing,
       selectedUuid: selectedUuid,
       selectedUuidListenable: selectedUuidListenable,
       onRetry: onRetry,
+      onOpenRefresh: onOpenRefresh,
       resetOptionLabel: resetOptionLabel,
-      showRefreshAction: showRefreshAction,
     ),
   );
 }
@@ -257,6 +251,9 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
 ///   кругами у узлов и моноширинными кодами справа от наименования.
 class EquipmentComponentPickerSheet extends StatefulWidget {
   final ValueListenable<EquipmentComponentsLoadState> loadState;
+
+  /// Идёт фоновое обновление дерева с сервера при уже показанном кэше.
+  final ValueListenable<bool>? isRefreshing;
   final String? selectedUuid;
 
   /// Реактивный источник выбранного компонента: если при «Повторить» внутри
@@ -265,23 +262,23 @@ class EquipmentComponentPickerSheet extends StatefulWidget {
   final ValueListenable<String?>? selectedUuidListenable;
   final VoidCallback onRetry;
 
+  /// Автоматическое обновление структуры при открытии шторки.
+  final VoidCallback? onOpenRefresh;
+
   /// Подпись верхнего пункта сброса (выбирает `null`). По умолчанию —
   /// «Всё оборудование (без компонента)»; для осмотра по задаче передаётся
   /// «Цель задачи».
   final String? resetOptionLabel;
 
-  /// Показывать кнопку обновления структуры в заголовке шторки, чтобы можно
-  /// было перечитать дерево с сервера и из состояния `ready`.
-  final bool showRefreshAction;
-
   const EquipmentComponentPickerSheet({
     super.key,
     required this.loadState,
+    this.isRefreshing,
     this.selectedUuid,
     this.selectedUuidListenable,
     required this.onRetry,
+    this.onOpenRefresh,
     this.resetOptionLabel,
-    this.showRefreshAction = false,
   });
 
   @override
@@ -302,6 +299,11 @@ class _EquipmentComponentPickerSheetState
   void initState() {
     super.initState();
     widget.selectedUuidListenable?.addListener(_onSelectedChanged);
+    if (widget.onOpenRefresh != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onOpenRefresh?.call();
+      });
+    }
   }
 
   @override
@@ -362,7 +364,6 @@ class _EquipmentComponentPickerSheetState
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     final query = _query.trim();
 
     return SizedBox(
@@ -373,51 +374,6 @@ class _EquipmentComponentPickerSheetState
         ),
         child: Column(
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppConstants.spacingMD,
-              ),
-              child: widget.showRefreshAction
-                  ? ValueListenableBuilder<EquipmentComponentsLoadState>(
-                      valueListenable: widget.loadState,
-                      builder: (context, load, _) {
-                        final loading =
-                            load.status == EquipmentComponentsLoadStatus.loading;
-                        return Row(
-                          children: [
-                            const SizedBox(width: 40),
-                            Expanded(
-                              child: Text(
-                                RepairStrings.componentSheetTitle,
-                                style: tt.titleLarge,
-                                textAlign: TextAlign.center,
-                              ),
-                            ),
-                            SizedBox(
-                              width: 40,
-                              height: 40,
-                              child: IconButton(
-                                tooltip: RepairStrings.componentRetry,
-                                onPressed: loading ? null : widget.onRetry,
-                                icon: Icon(
-                                  Icons.refresh_rounded,
-                                  color: loading
-                                      ? cs.onSurfaceVariant.withValues(alpha: 0.4)
-                                      : cs.onSurfaceVariant,
-                                ),
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    )
-                  : Text(
-                      RepairStrings.componentSheetTitle,
-                      style: tt.titleLarge,
-                      textAlign: TextAlign.center,
-                    ),
-            ),
-            const SizedBox(height: AppConstants.spacingMD),
             Padding(
               padding: const EdgeInsets.symmetric(
                 horizontal: AppConstants.spacingMD,
@@ -443,6 +399,19 @@ class _EquipmentComponentPickerSheetState
               ),
             ),
             const SizedBox(height: AppConstants.spacingSM),
+            ListenableBuilder(
+              listenable: Listenable.merge([
+                widget.loadState,
+                if (widget.isRefreshing != null) widget.isRefreshing!,
+              ]),
+              builder: (context, _) {
+                final busy = widget.loadState.value.isLoading ||
+                    (widget.isRefreshing?.value ?? false);
+                return busy
+                    ? const LinearProgressIndicator(minHeight: 2)
+                    : const SizedBox.shrink();
+              },
+            ),
             Expanded(
               child: ValueListenableBuilder<EquipmentComponentsLoadState>(
                 valueListenable: widget.loadState,
@@ -509,24 +478,9 @@ class _EquipmentComponentPickerSheetState
         return [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: cs.primary,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    RepairStrings.componentLoading,
-                    style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                ),
-              ],
+            child: Text(
+              RepairStrings.componentLoading,
+              style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
             ),
           ),
         ];

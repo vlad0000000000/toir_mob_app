@@ -40,6 +40,11 @@ These break user data or the build if ignored. Full detail lives in the skill.
 - **Do not run `build_runner`** — it would overwrite the hand-written adapters.
 - **Do not run `dart format` over the whole project** — 28 of 147 files in
   `lib`+`test` are currently unformatted. Format only the files you touch.
+- **No screen-to-screen page transition animations.** All page navigation in the
+  mobile app must redraw seamlessly and instantly — never use animated slide or
+  fade page transitions (`GoRoute` must return `NoTransitionPage`, imperative
+  `Navigator.push` must use `PageRouteBuilder` with `Duration.zero`, and
+  `AppTheme` enforces a zero-transition `PageTransitionsTheme`).
 - **Every network call goes through the shared `_client` in `api.dart`**, never
   top-level `http.get/post`: outside it there is no 3-second `connectionTimeout`
   and no server-unreachable window (`API.isServerKnownUnreachable`).

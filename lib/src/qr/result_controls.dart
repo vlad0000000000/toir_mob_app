@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -11,11 +12,13 @@ import '../../src/model/inventory_record.dart';
 import '../../src/model/usage_unit.dart';
 import '../../src/tasks/tasks.dart';
 import '../../src/widgets/app_bottom_sheet.dart';
+import '../../src/widgets/component_path_text.dart';
 import '../../src/widgets/select_image_button.dart';
 import '../../src/widgets/select_task_button.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
+import '../http/api.dart';
 import '../model/component_target.dart';
 import '../model/spare_part_usage.dart';
 import '../model/task.dart';
@@ -407,16 +410,64 @@ class _ResultControlsState extends State<ResultControls> {
     final loadState = ValueNotifier(
       EquipmentComponentsLoadState.ready(allowed, found: true),
     );
+    final isRefreshing = ValueNotifier<bool>(false);
+    var closed = false;
+    final taskScopes = [
+      for (final task in widget.equipmentDetailController.selectedTasks)
+        task.issuedTargetComponentUuid,
+    ];
+    Future<void> refreshInBackground() async {
+      if (API.isServerKnownUnreachable) return;
+      final provider = GlobalState.dataProvider;
+      final generation = provider.cacheGeneration;
+      final structureSeq = provider.beginEquipmentStructureWindow();
+      if (!closed) isRefreshing.value = true;
+      try {
+        final result = await API().getEquipmentComponents(widget.machine.uuid);
+        if (result.found && result.rawJson != null) {
+          await provider.cacheEquipmentComponentsRaw(
+            widget.machine.uuid,
+            result.rawJson!,
+            generation: generation,
+            requestSeq: structureSeq,
+          );
+          if (!closed) {
+            final freshCached =
+                provider.cachedEquipmentComponents(widget.machine.uuid);
+            final freshList = freshCached ?? result.components;
+            final nextAllowed = allowedInspectionComponents(
+              active: activeEquipmentComponents(freshList),
+              taskScopes: taskScopes,
+            );
+            loadState.value = EquipmentComponentsLoadState.ready(
+              nextAllowed,
+              found: true,
+            );
+          }
+        }
+      } catch (_) {
+        // Фоновое обновление при открытии шторки: при оффлайне или сбое
+        // оставляем уже показанный кэш.
+      } finally {
+        provider.endEquipmentStructureWindow(structureSeq);
+        if (!closed) isRefreshing.value = false;
+      }
+    }
+
     final hasTasks = widget.equipmentDetailController.selectedTasks.isNotEmpty;
     final choice = await showEquipmentComponentPicker(
       context,
       loadState: loadState,
+      isRefreshing: isRefreshing,
       selectedUuid: controller.value?.uuid,
-      onRetry: () {},
+      onOpenRefresh: () => unawaited(refreshInBackground()),
+      onRetry: () => unawaited(refreshInBackground()),
       resetOptionLabel:
           hasTasks ? InspectionComponentStrings.taskTarget : null,
     );
+    closed = true;
     loadState.dispose();
+    isRefreshing.dispose();
     if (choice == null || !mounted) return;
     controller.value = choice.component;
     _setActiveBranchFilter(choice.component);
@@ -1306,7 +1357,7 @@ class _ActionRow extends StatelessWidget {
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: Text(
+                    child: ComponentPathText(
                       value,
                       textAlign: TextAlign.start,
                       style: valueStyle,
@@ -1326,7 +1377,7 @@ class _ActionRow extends StatelessWidget {
                   ),
                   const SizedBox(width: 12),
                   Flexible(
-                    child: Text(
+                    child: ComponentPathText(
                       value,
                       textAlign: TextAlign.end,
                       style: valueStyle,

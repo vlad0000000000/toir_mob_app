@@ -109,12 +109,11 @@ class _SparePartDetailScreenState extends State<SparePartDetailScreen> {
   /// или каталог ещё не выгружен.
   Widget _buildMissing(ColorScheme cs) {
     if (_isLoading) {
-      return Center(
-        child: CircularProgressIndicator(
-          color: cs.primary,
-          strokeWidth: 8,
-          constraints: const BoxConstraints(minHeight: 128, minWidth: 128),
-        ),
+      return const Column(
+        children: [
+          LinearProgressIndicator(minHeight: 2),
+          Expanded(child: SizedBox.shrink()),
+        ],
       );
     }
     return EmptyState(

@@ -18,6 +18,7 @@ import '../data/repair_photo_files.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../widgets/app_bottom_sheet.dart';
+import '../widgets/component_path_text.dart';
 import '../exceptions/app_exceptions.dart';
 import '../http/api.dart';
 import '../model/pending_repair.dart';
@@ -2725,7 +2726,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           ),
           const SizedBox(height: 2),
           for (final line in lines)
-            Text(
+            ComponentPathText(
               line,
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
@@ -3016,12 +3017,11 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
 
   Widget _buildBody(ColorScheme cs, Repair? repair) {
     if (repair == null && _isLoading) {
-      return Center(
-        child: CircularProgressIndicator(
-          color: cs.primary,
-          strokeWidth: 8,
-          constraints: const BoxConstraints(minHeight: 128, minWidth: 128),
-        ),
+      return const Column(
+        children: [
+          LinearProgressIndicator(minHeight: 2),
+          Expanded(child: SizedBox.shrink()),
+        ],
       );
     }
     // Ремонт больше не виден обходчику. Карточку прячем, только если на ней
@@ -3411,7 +3411,7 @@ class _EquipmentCard extends StatelessWidget {
                         ),
                         const SizedBox(width: 6),
                         Expanded(
-                          child: Text(
+                          child: ComponentPathText(
                             repair.targetPath!,
                             style: tt.bodySmall?.copyWith(
                               color: cs.onSurface,
@@ -4424,13 +4424,9 @@ class _DetailsLoading extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: AppConstants.spacingXL),
-      child: Center(
-        child: CircularProgressIndicator(
-          color: Theme.of(context).colorScheme.primary,
-        ),
-      ),
+    return const Padding(
+      padding: EdgeInsets.symmetric(vertical: AppConstants.spacingMD),
+      child: LinearProgressIndicator(minHeight: 2),
     );
   }
 }

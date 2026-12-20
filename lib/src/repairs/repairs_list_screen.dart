@@ -19,6 +19,7 @@ import '../model/pending_repair_update.dart';
 import '../model/repair.dart';
 import '../utils/search_text.dart';
 import '../widgets/app_bottom_sheet.dart';
+import '../widgets/component_path_text.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/filter_sheet.dart';
 import '../widgets/offline_banner.dart';
@@ -539,7 +540,6 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     final repairs = _visibleRepairs;
     final onlyClosed = _effectiveStatuses.length == 1 && _needsClosed;
     final busy = _isSyncing || (_needsClosed && _isLoadingClosed);
@@ -580,17 +580,9 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
               onFilter: _openFilter,
             ),
           ),
+          if (busy) const LinearProgressIndicator(minHeight: 2),
           if (busy && isEmpty)
-            Expanded(
-              child: Center(
-                child: CircularProgressIndicator(
-                  color: cs.primary,
-                  strokeWidth: 8,
-                  constraints:
-                      const BoxConstraints(minHeight: 128, minWidth: 128),
-                ),
-              ),
-            )
+            const Expanded(child: SizedBox.shrink())
           else
             Expanded(
               child: RefreshIndicator(
@@ -752,7 +744,7 @@ class _RepairTile extends StatelessWidget {
                     ),
                     if ((repair.targetPath ?? '').isNotEmpty) ...[
                       const SizedBox(height: 2),
-                      Text(
+                      ComponentPathText(
                         repair.targetPath!,
                         style: tt.bodySmall
                             ?.copyWith(color: cs.onSurfaceVariant),
@@ -979,7 +971,7 @@ class _DraftTile extends StatelessWidget {
                         ),
                         if ((draft.componentPath ?? '').isNotEmpty) ...[
                           const SizedBox(height: 2),
-                          Text(
+                          ComponentPathText(
                             draft.componentPath!,
                             style: tt.bodySmall
                                 ?.copyWith(color: cs.onSurfaceVariant),

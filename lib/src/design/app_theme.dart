@@ -352,6 +352,14 @@ class AppTheme {
       // Icons
       iconTheme: IconThemeData(color: cs.onSurface, size: 24),
       primaryIconTheme: IconThemeData(color: cs.onPrimary, size: 24),
+
+      // Мгновенные переходы между экранами без анимации на всех платформах.
+      pageTransitionsTheme: PageTransitionsTheme(
+        builders: {
+          for (final platform in TargetPlatform.values)
+            platform: const _NoPageTransitionsBuilder(),
+        },
+      ),
     );
   }
 
@@ -905,4 +913,19 @@ extension AppSemanticColors on ColorScheme {
   Color get priorityHigh => error;
   Color get priorityMedium => const Color(0xFFEA580C);
   Color get priorityLow => tertiary;
+}
+
+/// Мгновенный переход между экранами без анимации.
+class _NoPageTransitionsBuilder extends PageTransitionsBuilder {
+  const _NoPageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) =>
+      child;
 }

@@ -16,6 +16,7 @@ import 'package:qr_scan_industry/src/model/inventory_record.dart';
 import 'package:qr_scan_industry/src/model/user.dart';
 import 'package:qr_scan_industry/src/repairs/create_repair_screen.dart';
 import 'package:qr_scan_industry/src/repairs/equipment_component_picker.dart';
+import 'package:qr_scan_industry/src/widgets/component_path_text.dart';
 import 'package:qr_scan_industry/strings.dart';
 
 import 'support/test_data_provider.dart';
@@ -110,8 +111,10 @@ void main() {
       ));
 
       expect(find.byIcon(Icons.radio_button_unchecked_rounded), findsOneWidget);
+      expect(find.byType(ComponentPathChevron), findsOneWidget);
+      expect(find.textContaining('Привод', findRichText: true), findsOneWidget);
       expect(
-        find.text('Привод › Натяжной барабан НБ-1', findRichText: true),
+        find.textContaining('Натяжной барабан НБ-1', findRichText: true),
         findsOneWidget,
       );
     });
@@ -291,20 +294,23 @@ void main() {
     });
 
     testWidgets(
-      'поддерживает кастомную подпись пункта сброса и кнопку обновления в ready',
+      'поддерживает кастомную подпись пункта сброса и автообновление при открытии без кнопки refresh',
       (tester) async {
         final state = ValueNotifier<EquipmentComponentsLoadState>(
           const EquipmentComponentsLoadState.ready([_blockDrive, _nodeDrum]),
         );
+        final refreshing = ValueNotifier<bool>(true);
         addTearDown(state.dispose);
+        addTearDown(refreshing.dispose);
         var refreshCalls = 0;
 
         await tester.pumpWidget(_wrap(
           EquipmentComponentPickerSheet(
             loadState: state,
+            isRefreshing: refreshing,
             resetOptionLabel: 'Цель задачи',
-            showRefreshAction: true,
-            onRetry: () => refreshCalls++,
+            onOpenRefresh: () => refreshCalls++,
+            onRetry: () {},
           ),
         ));
 
@@ -313,9 +319,10 @@ void main() {
           find.text(RepairStrings.componentAllEquipmentOption),
           findsNothing,
         );
-
-        await tester.tap(find.byIcon(Icons.refresh_rounded));
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
+        await tester.pump();
         expect(refreshCalls, 1);
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
       },
     );
   });
@@ -500,17 +507,26 @@ void main() {
         await tester.pump(const Duration(milliseconds: 400));
 
         expect(find.byType(EquipmentComponentPickerSheet), findsOneWidget);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
+        // Даём автообновлению при открытии шторки завершиться до закрытия.
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        await tester.pump();
         expect(find.textContaining('Новый узел'), findsOneWidget);
         expect(find.textContaining('K-B1'), findsOneWidget);
         expect(find.textContaining('K-N1'), findsOneWidget);
 
-        // Имитируем пропажу сети и жмём «Обновить» внутри шторки:
-        // откат к кэшу обязан сохранить показанные коды.
+        // Имитируем пропажу сети и повторно открываем шторку: автообновление
+        // при открытии не ломает кэш и сохраняет показанные коды.
+        Navigator.of(tester.element(find.byType(EquipmentComponentPickerSheet)))
+            .pop();
+        await tester.pumpAndSettle();
         API.simulateOffline = true;
         addTearDown(() => API.simulateOffline = false);
-        await tester.tap(find.byIcon(Icons.refresh_rounded));
+        await tester.tap(find.byType(EquipmentComponentField));
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pump(const Duration(milliseconds: 400));
 
         expect(find.textContaining('Новый узел'), findsOneWidget);
         expect(find.textContaining('K-B1'), findsOneWidget);
