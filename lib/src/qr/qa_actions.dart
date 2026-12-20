@@ -23,12 +23,9 @@ import '../widgets/account_data_banner.dart';
 import '../widgets/support_status_banner.dart';
 import '../model/inventory_record.dart';
 import '../model/pending_repair.dart';
-import '../model/usage_update.dart';
 import '../repairs/repair_camera_draft.dart';
-import '../repairs/repair_delete_dialog.dart';
 import 'inspection_camera_draft.dart';
-import 'rejected_problem_reports_sheet.dart';
-import 'scan_conflict_screen.dart';
+import 'rejected_queue_screen.dart';
 
 /// Главный hub-экран: hero-карточка «Сканировать», ряд вторичных действий,
 /// сворачиваемый раздел «Сервис» для редко используемых операций.
@@ -42,25 +39,25 @@ class QRActions extends StatefulWidget {
 class _QRActionsState extends State<QRActions> {
   bool _serviceExpanded = false;
 
-  /// Экран разрешения конфликта уже открыт — второй поверх не открываем.
-  bool _conflictOpen = false;
-
   /// Диалог предупреждения о восстановлении хранилища уже открыт.
   static bool _recoveryDialogOpen = false;
 
-  /// Осмотры, разбор которых обходчик уже открывал и закрыл не решив.
-  /// Хранится за сессию экрана: после перезапуска конфликт покажется снова.
-  final Set<String> _seenConflicts = {};
+  late final Listenable _rejectedBannerChanges;
 
   @override
   void initState() {
     super.initState();
-    GlobalState.dataProvider.rejectedScansCount
-        .addListener(_onRejectedCountChanged);
+    final dp = GlobalState.dataProvider;
+    _rejectedBannerChanges = Listenable.merge([
+      dp.rejectedScansCount,
+      dp.rejectedRepairsCount,
+      dp.rejectedUsageCount,
+      dp.rejectedProblemReportsCount,
+    ]);
     // Роль меняют во время работы, и профиль перечитывается фоном раз в
     // минуту: замки на плитках должны появляться и сниматься без ухода с
     // главной.
-    GlobalState.dataProvider.accessProfile.addListener(_onAccessChanged);
+    dp.accessProfile.addListener(_onAccessChanged);
     if (GlobalState.isAuthorized) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         NotificationsService.instance.bootstrap();
@@ -72,7 +69,7 @@ class _QRActionsState extends State<QRActions> {
         PushNotificationsController.instance.ensureRunning();
         // Сначала показываем предупреждение о потере записей очереди (если
         // было), и только после его явного подтверждения — снимаем отметку
-        // (не трогая карантин вложений A2) и открываем разбор конфликта.
+        // (не трогая карантин вложений A2).
         final dp = GlobalState.dataProvider;
         final recoveryEvents = dp.pendingStorageRecoveryEvents;
         final recoveryNotice = dp.peekStorageRecoveryNotice();
@@ -95,8 +92,7 @@ class _QRActionsState extends State<QRActions> {
           }
         }
         if (!mounted) return;
-        if (_resumeCameraDraftIfNeeded()) return;
-        _openConflict();
+        _resumeCameraDraftIfNeeded();
       });
       _refreshPpr();
     }
@@ -104,8 +100,6 @@ class _QRActionsState extends State<QRActions> {
 
   @override
   void dispose() {
-    GlobalState.dataProvider.rejectedScansCount
-        .removeListener(_onRejectedCountChanged);
     GlobalState.dataProvider.accessProfile.removeListener(_onAccessChanged);
     super.dispose();
   }
@@ -283,30 +277,43 @@ class _QRActionsState extends State<QRActions> {
         ? Icons.report_gmailerrorred_rounded
         : Icons.sync_problem_rounded;
     final tone = rejected ? DialogTone.error : DialogTone.warning;
-    // Ремонты и отклонённые осмотры/наработка/заявки разбираются по кнопке
-    // прямо из окна синхронизации, а не только словами.
-    final opensRepairs = troubles.any((trouble) => trouble.opensRepairs);
-    final opensScans = troubles.any((trouble) => trouble.opensScans);
-    final opensProblemReports =
-        troubles.any((trouble) => trouble.opensProblemReports);
+    // Отклонённые сервером осмотры, ремонты, наработка и заявки разбираются
+    // через единый экран «Не отправлено»; временно задержанные ремонты — в
+    // разделе «Ремонты».
+    final rejectedRepairs =
+        troubles.any((trouble) => trouble.rejected && trouble.opensRepairs);
+    final rejectedScans =
+        troubles.any((trouble) => trouble.rejected && trouble.opensScans);
+    final rejectedProblemReports = troubles
+        .any((trouble) => trouble.rejected && trouble.opensProblemReports);
+    final opensRejectedQueue =
+        rejectedRepairs || rejectedScans || rejectedProblemReports;
+    final opensPendingRepairs =
+        troubles.any((trouble) => !trouble.rejected && trouble.opensRepairs);
     // Работа версии ограничена (бэкенд `811c4dc`) — главная кнопка RuStore:
     // без обновления новых задач не будет. Итог отправки — строкой под
     // текстом, если всё ушло.
     final storeUri =
         troubles.any((trouble) => trouble.opensStore) ? report.storeUri : null;
     final note = report.sentNote;
-    Future<void> openScansResolution() async {
-      if (GlobalState.dataProvider.rejectedScans.isNotEmpty) {
-        await _onRejectedScans();
-      } else if (GlobalState.dataProvider.rejectedUsage.isNotEmpty) {
-        await _onRejectedUsage();
+
+    RejectedQueueTab? initialRejectedTab() {
+      final count = (rejectedRepairs ? 1 : 0) +
+          (rejectedScans ? 1 : 0) +
+          (rejectedProblemReports ? 1 : 0);
+      if (count != 1) return null;
+      if (rejectedRepairs) return RejectedQueueTab.repairs;
+      if (rejectedProblemReports) return RejectedQueueTab.problemReports;
+      final dp = GlobalState.dataProvider;
+      if (dp.rejectedScans.isEmpty && dp.rejectedUsage.isNotEmpty) {
+        return RejectedQueueTab.usage;
       }
+      return RejectedQueueTab.scans;
     }
 
     final actionCount = (storeUri != null ? 1 : 0) +
-        (opensRepairs ? 1 : 0) +
-        (opensScans ? 1 : 0) +
-        (opensProblemReports ? 1 : 0);
+        (opensRejectedQueue ? 1 : 0) +
+        (opensPendingRepairs ? 1 : 0);
 
     Future<void> show(
         {String? body, Widget? content, required String title}) async {
@@ -344,15 +351,10 @@ class _QRActionsState extends State<QRActions> {
                     icon: Icons.arrow_circle_up_rounded,
                     onPressed: () => Navigator.of(ctx).pop('store'),
                   ),
-                if (opensRepairs)
+                if (opensRejectedQueue)
+                  makeButton(RejectedQueueStrings.syncResolveAll, 'rejected'),
+                if (opensPendingRepairs)
                   makeButton(DialogStrings.syncOpenRepairs, 'repairs'),
-                if (opensScans)
-                  makeButton(DialogStrings.syncResolveScans, 'scans'),
-                if (opensProblemReports)
-                  makeButton(
-                    DialogStrings.syncResolveProblemReports,
-                    'problem_reports',
-                  ),
                 DialogSecondaryButton(
                   label: DialogStrings.syncGotIt,
                   onPressed: () => Navigator.of(ctx).pop(),
@@ -364,12 +366,10 @@ class _QRActionsState extends State<QRActions> {
         if (!mounted) return;
         if (choice == 'store' && storeUri != null) {
           await openStoreLink(context, storeUri);
+        } else if (choice == 'rejected') {
+          await _openRejectedQueue(initialTab: initialRejectedTab());
         } else if (choice == 'repairs') {
           _onRepairs();
-        } else if (choice == 'scans') {
-          await openScansResolution();
-        } else if (choice == 'problem_reports') {
-          await _onRejectedProblemReports();
         }
         return;
       }
@@ -385,11 +385,9 @@ class _QRActionsState extends State<QRActions> {
         );
         return;
       }
-      final confirmLabel = opensRepairs
-          ? DialogStrings.syncOpenRepairs
-          : opensScans
-              ? DialogStrings.syncResolveScans
-              : DialogStrings.syncResolveProblemReports;
+      final confirmLabel = opensRejectedQueue
+          ? RejectedQueueStrings.syncResolveAll
+          : DialogStrings.syncOpenRepairs;
       final open = await showConfirmDialog(
         context,
         icon: icon,
@@ -401,12 +399,10 @@ class _QRActionsState extends State<QRActions> {
         cancelLabel: DialogStrings.syncGotIt,
       );
       if (open && mounted) {
-        if (opensRepairs) {
+        if (opensRejectedQueue) {
+          await _openRejectedQueue(initialTab: initialRejectedTab());
+        } else if (opensPendingRepairs) {
           _onRepairs();
-        } else if (opensScans) {
-          await openScansResolution();
-        } else if (opensProblemReports) {
-          await _onRejectedProblemReports();
         }
       }
     }
@@ -451,69 +447,109 @@ class _QRActionsState extends State<QRActions> {
       );
       return;
     }
-    final confirmed = await showConfirmDialog(
-      context,
-      icon: Icons.delete_outline_rounded,
-      tone: DialogTone.error,
-      title: DialogStrings.resetScansTitle,
-      body: DialogStrings.resetScansBody(count),
-      note: RepairStrings.deleteIrreversible,
-      noteTinted: true,
-      confirmLabel: DialogStrings.resetScansConfirm,
-      confirmIcon: Icons.delete_outline_rounded,
-      destructive: true,
-      cancelLabel: RepairStrings.cancel,
-    );
-    if (!confirmed || !mounted) return;
+    final rejectedCount = provider.rejectedScans.length;
+    final waitingCount = (count - rejectedCount).clamp(0, count);
+
+    String? mode;
+    if (rejectedCount > 0 && waitingCount > 0) {
+      // В очереди есть и отклонённые, и валидные офлайн-осмотры: безопасным
+      // действием по умолчанию предлагаем удалить только отклонённые.
+      mode = await showDialog<String>(
+        context: context,
+        builder: (ctx) => InfoDialog(
+          icon: Icons.delete_outline_rounded,
+          tone: DialogTone.error,
+          title: DialogStrings.resetScansTitle,
+          body: DialogStrings.resetScansBreakdownBody(
+            waiting: waitingCount,
+            rejected: rejectedCount,
+          ),
+          note: RepairStrings.deleteIrreversible,
+          noteTinted: true,
+          actions: [
+            DialogPrimaryButton(
+              label: DialogStrings.resetScansRejectedOnlyConfirm(rejectedCount),
+              icon: Icons.delete_outline_rounded,
+              onPressed: () => Navigator.of(ctx).pop('rejected'),
+            ),
+            DialogPrimaryButton(
+              label: DialogStrings.resetScansAllConfirm(count),
+              destructive: true,
+              onPressed: () => Navigator.of(ctx).pop('all'),
+            ),
+            DialogSecondaryButton(
+              label: RepairStrings.cancel,
+              onPressed: () => Navigator.of(ctx).pop(),
+            ),
+          ],
+        ),
+      );
+    } else {
+      final confirmed = await showConfirmDialog(
+        context,
+        icon: Icons.delete_outline_rounded,
+        tone: DialogTone.error,
+        title: DialogStrings.resetScansTitle,
+        body: rejectedCount > 0
+            ? DialogStrings.resetScansBreakdownBody(
+                waiting: 0,
+                rejected: rejectedCount,
+              )
+            : DialogStrings.resetScansBody(count),
+        note: RepairStrings.deleteIrreversible,
+        noteTinted: true,
+        confirmLabel: rejectedCount > 0
+            ? DialogStrings.resetScansRejectedOnlyConfirm(rejectedCount)
+            : DialogStrings.resetScansConfirm,
+        confirmIcon: Icons.delete_outline_rounded,
+        destructive: true,
+        cancelLabel: RepairStrings.cancel,
+      );
+      if (confirmed) {
+        mode = rejectedCount > 0 ? 'rejected' : 'all';
+      }
+    }
+    if (mode == null || !mounted) return;
     // Только свои: неотправленные осмотры другого аккаунта на этом телефоне
     // ждут его входа (п. 1.5 отчёта).
-    final waitSync = await provider.deleteMyScans();
+    final waitSync = mode == 'rejected'
+        ? await provider.deleteMyRejectedScans()
+        : await provider.deleteMyScans();
     GlobalState.dataProvider.refreshRejectedScansCount();
-    // Очередь опустела — задачи снова должны стать активными. Без сброса
-    // кэша они остались бы скрытыми до первого захода в «Задачи».
+    // Очередь обновилась — освобождённые задачи снова должны стать активными.
     GlobalState.dataProvider.invalidateScanTaskCache();
     if (!mounted) return;
     showInfoDialog(
       context,
       icon: Icons.check_circle_outline_rounded,
       tone: DialogTone.success,
-      title: DialogStrings.scansReset,
+      title: mode == 'rejected'
+          ? DialogStrings.rejectedScansReset
+          : DialogStrings.scansReset,
       // Часть задач удаляла прошлая версия — вернёт только синхронизация.
       body: waitSync > 0 ? DialogStrings.tasksReturnAfterSync : null,
     );
   }
 
-  /// Разбор отклонённого осмотра по тапу на полосе. Показывает даже то, что
-  /// обходчик уже закрывал не решив, — в отличие от автоматического показа.
-  Future<void> _onRejectedScans() => _openConflict(force: true);
-
-  /// Разбор отклонённой наработки.
-  ///
-  /// Не экран, а лист: правь тут нечего — наработка это одно число, которое
-  /// сервер отказался принять. Выбор только между «повторить» (причину
-  /// устранили на сервере) и «удалить» (снять показание заново при следующем
-  /// сканировании).
-  ///
-  /// Сам по себе, без тапа, этот лист не всплывает — в отличие от конфликта
-  /// осмотра. Отклонённая наработка больше ничего не блокирует, поэтому
-  /// вырывать обходчика из его дел ради неё незачем: полоса подождёт.
-  Future<void> _onRejectedUsage() async {
-    await showAppModalSheet<void>(
-      context,
-      isDismissible: true,
-      enableDrag: true,
-      child: const _RejectedUsageSheet(),
-    );
+  /// Открывает единый экран разбора отклонённых записей без анимации перехода.
+  Future<void> _openRejectedQueue({RejectedQueueTab? initialTab}) async {
+    final router = GoRouter.maybeOf(context);
+    if (router != null) {
+      try {
+        await router.push('/rejected_queue', extra: initialTab);
+        return;
+      } catch (_) {
+        // Изолированный тестовый GoRouter без маршрута `/rejected_queue`.
+      }
+    }
     if (!mounted) return;
-    setState(() {});
-  }
-
-  Future<void> _onRejectedProblemReports() async {
-    await showAppModalSheet<void>(
-      context,
-      isDismissible: true,
-      enableDrag: true,
-      child: const RejectedProblemReportsSheet(),
+    await Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, __, ___) =>
+            RejectedQueueScreen(initialTab: initialTab),
+      ),
     );
   }
 
@@ -553,68 +589,9 @@ class _QRActionsState extends State<QRActions> {
     }
   }
 
-  void _onRejectedCountChanged() => _openConflict();
-
-  /// Открывает разбор конфликта, если он есть и мы сейчас на главной.
-  ///
-  /// Только на главной: отказ приходит из фоновой очереди в произвольный
-  /// момент, и экран, всплывший поверх формы осмотра, стёр бы уже введённое
-  /// или сбил сканирование. Пока обходчик в другом разделе, конфликт ждёт
-  /// полосой наверху и откроется, как только тот вернётся сюда.
-  ///
-  /// [force] — открыть по явному тапу, минуя [_seenConflicts].
-  Future<void> _openConflict({bool force = false}) async {
-    if (!mounted) return;
-    final rejected = GlobalState.dataProvider.rejectedScans;
-    // Если осмотр сняли с отказа (нажали «Повторить»), забываем его в
-    // `_seenConflicts`: если обходчик вышел кнопкой «Назад» до ответа сервера,
-    // а сервер отказал снова, экран конфликта честно откроется повторно.
-    _seenConflicts.retainAll(rejected.map((scan) => scan.key()));
-    if (_conflictOpen) return;
-    final route = ModalRoute.of(context);
-    if (route == null || !route.isCurrent) return;
-
-    // Закрытый без решения конфликт сам больше не всплывает: иначе экран
-    // открывался бы заново сразу после «назад», и выйти было бы нельзя.
-    // Полоса при этом остаётся, и по ней он открывается снова.
-    final pending = force
-        ? rejected
-        : rejected
-            .where((scan) => !_seenConflicts.contains(scan.key()))
-            .toList();
-    if (pending.isEmpty) return;
-
-    final scan = pending.first;
-    _seenConflicts.add(scan.key());
-    _conflictOpen = true;
-    await Navigator.of(context).push(
-      PageRouteBuilder<void>(
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, __, ___) => ScanConflictScreen(scan: scan),
-      ),
-    );
-    _conflictOpen = false;
-    final stillRejected = GlobalState.dataProvider.scanBox
-            .get(scan.key())
-            ?.isRejected ??
-        false;
-    if (stillRejected) {
-      _seenConflicts.add(scan.key());
-    } else {
-      _seenConflicts.remove(scan.key());
-    }
-    if (!mounted) return;
-    // Отклонённых могло накопиться несколько — разбираем по одному.
-    _openConflict();
-  }
-
-  /// Переход в раздел с проверкой конфликта на обратном пути: пока обходчик
-  /// был в сканере, очередь могла получить отказ.
+  /// Переход в раздел через push, чтобы главная оставалась в стеке.
   Future<void> _openSection(String location) async {
     await GoRouter.of(context).push(location);
-    if (!mounted) return;
-    _openConflict();
   }
 
   Future<void> _onInfo() async {
@@ -672,64 +649,31 @@ class _QRActionsState extends State<QRActions> {
           AppConstants.spacingXL,
         ),
         children: [
-          // Полоса стоит первой намеренно: отклонённый осмотр больше никто
-          // не отправит сам, и обходчик должен увидеть это до того, как уйдёт
-          // сканировать следующее оборудование.
-          ValueListenableBuilder<int>(
-            valueListenable: GlobalState.dataProvider.rejectedScansCount,
-            builder: (context, count, _) => count == 0
-                ? const SizedBox.shrink()
-                : Padding(
-                    padding:
-                        const EdgeInsets.only(bottom: AppConstants.spacingMD),
-                    child: _RejectedScansBanner(
-                      title: ScanQueueStrings.rejectedTitle,
-                      count: count,
-                      countLabel: ScanQueueStrings.rejectedCount,
-                      onTap: _onRejectedScans,
-                    ),
-                  ),
+          // Единая полоса отказов сервера стоит первой намеренно: осмотры,
+          // ремонты, наработку и заявки, которые отклонил сервер, фон сам не
+          // отправит. Тап открывает экран «Не отправлено» со вкладками.
+          ListenableBuilder(
+            listenable: _rejectedBannerChanges,
+            builder: (context, _) {
+              final dp = GlobalState.dataProvider;
+              final hasRejected = dp.rejectedScansCount.value > 0 ||
+                  dp.rejectedRepairsCount.value > 0 ||
+                  dp.rejectedUsageCount.value > 0 ||
+                  dp.rejectedProblemReportsCount.value > 0;
+              if (!hasRejected) return const SizedBox.shrink();
+              return Padding(
+                padding:
+                    const EdgeInsets.only(bottom: AppConstants.spacingMD),
+                child: _RejectedScansBanner(
+                  title: RejectedQueueStrings.bannerTitle,
+                  subtitle: RejectedQueueStrings.bannerSubtitle,
+                  onTap: _openRejectedQueue,
+                ),
+              );
+            },
           ),
-          // Вторая полоса — отклонённая наработка. Отдельно от осмотров,
-          // потому что и разбор другой: у осмотра правят расход ЗИП, у
-          // наработки выбор только между «повторить» и «удалить».
-          ValueListenableBuilder<int>(
-            valueListenable: GlobalState.dataProvider.rejectedUsageCount,
-            builder: (context, count, _) => count == 0
-                ? const SizedBox.shrink()
-                : Padding(
-                    padding:
-                        const EdgeInsets.only(bottom: AppConstants.spacingMD),
-                    child: _RejectedScansBanner(
-                      title: UsageQueueStrings.rejectedTitle,
-                      count: count,
-                      countLabel: UsageQueueStrings.rejectedCount,
-                      onTap: _onRejectedUsage,
-                    ),
-                  ),
-          ),
-          // Третья — отклонённые заявки «Проблема»: фон их не повторяет, и
-          // без полосы обходчик не узнал бы, что задача для администратора
-          // не создалась. Счётчик обновляется при запуске и сразу после
-          // фонового отказа.
-          ValueListenableBuilder<int>(
-            valueListenable:
-                GlobalState.dataProvider.rejectedProblemReportsCount,
-            builder: (context, count, _) => count == 0
-                ? const SizedBox.shrink()
-                : Padding(
-                    padding:
-                        const EdgeInsets.only(bottom: AppConstants.spacingMD),
-                    child: _RejectedScansBanner(
-                      title: ProblemReportStrings.rejectedTitle,
-                      count: count,
-                      countLabel: ProblemReportStrings.rejectedCount,
-                      onTap: _onRejectedProblemReports,
-                    ),
-                  ),
-          ),
-          // Четвёртая — неназначенные записи прошлой версии (A4): требуют
-          // явного подтверждения принадлежности перед отправкой.
+          // Неназначенные записи прошлой версии (A4): одноразовая миграция
+          // владельца, а не отказ сервера — держим отдельной полосой.
           ValueListenableBuilder<int>(
             valueListenable: GlobalState.dataProvider.unownedLegacyQueueCount,
             builder: (context, count, _) => count == 0
@@ -739,8 +683,7 @@ class _QRActionsState extends State<QRActions> {
                         const EdgeInsets.only(bottom: AppConstants.spacingMD),
                     child: _RejectedScansBanner(
                       title: 'Требуется восстановление очереди',
-                      count: count,
-                      countLabel: (n) => 'Неназначенных записей: $n',
+                      subtitle: 'Неназначенных записей: $count',
                       onTap: _onUnownedLegacyQueue,
                     ),
                   ),
@@ -1813,14 +1756,12 @@ class _InfoSheet extends StatelessWidget {
 /// то, что открывается по нажатию.
 class _RejectedScansBanner extends StatelessWidget {
   final String title;
-  final int count;
-  final String Function(int) countLabel;
+  final String subtitle;
   final VoidCallback onTap;
 
   const _RejectedScansBanner({
     required this.title,
-    required this.count,
-    required this.countLabel,
+    required this.subtitle,
     required this.onTap,
   });
 
@@ -1859,7 +1800,7 @@ class _RejectedScansBanner extends StatelessWidget {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      countLabel(count),
+                      subtitle,
                       textAlign: TextAlign.center,
                       style: tt.bodySmall?.copyWith(color: cs.error),
                     ),
@@ -1870,177 +1811,6 @@ class _RejectedScansBanner extends StatelessWidget {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// Лист разбора отклонённой наработки.
-///
-/// Список записей, каждая с оборудованием, показанием и причиной отказа.
-/// Действий два — повторить и удалить; править число здесь нельзя намеренно:
-/// показание снимается при сканировании, у прибора, и выдумывать его в
-/// диалоге обходчик не должен.
-class _RejectedUsageSheet extends StatefulWidget {
-  const _RejectedUsageSheet();
-
-  @override
-  State<_RejectedUsageSheet> createState() => _RejectedUsageSheetState();
-}
-
-class _RejectedUsageSheetState extends State<_RejectedUsageSheet> {
-  final Set<String> _busyKeys = {};
-
-  /// Название оборудования по локальному кэшу: в самой записи наработки
-  /// лежит только uuid.
-  String _equipmentName(String? uuid) {
-    if (uuid == null || uuid.isEmpty) {
-      return UsageQueueStrings.unknownEquipment;
-    }
-    for (final record in GlobalState.dataProvider.inventoryRecords) {
-      if (record.uuid == uuid) return record.name;
-    }
-    return UsageQueueStrings.unknownEquipment;
-  }
-
-  Future<void> _retry(String key) async {
-    if (!_busyKeys.add(key)) return;
-    setState(() {});
-    try {
-      await GlobalState.dataProvider.retryRejectedUsage(key);
-      if (!mounted) return;
-      // Отправку не ждём: лист закрывается сразу, а `retryRejectedUsage`
-      // сбрасывает окно недоступности и будит фоновый цикл отправки.
-      _closeIfEmpty();
-    } finally {
-      _busyKeys.remove(key);
-      if (mounted) setState(() {});
-    }
-  }
-
-  Future<void> _delete(UsageUpdate usage) async {
-    final key = usage.key();
-    if (_busyKeys.contains(key)) return;
-    final confirmed = await confirmRepairDelete(
-      context,
-      title: UsageQueueStrings.deleteTitle,
-      body: UsageQueueStrings.deleteBody(
-        _equipmentName(usage.equipmentUuid),
-        withInspection: GlobalState.dataProvider
-            .inspectionsWaitingForUsage(key)
-            .isNotEmpty,
-      ),
-      note: RepairStrings.deleteIrreversible,
-    );
-    if (!confirmed || !mounted) return;
-    if (!_busyKeys.add(key)) return;
-    setState(() {});
-    try {
-      await GlobalState.dataProvider.deleteRejectedUsage(key);
-      if (!mounted) return;
-      _closeIfEmpty();
-    } finally {
-      _busyKeys.remove(key);
-      if (mounted) setState(() {});
-    }
-  }
-
-  void _closeIfEmpty() {
-    if (GlobalState.dataProvider.rejectedUsage.isNotEmpty) return;
-    if (Navigator.of(context).canPop()) Navigator.of(context).pop();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final items = GlobalState.dataProvider.rejectedUsage;
-
-    // Прокрутка и отступы — здесь: `Modal` отдаёт листу `Expanded` без них,
-    // и на маленьком экране нижние записи и кнопки уходили за край.
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(
-        AppConstants.spacingMD,
-        0,
-        AppConstants.spacingMD,
-        AppConstants.spacingMD,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            UsageQueueStrings.sheetHint,
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-          ),
-          const SizedBox(height: AppConstants.spacingMD),
-          // Записей единицы: список строится целиком, без itemBuilder.
-          for (final usage in items) ...[
-            Container(
-              margin: const EdgeInsets.only(bottom: AppConstants.spacingSM),
-              padding: const EdgeInsets.all(AppConstants.spacingMD),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerLowest,
-                borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-                border: Border.all(color: cs.outlineVariant, width: 0.5),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    _equipmentName(usage.equipmentUuid),
-                    style: tt.titleSmall,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    UsageQueueStrings.value(
-                      '${usage.usageParameterValue ?? ''}',
-                    ),
-                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                  const SizedBox(height: AppConstants.spacingSM),
-                  Text(
-                    usage.lastError ?? '',
-                    style: tt.bodySmall?.copyWith(color: cs.error),
-                  ),
-                  const SizedBox(height: AppConstants.spacingSM),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: _busyKeys.contains(usage.key())
-                              ? null
-                              : () => _retry(usage.key()),
-                          child: const Text(UsageQueueStrings.retry),
-                        ),
-                      ),
-                      const SizedBox(width: AppConstants.spacingSM),
-                      Expanded(
-                        child: TextButton(
-                          onPressed: _busyKeys.contains(usage.key())
-                              ? null
-                              : () => _delete(usage),
-                          style: TextButton.styleFrom(
-                            foregroundColor: cs.error,
-                          ),
-                          child: const Text(UsageQueueStrings.delete),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-          const SizedBox(height: AppConstants.spacingSM),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text(UsageQueueStrings.close),
-          ),
-        ],
       ),
     );
   }

@@ -345,6 +345,8 @@ class DataProvider {
     refreshRejectedScansCount();
     refreshRejectedUsageCount();
     refreshRejectedProblemReportsCount();
+    refreshRejectedRepairsCount();
+    repairsRevision.addListener(refreshRejectedRepairsCount);
     refreshUnownedLegacyQueueCount();
     _watchQueueBoxes();
     refreshQueueIndicators();
@@ -1190,6 +1192,65 @@ class DataProvider {
     }
     await _dropLegacyMaintenanceMarks(removedTaskUuids);
     await applyPendingMarkReleases();
+    invalidateScanTaskCache();
+    return missing;
+  }
+
+  /// Безопасный сброс: удаляет **только отклонённые сервером** осмотры
+  /// текущего пользователя, не трогая валидные офлайн-осмотры, ждущие связи.
+  ///
+  /// Освобождает локальные отметки закрытия задач только для тех задач, у
+  /// которых не осталось других осмотров этого обходчика в очереди.
+  Future<int> deleteMyRejectedScans() {
+    final stamp = queueStamp();
+    final scope = activeAccountScope;
+    return _scanQueueLock.run(() => _deleteMyRejectedScansNow(stamp, scope));
+  }
+
+  Future<int> _deleteMyRejectedScansNow(QueueStamp stamp, String scope) async {
+    final rejectedKeys = <String>[];
+    final candidateTaskUuids = <String>{};
+    for (final entry in scanBox.toMap().entries) {
+      final scan = entry.value;
+      if (!scan.isRejected || !_ownedBy(scan, stamp)) continue;
+      rejectedKeys.add(entry.key.toString());
+      final taskUuid = scan.taskUuid;
+      if (taskUuid != null && taskUuid.isNotEmpty) {
+        candidateTaskUuids.add(taskUuid);
+      }
+    }
+    if (rejectedKeys.isEmpty) return 0;
+
+    final removedKeySet = rejectedKeys.toSet();
+    final freedTasks = <String>{};
+    for (final taskUuid in candidateTaskUuids) {
+      final stillHasOwn = [scanBox, scanPendingBox].any(
+        (box) => box.toMap().entries.any(
+              (entry) =>
+                  !removedKeySet.contains(entry.key.toString()) &&
+                  entry.value.taskUuid == taskUuid &&
+                  _ownedBy(entry.value, stamp),
+            ),
+      );
+      if (!stillHasOwn) freedTasks.add(taskUuid);
+    }
+
+    final missing = _missingTasks(freedTasks, stamp);
+    await _recordMarkReleases(freedTasks, scope, stamp.owner);
+    for (final taskUuid in freedTasks) {
+      await stringBox.delete('$_closedMarkPrefix$scope|$taskUuid');
+    }
+    for (final key in rejectedKeys) {
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && _ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+      }
+      await stringBox.delete('scan_pending_$key');
+      await scanBox.delete(key);
+    }
+    await _dropLegacyMaintenanceMarks(freedTasks);
+    await applyPendingMarkReleases();
+    refreshRejectedScansCount();
     invalidateScanTaskCache();
     return missing;
   }
@@ -2749,6 +2810,30 @@ class DataProvider {
     rejectedProblemReportsRevision.value++;
   }
 
+  /// Сколько черновиков и правок ремонтов сервер отклонил (включая отклонённые
+  /// сервером снимки [photoErrors]). Фон их не повторяет — обходчик разбирает
+  /// их через единый экран «Не отправлено» или карточку ремонта.
+  final ValueNotifier<int> rejectedRepairsCount = ValueNotifier<int>(0);
+
+  /// Отклонённые черновики ремонтов текущего пользователя.
+  List<PendingRepair> get rejectedRepairDrafts => pendingRepairs
+      .where((draft) => draft.isRejected || draft.photoErrors.isNotEmpty)
+      .toList();
+
+  /// Отклонённые правки ремонтов текущего пользователя.
+  List<PendingRepairUpdate> get rejectedRepairUpdates => myPendingRepairUpdates
+      .where((update) => update.isRejected || update.photoErrors.isNotEmpty)
+      .toList();
+
+  void refreshRejectedRepairsCount() {
+    if (!_isBoxOpenSafe(pendingRepairBox) ||
+        !_isBoxOpenSafe(pendingRepairUpdateBox)) {
+      return;
+    }
+    rejectedRepairsCount.value =
+        rejectedRepairDrafts.length + rejectedRepairUpdates.length;
+  }
+
   /// Повторить одну отклонённую заявку — с листа разбора. Снимает пометку,
   /// заявку берёт следующий проход очереди; откажет сервер снова — пометка
   /// вернётся.
@@ -2941,6 +3026,9 @@ class DataProvider {
       try {
         _queueWatchers.add(box.watch().listen((_) {
           refreshQueueIndicators();
+          if (box == pendingRepairBox || box == pendingRepairUpdateBox) {
+            refreshRejectedRepairsCount();
+          }
         }));
       } on NoSuchMethodError {
         // Тестовая заглушка Box без реализации watch().
@@ -2987,9 +3075,13 @@ class DataProvider {
       usageInFlight: myInFlightUsageCount,
       usageRejected: rejectedUsage.length,
       repairsTotal: drafts.length,
-      repairsRejected: drafts.where((d) => d.isRejected).length,
+      repairsRejected: drafts
+          .where((d) => d.isRejected || d.photoErrors.isNotEmpty)
+          .length,
       repairEditsTotal: edits.length,
-      repairEditsRejected: edits.where((e) => e.isRejected).length,
+      repairEditsRejected: edits
+          .where((e) => e.isRejected || e.photoErrors.isNotEmpty)
+          .length,
       problemReportsPending: pendingReports < 0 ? 0 : pendingReports,
       problemReportsRejected: rejectedReports,
     );
@@ -3004,6 +3096,7 @@ class DataProvider {
     refreshRejectedScansCount();
     refreshRejectedUsageCount();
     refreshRejectedProblemReportsCount();
+    refreshRejectedRepairsCount();
     refreshUnownedLegacyQueueCount();
     invalidateScanTaskCache();
     _refreshActiveRepairsCount();
@@ -6053,6 +6146,78 @@ class DataProvider {
         .where((unit) => unit.value == value)
         .toList()[0]
         .shortName;
+  }
+
+  /// Безопасный поиск полного названия единицы наработки (не бросает на пустом
+  /// справочнике).
+  String? usageUnitDisplayNameOrNull(String unitType) {
+    for (final unit in _usageUnits) {
+      if (unit.value == unitType) return unit.displayName;
+    }
+    for (final unit in usageUnitBox.values) {
+      if (unit.value == unitType) return unit.displayName;
+    }
+    return null;
+  }
+
+  /// Безопасный поиск краткого обозначения единицы наработки.
+  String? usageUnitShortNameOrNull(String unitType) {
+    for (final unit in _usageUnits) {
+      if (unit.value == unitType) return unit.shortName;
+    }
+    for (final unit in usageUnitBox.values) {
+      if (unit.value == unitType) return unit.shortName;
+    }
+    return null;
+  }
+
+  /// Название параметра наработки и краткая единица по локальному кэшу
+  /// оборудования (`inventoryRecords -> usageParameters`). Не возвращает сырой
+  /// UUID: если параметра в кэше уже нет, оба поля равны `null`.
+  ({String? name, String? shortUnit}) usageParameterInfo({
+    String? equipmentUuid,
+    required String parameterUuid,
+  }) {
+    UsageParameter? found;
+    if (equipmentUuid != null && equipmentUuid.isNotEmpty) {
+      for (final record in _inventoryRecords) {
+        if (record.uuid != equipmentUuid) continue;
+        for (final param in record.usageParameters) {
+          if (param.uuid == parameterUuid) {
+            found = param;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    if (found == null) {
+      outer:
+      for (final record in _inventoryRecords) {
+        for (final param in record.usageParameters) {
+          if (param.uuid == parameterUuid) {
+            found = param;
+            break outer;
+          }
+        }
+      }
+    }
+    if (found == null) return (name: null, shortUnit: null);
+    return (
+      name: usageUnitDisplayNameOrNull(found.unitType),
+      shortUnit: usageUnitShortNameOrNull(found.unitType),
+    );
+  }
+
+  /// Название типовой неисправности по её UUID из локального кэша.
+  String? typicalProblemTitleByUuid(String uuid) {
+    for (final problem in _typicalProblems) {
+      if (problem.uuid == uuid) return problem.title;
+    }
+    for (final problem in typicalProblemBox.values) {
+      if (problem.uuid == uuid) return problem.title;
+    }
+    return null;
   }
 
   String? getEquipmentStateName(String stateCode) {

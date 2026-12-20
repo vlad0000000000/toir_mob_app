@@ -42,6 +42,24 @@ enum ScanRetryOutcome {
   authExpired,
 }
 
+/// Исход ручного повтора отклонённой наработки или заявки «Проблема».
+enum QueueRetryOutcome {
+  /// Запись не меняли (уже удалена, чужая или действие к ней не применимо).
+  unchanged,
+
+  /// Запись доставлена на сервер и убрана из очередей.
+  delivered,
+
+  /// Сервер снова отказал по существу — актуальная причина сохранена в боксе.
+  rejected,
+
+  /// Временный сбой связи/сервера — запись осталась в очереди и уйдёт сама.
+  deferred,
+
+  /// Сессия истекла во время повтора (401).
+  authExpired,
+}
+
 /// Офлайн-очереди отправки: осмотры (scans), наработки (usage),
 /// периодические задачи, черновики ремонтов. Перекладывание pending ↔ box +
 /// ретраи.
@@ -1809,7 +1827,9 @@ extension DataProviderOutbox on DataProvider {
         // закрыл ремонт или передал его другому.
         String? serverStatus;
         Repair? server;
-        var kind = RepairConflictKind.other;
+        var kind = isPermanentRepairError(e)
+            ? RepairConflictKind.permanent
+            : RepairConflictKind.other;
         final readSeq = beginRepairRequest();
         try {
           final fresh = await api.getRepair(current.repairUuid);
@@ -1820,14 +1840,17 @@ extension DataProviderOutbox on DataProvider {
             generation: generation,
             requestSeq: readSeq,
           );
-          kind = _conflictKindOf(fresh);
+          final serverKind = _conflictKindOf(fresh);
+          if (serverKind != RepairConflictKind.other) {
+            kind = serverKind;
+          }
         } catch (readError) {
           // Доступа к ремонту больше нет — верный признак передачи другому
           // сотруднику: обходчику отдают только свои и своей должности.
           if (repairErrorMessage(readError) == _noAccessMessage) {
             kind = RepairConflictKind.repairReassigned;
           }
-          // Иначе связь пропала сразу после отказа: вид останется «прочее»,
+          // Иначе связь пропала сразу после отказа: вид останется прежним,
           // экран разрешения это переживёт.
         }
         // Как в ветке 403: за перечитывание могли выйти или сменить аккаунт.
@@ -2942,6 +2965,125 @@ extension DataProviderOutbox on DataProvider {
     });
     if (!updated) return ScanRetryOutcome.unchanged;
     return _finishManualScanRetry(key);
+  }
+
+  /// Отправляет отклонённый из-за размера фото (`File exceeds 10 MB`) осмотр
+  /// без вложений: задача, комментарий, проблема, расход ЗИП и наработка
+  /// доезжают на сервер, а ключ записи в `scanBox` остаётся прежним благодаря
+  /// фиксации `storageKey` в [Scan.withoutFiles].
+  Future<ScanRetryOutcome> resendScanWithoutFiles(String key) async {
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null ||
+          !scan.isRejected ||
+          !DataProvider._ownedBy(scan, stamp) ||
+          (scan.files?.isEmpty ?? true)) {
+        return false;
+      }
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      final next = scan.withoutFiles()
+        ..lastError = null
+        ..lastShortages = null;
+      await scanBox.put(key, next);
+      return true;
+    });
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
+  }
+
+  /// Повторяет отклонённую наработку [key] и ждёт результата свежего прохода
+  /// [syncUsageScansFresh], чтобы UI показал честный исход вместо слепого
+  /// закрытия (сохраняя [retryRejectedUsage] для обратной совместимости).
+  Future<QueueRetryOutcome> retryRejectedUsageNow(String key) async {
+    final usage = scanUsageBox.get(key);
+    if (usage == null || !usage.isRejected || !isMine(usage)) {
+      return QueueRetryOutcome.unchanged;
+    }
+    API.retryConnectionNow();
+    _usageFailureState.remove(key);
+    final pendingCopy = scanUsagePendingBox.get(key);
+    if (pendingCopy != null && isMine(pendingCopy)) {
+      await scanUsagePendingBox.delete(key);
+    }
+    usage.lastError = null;
+    await scanUsageBox.put(key, usage);
+    refreshRejectedUsageCount();
+    await syncUsageScansFresh();
+    if (authExpired.value || !GlobalState.isAuthorized) {
+      return QueueRetryOutcome.authExpired;
+    }
+    final left = scanUsageBox.get(key);
+    if (left != null && left.isRejected) {
+      return QueueRetryOutcome.rejected;
+    }
+    if (left != null || scanUsagePendingBox.containsKey(key)) {
+      return QueueRetryOutcome.deferred;
+    }
+    return QueueRetryOutcome.delivered;
+  }
+
+  /// Повторяет отклонённую заявку «Проблема» [key] и ждёт свежего прохода
+  /// [syncPeriodicTasksFresh], возвращая точный исход для UI.
+  Future<QueueRetryOutcome> retryRejectedProblemReportNow(String key) async {
+    final task = periodicTaskBox.get(key);
+    if (task == null || !task.isRejected || !isMine(task)) {
+      return QueueRetryOutcome.unchanged;
+    }
+    API.retryConnectionNow();
+    _periodicTaskFailureState.remove(key);
+    final pending = periodicTaskPendingBox.get(key);
+    if (pending != null && isMine(pending)) {
+      await periodicTaskPendingBox.delete(key);
+      await stringBox.delete('periodic_task_pending_$key');
+    }
+    await periodicTaskBox.put(key, task.withRejection(null));
+    refreshRejectedProblemReportsCount();
+    await syncPeriodicTasksFresh(requeuePendingNow: true);
+    return _problemReportRetryOutcome(key);
+  }
+
+  /// Пересоздаёт отклонённую по компоненту заявку [key] на всё оборудование и
+  /// ждёт свежего прохода [syncPeriodicTasksFresh], возвращая исход для UI.
+  Future<QueueRetryOutcome> recreateProblemReportWithoutComponentNow(
+    String key,
+  ) async {
+    final task = periodicTaskBox.get(key);
+    if (task == null ||
+        !task.isRejected ||
+        task.componentUuid == null ||
+        !isMine(task)) {
+      return QueueRetryOutcome.unchanged;
+    }
+    API.retryConnectionNow();
+    _periodicTaskFailureState.remove(key);
+    final pending = periodicTaskPendingBox.get(key);
+    if (pending != null && isMine(pending)) {
+      await periodicTaskPendingBox.delete(key);
+      await stringBox.delete('periodic_task_pending_$key');
+    }
+    await periodicTaskBox.put(key, task.withoutComponent(Scan.newEventId()));
+    refreshRejectedProblemReportsCount();
+    await syncPeriodicTasksFresh(requeuePendingNow: true);
+    return _problemReportRetryOutcome(key);
+  }
+
+  QueueRetryOutcome _problemReportRetryOutcome(String key) {
+    if (authExpired.value || !GlobalState.isAuthorized) {
+      return QueueRetryOutcome.authExpired;
+    }
+    final left = periodicTaskBox.get(key);
+    if (left != null && left.isRejected) {
+      return QueueRetryOutcome.rejected;
+    }
+    if (left != null || periodicTaskPendingBox.containsKey(key)) {
+      return QueueRetryOutcome.deferred;
+    }
+    return QueueRetryOutcome.delivered;
   }
   /// Отправляет отклонённый осмотр заново с исправленным расходом ЗИП.
   ///

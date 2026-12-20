@@ -36,6 +36,7 @@ import '../../src/qr/qr_screen.dart';
 import '../../src/knowledge_base/knowledge_base_screen.dart';
 import '../../src/qr/qa_actions.dart';
 import '../../src/qr/qr_result_screen.dart';
+import '../../src/qr/rejected_queue_screen.dart';
 import '../../src/notifications/announcements_service.dart';
 import '../../src/notifications/notifications_screen.dart';
 import '../../src/notifications/notifications_service.dart';
@@ -706,6 +707,19 @@ class MyApp extends StatelessWidget {
         pageBuilder: (context, state) {
           return NoTransitionPage<void>(
             child: const QRActions(key: Key('qr_actions')),
+          );
+        },
+      ),
+      GoRoute(
+        path: '/rejected_queue',
+        pageBuilder: (context, state) {
+          return NoTransitionPage<void>(
+            child: RejectedQueueScreen(
+              key: const Key('rejected_queue'),
+              initialTab: state.extra is RejectedQueueTab
+                  ? state.extra as RejectedQueueTab
+                  : null,
+            ),
           );
         },
       ),

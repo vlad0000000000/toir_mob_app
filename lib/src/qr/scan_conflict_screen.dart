@@ -12,9 +12,11 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../exceptions/app_exceptions.dart';
 import '../model/scan.dart';
+import '../model/typical_problem.dart';
 import '../repairs/repair_delete_dialog.dart';
 import '../repairs/spare_part_picker_sheet.dart';
 import '../utils/company_time.dart';
+import '../utils/quantity_format.dart';
 import '../widgets/component_path_text.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
@@ -57,6 +59,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   String? _frozenShortages;
   bool? _frozenComponentRefused;
   bool? _frozenCanResendWithoutUsage;
+  bool? _frozenCanResendWithoutFiles;
 
   final ScrollController _scrollController = ScrollController();
 
@@ -163,8 +166,44 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// результат на новую задачу не переносим (решение 18.11).
   bool get _isMissed => isTaskMissedReason(_effectiveError);
 
+  /// Проверяющий вернул задачу на доработку ещё раз — прежняя ревизия уже
+  /// устарела. Окончательно: повторять бессмысленно.
+  bool get _isReworkOutdated => isReworkOutdatedReason(_effectiveError);
+
+  /// Конфликт `Idempotency-Key` с другими данными. Окончательно.
+  bool get _isKeyConflict => isKeyConflictReason(_effectiveError);
+
+  /// Фотография превышает серверный лимит 10 МБ (`File exceeds 10 MB`).
+  bool get _isPhotoTooLarge => isPhotoTooLargeReason(_effectiveError);
+
+  /// Повторный отказ по компоненту, когда сбросить компонент уже нельзя
+  /// (например, `resetComponent == true` или компонент уже `null`).
+  bool get _isComponentRefusedFinal =>
+      isComponentRefusalReason(_effectiveError) && !_isComponentRefused;
+
+  /// Непустой комментарий, введённый самим обходчиком.
+  ///
+  /// Исключает автокомментарий осмотра «только наработка» (`Наработка: …`),
+  /// который описывает лишь отклонённое показание и без наработки бессмысленен.
+  bool get _hasUserComment {
+    final trimmed = (_scan.comment ?? '').trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.startsWith('Наработка: ') &&
+        ((_scan.usageUpdates ?? '').isNotEmpty ||
+            (_scan.usageKeys?.isNotEmpty ?? false))) {
+      return false;
+    }
+    return true;
+  }
+
   /// Повтор ничего не даст — кнопки повтора нет, остаётся удалить.
-  bool get _isFinal => _isClosedByOther || _isMissed;
+  bool get _isFinal =>
+      _isClosedByOther ||
+      _isMissed ||
+      _isReworkOutdated ||
+      _isKeyConflict ||
+      _isComponentRefusedFinal ||
+      (_isPhotoTooLarge && !_canResendWithoutFiles);
 
   /// Отказ по компоненту (бэкенд `c5d685d`): повтор как есть даст тот же
   /// ответ — вместо него «Отправить на всё оборудование» или «на цель
@@ -187,15 +226,37 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         ),
       );
 
+  /// Отказ из-за размера фото (> 10 МБ), при том что в осмотре есть другие
+  /// данные (задача, комментарий, проблема, расход ЗИП или наработка), которые
+  /// можно отправить без фотографий.
+  bool get _canResendWithoutFiles =>
+      _isBusy && _frozenCanResendWithoutFiles != null
+          ? _frozenCanResendWithoutFiles!
+          : _isPhotoTooLarge &&
+              (_scan.files?.isNotEmpty ?? false) &&
+              ((_scan.taskUuid ?? '').isNotEmpty ||
+                  _hasUserComment ||
+                  (_scan.actualConsumptions ?? '').isNotEmpty ||
+                  (_scan.isOtherFault ?? false) ||
+                  (_scan.faultUuid ?? '').isNotEmpty ||
+                  (_scan.usageUpdates ?? '').isNotEmpty);
+
+  Future<void> _resendWithoutFiles() => _runRetry(
+        () => GlobalState.dataProvider.resendScanWithoutFiles(
+          widget.scan.key(),
+        ),
+      );
+
   /// Отказ из-за встроенной наработки (`usage_updates`), при том что в осмотре
-  /// есть другие данные (задача, фото, неисправность или расход ЗИП), которые
-  /// можно отправить без наработки, не теряя работу обходчика.
+  /// есть другие данные (задача, комментарий, фото, неисправность или расход
+  /// ЗИП), которые можно отправить без наработки, не теряя работу обходчика.
   bool get _canResendWithoutUsage =>
       _isBusy && _frozenCanResendWithoutUsage != null
           ? _frozenCanResendWithoutUsage!
           : (_scan.usageUpdates ?? '').isNotEmpty &&
               isUsageRefusalReason(_effectiveError) &&
               ((_scan.taskUuid ?? '').isNotEmpty ||
+                  _hasUserComment ||
                   (_scan.files?.isNotEmpty ?? false) ||
                   (_scan.actualConsumptions ?? '').isNotEmpty ||
                   (_scan.isOtherFault ?? false) ||
@@ -208,12 +269,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       );
 
   /// Снимки осмотра. Лежат в записи строками base64 — разбираем один раз на
-  /// экран, а не на каждый кадр. Битый кадр пропускаем: экран должен
-  /// остаться рабочим, а отправка о нём и так скажет.
-  late final List<Uint8List> _photos = [
-    for (final raw in _scan.files ?? const <String>[])
-      if (_decodePhoto(raw) case final bytes?) bytes,
-  ];
+  /// открытие и перечитываем, если снимок сняли при «Отправить без фото».
+  late List<Uint8List> _photos = _decodePhotos();
+
+  List<Uint8List> _decodePhotos() => [
+        for (final raw in _scan.files ?? const <String>[])
+          if (_decodePhoto(raw) case final bytes?) bytes,
+      ];
 
   static Uint8List? _decodePhoto(String raw) {
     try {
@@ -496,7 +558,78 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     return 'Осмотр от $date · $time';
   }
 
+  /// Читаемые строки встроенной наработки (`Scan.usageUpdates`) по локальному
+  /// кэшу оборудования. Никогда не показывает сырой UUID: если параметра уже
+  /// нет в кэше, выводит только значение.
+  List<String> _usageDisplayLines() {
+    final raw = (_scan.usageUpdates ?? '').trim();
+    if (raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final dp = GlobalState.dataProvider;
+      final result = <String>[];
+      for (final item in decoded) {
+        if (item is! Map) continue;
+        final uuid = (item['usage_parameter_uuid'] ?? '').toString().trim();
+        final rawValue = item['current_value'];
+        if (rawValue == null) continue;
+        final parsedNum = rawValue is num
+            ? rawValue.toDouble()
+            : double.tryParse(rawValue.toString().replaceAll(',', '.'));
+        final valueStr = parsedNum != null
+            ? formatQuantity(parsedNum)
+            : rawValue.toString().trim();
+        if (valueStr.isEmpty) continue;
+        final info = uuid.isEmpty
+            ? (name: null, shortUnit: null)
+            : dp.usageParameterInfo(
+                equipmentUuid: _scan.equipmentUuid,
+                parameterUuid: uuid,
+              );
+        final withUnit = (info.shortUnit ?? '').isNotEmpty
+            ? '$valueStr ${info.shortUnit}'
+            : valueStr;
+        result.add(
+          (info.name ?? '').isNotEmpty ? '${info.name}: $withUnit' : withUnit,
+        );
+      }
+      return result;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Название выбранной проблемы («Другое» или типовая по кэшу); `null`, если
+  /// проблема в осмотре не указывалась.
+  String? _problemDisplayLabel() {
+    if (_scan.isOtherFault == true) return TypicalProblem.other.title;
+    final faultUuid = (_scan.faultUuid ?? '').trim();
+    if (faultUuid.isEmpty) return null;
+    return GlobalState.dataProvider.typicalProblemTitleByUuid(faultUuid) ??
+        ScanConflictStrings.unknownTypicalProblem;
+  }
+
+  /// Человекочитаемый приоритет осмотра; `null`, если не задан.
+  String? _priorityDisplayLabel() {
+    switch ((_scan.priority ?? '').trim().toLowerCase()) {
+      case 'low':
+        return Strings.low;
+      case 'medium':
+        return Strings.medium;
+      case 'high':
+        return Strings.high;
+      case 'critical':
+        return 'Критический';
+      default:
+        return null;
+    }
+  }
+
   String _inspectionClipboardText() {
+    final usageLines = _usageDisplayLines();
+    final problemLabel = _problemDisplayLabel();
+    final priorityLabel = _priorityDisplayLabel();
     final lines = <String>[
       _equipmentName(),
       if ((_scan.componentPath ?? '').trim().isNotEmpty)
@@ -505,6 +638,16 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         'Время: ${_two(dt.day)}.${_two(dt.month)} ${_two(dt.hour)}:${_two(dt.minute)}',
       if ((_scan.taskTitle ?? '').trim().isNotEmpty)
         '${ScanConflictStrings.taskLabel}: ${_scan.taskTitle!.trim()}',
+      if (problemLabel != null)
+        '${ScanConflictStrings.problemLabel}: $problemLabel',
+      if (priorityLabel != null)
+        '${ScanConflictStrings.priorityLabel}: $priorityLabel',
+      if (usageLines.length == 1)
+        '${ScanConflictStrings.usageLabel}: ${usageLines.single}'
+      else if (usageLines.length > 1) ...[
+        '${ScanConflictStrings.usageLabel}:',
+        for (final line in usageLines) '- $line',
+      ],
       '${ScanConflictStrings.commentLabel}: '
           '${(_scan.comment ?? '').trim().isEmpty ? ScanConflictStrings.noComment : _scan.comment!.trim()}',
       if (_lines.isEmpty)
@@ -560,23 +703,41 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     );
   }
 
-  String _reasonHintText() => _isClosedByOther
-      ? ScanConflictStrings.closedByOtherHint
-      : _isTakenByOther
-          ? ScanConflictStrings.takenByOtherHint
-          : _isTakenOrClosedLegacy
-              ? ScanConflictStrings.takenOrClosedHint
-              : isNoRightsReason(_effectiveError)
-                  ? ScanConflictStrings.noRightsHint
-                  : _isWithdrawn
-                      ? ScanConflictStrings.withdrawnHint
-                      : _isMissed
-                          ? ScanConflictStrings.missedHint
-                          : _isComponentRefused
-                              ? InspectionComponentStrings.refusedHint
-                              : _canResendWithoutUsage
-                                  ? ScanConflictStrings.usageRefusedHint
-                                  : ScanConflictStrings.genericHint;
+  String _reasonHintText({required bool stockFixed}) => stockFixed
+      ? ScanConflictStrings.stockFixedHint
+      : _isClosedByOther
+          ? ScanConflictStrings.closedByOtherHint
+          : _isTakenByOther
+              ? ScanConflictStrings.takenByOtherHint
+              : _isTakenOrClosedLegacy
+                  ? ScanConflictStrings.takenOrClosedHint
+                  : isNoRightsReason(_effectiveError)
+                      ? ScanConflictStrings.noRightsHint
+                      : _isWithdrawn
+                          ? ScanConflictStrings.withdrawnHint
+                          : _isMissed
+                              ? ScanConflictStrings.missedHint
+                              : _isReworkOutdated
+                                  ? ScanConflictStrings.reworkOutdatedHint
+                                  : _isKeyConflict
+                                      ? ScanConflictStrings.keyConflictHint
+                                      : _isComponentRefused
+                                          ? InspectionComponentStrings
+                                              .refusedHint
+                                          : _isComponentRefusedFinal
+                                              ? ScanConflictStrings
+                                                  .componentRefusedFinalHint
+                                              : _canResendWithoutFiles
+                                                  ? ScanConflictStrings
+                                                      .photoTooLargeWithDataHint
+                                                  : _isPhotoTooLarge
+                                                      ? ScanConflictStrings
+                                                          .photoTooLargeFinalHint
+                                                      : _canResendWithoutUsage
+                                                          ? ScanConflictStrings
+                                                              .usageRefusedHint
+                                                          : ScanConflictStrings
+                                                              .genericHint;
 
   // ── правка расхода ────────────────────────────────────────────────────
 
@@ -708,6 +869,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   void _freezeConflictSnapshot({required bool deleting}) {
     final componentRefused = _isComponentRefused;
     final canResendWithoutUsage = _canResendWithoutUsage;
+    final canResendWithoutFiles = _canResendWithoutFiles;
     setState(() {
       _isBusy = true;
       _isDeleting = deleting;
@@ -715,6 +877,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _frozenShortages = _scan.lastShortages;
       _frozenComponentRefused = componentRefused;
       _frozenCanResendWithoutUsage = canResendWithoutUsage;
+      _frozenCanResendWithoutFiles = canResendWithoutFiles;
     });
   }
 
@@ -726,9 +889,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _frozenShortages = null;
       _frozenComponentRefused = null;
       _frozenCanResendWithoutUsage = null;
+      _frozenCanResendWithoutFiles = null;
       if (reloadConsumptions) {
         _lines = _consumptionsFromScan();
         _originalQuantities = _quantitiesOf(_lines);
+        _photos = _decodePhotos();
       }
     });
   }
@@ -893,6 +1058,9 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     final reasonBg =
         isLight ? cs.errorContainer : cs.error.withValues(alpha: 0.16);
     final taskTitle = (_scan.taskTitle ?? '').trim();
+    final problemLabel = _problemDisplayLabel();
+    final priorityLabel = _priorityDisplayLabel();
+    final usageLines = _usageDisplayLines();
     final commentText = (_scan.comment ?? '').trim().isEmpty
         ? ScanConflictStrings.noComment
         : _scan.comment!.trim();
@@ -903,6 +1071,45 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
           label: ScanConflictStrings.taskLabel,
           child: Text(
             taskTitle,
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.42,
+              fontWeight: FontWeight.w400,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      if (problemLabel != null)
+        _DataFieldRow(
+          label: ScanConflictStrings.problemLabel,
+          child: Text(
+            problemLabel,
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.42,
+              fontWeight: FontWeight.w400,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      if (priorityLabel != null)
+        _DataFieldRow(
+          label: ScanConflictStrings.priorityLabel,
+          child: Text(
+            priorityLabel,
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.42,
+              fontWeight: FontWeight.w400,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      if (usageLines.isNotEmpty)
+        _DataFieldRow(
+          label: ScanConflictStrings.usageLabel,
+          child: Text(
+            usageLines.join('\n'),
             style: TextStyle(
               fontSize: 14,
               height: 1.42,
@@ -1065,7 +1272,9 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 if (shortages.isEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
-                    _reasonHintText(),
+                    _reasonHintText(
+                      stockFixed: _isStockShortage && _hasChanges,
+                    ),
                     style: TextStyle(
                       fontSize: 13,
                       height: 1.45,
@@ -1342,6 +1551,27 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                           : (_scan.taskUuid ?? '').isNotEmpty
                               ? InspectionComponentStrings.sendToTaskTarget
                               : InspectionComponentStrings.sendWithoutComponent,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+              ] else if (_canResendWithoutFiles) ...[
+                SizedBox(
+                  height: 52,
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    onPressed: _isBusy ? null : _resendWithoutFiles,
+                    icon: _isBusy && !_isDeleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.send_rounded),
+                    label: Text(
+                      _isBusy && !_isDeleting
+                          ? ScanConflictStrings.sending
+                          : ScanConflictStrings.sendWithoutFiles,
                     ),
                   ),
                 ),

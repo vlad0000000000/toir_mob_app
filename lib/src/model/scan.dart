@@ -382,6 +382,46 @@ class Scan implements QueueOwned {
         storageKey: storageKey,
       );
 
+  /// Копия без фотографий (`files: null`) с обязательной фиксацией [storageKey].
+  ///
+  /// Используется на экране конфликта при отказе сервера по размеру фото
+  /// (`File exceeds 10 MB`), чтобы отправить остальной осмотр (задачу,
+  /// комментарий, проблему, расход ЗИП или наработку) без потери работы.
+  ///
+  /// Поле `files` входит в `_digest()`, поэтому для записей без `storageKey`
+  /// фиксируем `storageKey: storageKey ?? key()` — иначе изменится `Scan.key()`
+  /// и при следующем `_moveScan` в `scanBox` останется дубликат старой записи.
+  Scan withoutFiles() => Scan(
+        files: null,
+        periodicTaskUuid: periodicTaskUuid,
+        equipmentUuid: equipmentUuid,
+        resultStatus: resultStatus,
+        comment: comment,
+        faultUuid: faultUuid,
+        isOtherFault: isOtherFault,
+        taskUuid: taskUuid,
+        priority: priority,
+        createdAt: createdAt,
+        closedAt: closedAt,
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+        lastError: lastError,
+        lastShortages: lastShortages,
+        eventId: eventId,
+        usageKeys: usageKeys,
+        usageUpdates: usageUpdates,
+        reviewRevision: reviewRevision,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        taskTitle: taskTitle,
+        equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        resetComponent: resetComponent,
+        storageKey: storageKey ?? key(),
+      );
+
   /// Копия с ключом события [id] — для записи прошлой версии без [eventId]
   /// перед первой отправкой (ревью 01.12.2026): иначе повтор после
   /// потерянного ответа создал бы второй осмотр. Остальное — как есть, ключ

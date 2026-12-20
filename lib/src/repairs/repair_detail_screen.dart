@@ -27,6 +27,7 @@ import '../model/repair.dart';
 import '../model/repair_conflict.dart';
 import '../utils/go_router_ext.dart';
 import '../utils/idempotency_key.dart';
+import '../utils/offline_error.dart';
 import '../utils/photo_validation.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/info_dialog.dart';
@@ -732,6 +733,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       ...?pending?.photoErrors,
     };
     if (photoErrors.isNotEmpty) {
+      if (_submittedDraft) {
+        return '${RepairCardStrings.submittedPhotoErrorHint} '
+            '(${photoErrors.values.first})';
+      }
       return 'Удалите или переснимите проблемные фото перед отправкой: '
           '${photoErrors.values.first}';
     }
@@ -2276,7 +2281,13 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// нужен: единственным выходом оставалось удалить черновик.
   RepairConflictKind _conflictKind(
       PendingRepair? draft, PendingRepairUpdate? update) {
-    if (update != null) return update.kind;
+    if (update != null) {
+      if (update.kind == RepairConflictKind.other &&
+          isPermanentRepairReason(update.lastError)) {
+        return RepairConflictKind.permanent;
+      }
+      return update.kind;
+    }
     final rejected = draft!;
     return resolveDraftConflictKind(
       rejected,
@@ -2649,6 +2660,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
   /// загруженные, не теряются — их файлы есть только на телефоне; поля
   /// правки приводятся к серверным ([_dropQueuedFieldsKeepingPhotos]), для
   /// этого нужна свежая карточка, а значит связь.
+  ///
+  /// Если связи нет или сервер не отдал карточку (403/404), не запираем
+  /// обходчика в тупике: предлагаем подождать связь (чтобы сохранить фото)
+  /// либо удалить неотправленную правку целиком вместе с локальными фото.
   Future<void> _discardMine() async {
     final provider = GlobalState.dataProvider;
     final update = _pendingUpdate;
@@ -2660,8 +2675,7 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
         if (!await GlobalState.hasConnectionToServer) {
           if (!mounted) return;
           _endUnsentBusy();
-          _showSnack(
-              message: RepairCardStrings.discardNeedsConnection, ok: false);
+          await _offerFullDeleteAfterDiscardFailure(update, offline: true);
           return;
         }
         final fresh = await API().getRepair(widget.repairUuid);
@@ -2684,6 +2698,64 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       if (!mounted) return;
       _endUnsentBusy(() {
         // Форма — серверная: своё обходчик только что отменил.
+        _userEdited = false;
+      });
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      _endUnsentBusy();
+      if (update.hasPhotoWork && (isOfflineError(e) || isRepairOutOfScope(e))) {
+        await _offerFullDeleteAfterDiscardFailure(
+          update,
+          offline: isOfflineError(e),
+        );
+        return;
+      }
+      _showSnack(message: _messageOf(e), ok: false);
+    }
+  }
+
+  /// Диалог выхода из тупика при 412 + локальные фото, когда загрузить
+  /// серверный ремонт для сохранения фото нельзя (нет связи либо 403/404).
+  Future<void> _offerFullDeleteAfterDiscardFailure(
+    PendingRepairUpdate update, {
+    required bool offline,
+  }) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      icon: offline ? Icons.wifi_off_rounded : Icons.warning_amber_rounded,
+      tone: DialogTone.warning,
+      title: offline
+          ? RepairCardStrings.discardOfflinePhotosTitle
+          : RepairCardStrings.discardNoAccessPhotosTitle,
+      body: offline
+          ? RepairCardStrings.discardOfflinePhotosBody
+          : RepairCardStrings.discardNoAccessPhotosBody,
+      note: RepairStrings.deleteIrreversible,
+      noteTinted: true,
+      confirmLabel: RepairCardStrings.discardDeleteAllConfirm,
+      confirmIcon: Icons.delete_outline_rounded,
+      destructive: true,
+      cancelLabel: offline
+          ? RepairCardStrings.discardWaitConnection
+          : RepairStrings.cancel,
+    );
+    if (!confirmed || !mounted) return;
+    _beginUnsentBusy();
+    try {
+      final deleted = await GlobalState.dataProvider
+          .deletePendingRepairUpdate(widget.repairUuid);
+      if (!mounted) return;
+      if (!deleted) {
+        _endUnsentBusy();
+        _showSnack(
+          message: RepairCardStrings.deleteUnsentIncomplete,
+          ok: false,
+        );
+        await _load();
+        return;
+      }
+      _endUnsentBusy(() {
         _userEdited = false;
       });
       await _load();
@@ -2735,17 +2807,35 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     );
   }
 
+  /// Отправленный черновик заблокирован (`_submittedDraft == true`), а из-за
+  /// проблемных снимков отправка не пройдёт, пока обходчик не вернётся в
+  /// редактирование и не удалит/переснимет кадры (при этом молчаливое удаление
+  /// фото без снятия `submitForReview` сразу унесло бы ремонт на рассмотрение
+  /// без замены снимка).
+  bool _needsReturnToEditing(PendingRepair? draft, bool rejected) =>
+      draft != null &&
+      draft.submitForReview &&
+      (draft.photoErrors.isNotEmpty ||
+          (rejected && draft.kind == RepairConflictKind.photosRejected));
+
   /// Третья кнопка блока — та, что зависит от причины отказа.
   ///
   /// `null` — делать нечего: сервер отказал окончательно, и остаётся только
   /// скопировать данные и удалить. Иначе либо переносим в свой ремонт, либо
-  /// пробуем отправить ещё раз.
+  /// возвращаем черновик в редактирование, либо пробуем отправить ещё раз.
   Widget? _unsentPrimaryAction(
       PendingRepair? draft, PendingRepairUpdate? update, bool rejected) {
     final busy = _isUnsentBusy || _isSaving || _isPhotoBusy;
     // Ремонт больше не виден обходчику — повтор отправки упрётся в тот же
     // отказ. Остаются копирование и удаление: накопленное можно забрать.
     if (_outOfScope) return null;
+    if (_needsReturnToEditing(draft, rejected)) {
+      return ElevatedButton.icon(
+        onPressed: busy ? null : () => _cancelSubmit(draft!),
+        icon: const Icon(Icons.edit_outlined, size: 20),
+        label: const Text(RepairCardStrings.returnToEditing),
+      );
+    }
     if (draft != null && rejected) {
       final kind = _conflictKind(draft, null);
       if (kind.canRecreateWithoutComponent) {
@@ -2988,15 +3078,26 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       ],
       // Отмена отправки — только у черновика: у правки существующего ремонта
       // «Отправить» означает смену статуса на сервере, и локально её не
-      // отменить.
-      if (draft != null && draft.submitForReview) ...[
+      // отменить. Если кнопка «Вернуть в редактирование» уже поднята наверх
+      // как основная, вторую такую же снизу не дублируем.
+      if (draft != null &&
+          draft.submitForReview &&
+          !_needsReturnToEditing(draft, rejected)) ...[
         SizedBox(
           width: double.infinity,
           height: AppConstants.buttonHeight,
           child: OutlinedButton.icon(
             onPressed: busy ? null : () => _cancelSubmit(draft),
-            icon: Icon(Icons.undo_rounded, size: 20, color: cs.onSurface),
-            label: const Text(RepairCardStrings.cancelSubmit),
+            icon: Icon(
+              rejected ? Icons.edit_outlined : Icons.undo_rounded,
+              size: 20,
+              color: cs.onSurface,
+            ),
+            label: Text(
+              rejected
+                  ? RepairCardStrings.returnToEditing
+                  : RepairCardStrings.cancelSubmit,
+            ),
           ),
         ),
         const SizedBox(height: AppConstants.spacingSM),

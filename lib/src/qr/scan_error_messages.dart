@@ -103,6 +103,28 @@ String withdrawnTaskReason(String? refetchedStatus) =>
 bool isTaskMissedReason(String? stored) =>
     stored == ScanQueueStrings.errorTaskMissed;
 
+/// Прежняя формулировка конфликта `Idempotency-Key` из словаря переводов.
+const String _legacyKeyConflict =
+    'Этот осмотр уже был отправлен с другими данными. Сообщите администратору.';
+
+/// Сохранённая причина — устаревшая доработка (`review_revision`). Окончательно.
+bool isReworkOutdatedReason(String? stored) =>
+    stored != null &&
+    scanStoredReason(stored) == ScanQueueStrings.errorReworkOutdated;
+
+/// Сохранённая причина — конфликт `Idempotency-Key` с другими данными. Окончательно.
+bool isKeyConflictReason(String? stored) {
+  if (stored == null) return false;
+  final translated = scanStoredReason(stored);
+  return translated == ScanQueueStrings.errorKeyConflict ||
+      translated == _legacyKeyConflict;
+}
+
+/// Сохранённая причина — фотография превышает 10 МБ (`File exceeds 10 MB`).
+bool isPhotoTooLargeReason(String? stored) =>
+    stored != null &&
+    scanStoredReason(stored) == ScanQueueStrings.errorPhotoTooLarge;
+
 /// Причина отказа, уже лежащая в очереди, — для показа на экране.
 ///
 /// [scanErrorMessage] переводит ошибку в момент отказа, но результат остаётся
@@ -349,9 +371,8 @@ const Map<String, String> _translations = {
   'review_revision': ScanQueueStrings.errorReworkOutdated,
   // Ключ события.
   'Idempotency-Key was already used with a different request':
-      'Этот осмотр уже был отправлен с другими данными. Сообщите '
-          'администратору.',
-  'File exceeds 10 MB': 'Фото больше 10 МБ — переснимите его.',
+      _legacyKeyConflict,
+  'File exceeds 10 MB': ScanQueueStrings.errorPhotoTooLarge,
 };
 
 const List<String> _usageRefusalMarkers = [
@@ -376,6 +397,27 @@ bool isUsageRefusalReason(String? stored) {
   if (text.isEmpty) return false;
   final translated = scanStoredReason(text);
   return _usageRefusalMarkers.any(
+    (marker) => text.contains(marker) || translated.contains(marker),
+  );
+}
+
+const List<String> _finalUsageRefusalMarkers = [
+  'Cannot decrease current_value',
+  'Наработка меньше текущей',
+  'no more than 2 decimal places',
+  'Наработка указана точнее сотых',
+  'A closed inspection cannot accept new usage_updates',
+  'Задача уже закрыта — добавить к ней наработку нельзя',
+];
+
+/// Окончательный отказ отдельной записи наработки — повтор того же числа не
+/// поможет (меньше текущего при запрете уменьшения, >2 знаков после запятой,
+/// закрытая задача).
+bool isFinalUsageRefusalReason(String? stored) {
+  final text = (stored ?? '').trim();
+  if (text.isEmpty) return false;
+  final translated = scanStoredReason(text);
+  return _finalUsageRefusalMarkers.any(
     (marker) => text.contains(marker) || translated.contains(marker),
   );
 }

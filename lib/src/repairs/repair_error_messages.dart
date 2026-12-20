@@ -47,6 +47,14 @@ String repairErrorMessage(Object error) {
       error.errorCode == invalidComponentCode) {
     return repairInvalidComponentMessage;
   }
+  // Страховка перевода нехватки ЗИП: сейчас бэкенд бросает её только при
+  // закрытии ремонта администратором, но при будущем расширении обходчик не
+  // увидит голого «Не удалось выполнить действие».
+  if (error is InsufficientStockException ||
+      (error is ServerFailureException &&
+          error.errorCode == 'insufficient_stock')) {
+    return repairInsufficientStockMessage;
+  }
   final raw = _stripExceptionPrefix(error.toString()).trim();
   for (final entry in _translations.entries) {
     if (raw == entry.key || raw.contains(entry.key)) {
@@ -100,6 +108,43 @@ const String repairKeyConflictMessage =
     'Эта правка уже отправлялась с другими данными. Проверьте карточку '
     'ремонта и внесите изменения заново.';
 
+/// Черновик создания уже отправлялся с другим телом (`Idempotency-Key` занят).
+const String repairDraftKeyConflictMessage =
+    'Этот черновик уже отправлялся с другими данными — ремонт, вероятно, '
+    'уже создан. Проверьте список ремонтов и удалите черновик.';
+
+/// Ремонт, созданный по этому `Idempotency-Key`, уже удалён на сервере.
+const String repairCreatedByKeyDeletedMessage =
+    'Ремонт по этому черновику уже создан и удалён на сервере. Удалите '
+    'черновик или создайте ремонт заново.';
+
+/// Перевод `InsufficientStockError.detail` / `insufficient_stock` для ремонтов.
+const String repairInsufficientStockMessage =
+    'Недостаточно ЗИП на складе для списания';
+
+/// Окончательный отказ сервера по ключу идемпотентности или удалённому
+/// ремонту по ключу — повтор того же запроса никогда не пройдёт.
+bool isPermanentRepairError(Object error) {
+  if (error is ServerFailureException && error.isIdempotencyConflict) {
+    return true;
+  }
+  final raw = _stripExceptionPrefix(error.toString()).trim();
+  return raw.contains(
+        'Idempotency-Key was already used with a different request',
+      ) ||
+      raw.contains(
+        'Repair created with this Idempotency-Key was deleted',
+      );
+}
+
+/// Сохранённый текст причины относится к окончательному отказу
+/// ([RepairConflictKind.permanent]). Нужен и для записей, отклонённых до
+/// появления `permanent`.
+bool isPermanentRepairReason(String? reason) =>
+    reason == repairKeyConflictMessage ||
+    reason == repairDraftKeyConflictMessage ||
+    reason == repairCreatedByKeyDeletedMessage;
+
 /// Выбранный компонент структуры оборудования деактивирован (409
 /// `inactive_component`, бэкенд `f4ed865`).
 const String repairInactiveComponentMessage =
@@ -141,6 +186,12 @@ bool isComponentUnavailableError(Object error) =>
       reason: repairDraftComponentUnavailableMessage,
     );
   }
+  if (isPermanentRepairError(error)) {
+    return (
+      kind: RepairConflictKind.permanent,
+      reason: repairErrorMessage(error),
+    );
+  }
   return (
     kind: RepairConflictKind.other,
     reason: repairErrorMessage(error),
@@ -161,6 +212,9 @@ RepairConflictKind resolveDraftConflictKind(
   if (stored != RepairConflictKind.other) return stored;
   if (draft.lastError == repairDraftComponentUnavailableMessage) {
     return RepairConflictKind.componentUnavailable;
+  }
+  if (isPermanentRepairReason(draft.lastError)) {
+    return RepairConflictKind.permanent;
   }
   if (!isEquipmentBusyMessage(draft.lastError)) {
     return RepairConflictKind.other;
@@ -187,8 +241,9 @@ String repairNotOpenMessage(String? status) {
       return 'Ремонт перенесён и ещё не начался. Изменения уйдут, когда он '
           'начнётся';
     case 'under_review':
-      return 'Ремонт уже на рассмотрении — изменить его нельзя. Данные можно '
-          'скопировать и передать администратору';
+      return 'Ремонт уже на рассмотрении — сейчас его нельзя изменить. '
+          'Если ремонт вернут на доработку, повторите отправку; иначе '
+          'скопируйте данные и передайте администратору';
     case 'closed':
       return 'Ремонт уже закрыт — изменить его нельзя. Данные можно '
           'скопировать и передать администратору';
@@ -308,8 +363,7 @@ const Map<String, String> _translations = {
   // механика вместо электрики. Какой ремонт создал этот черновик, сервер не
   // говорит, поэтому переноса не предлагаем.
   'Idempotency-Key was already used with a different request':
-      'Этот черновик уже отправлялся с другими данными — ремонт, вероятно, '
-          'уже создан. Проверьте список ремонтов и удалите черновик.',
+      repairDraftKeyConflictMessage,
 
   // Доступ и состояние ремонта
   'Repair not found': 'Ремонт не найден',
@@ -340,8 +394,8 @@ const Map<String, String> _translations = {
   // ремонт тем временем удалили. Повтор с тем же ключом сервер не примет
   // никогда — решать обходчику. В вебе текст про окно, здесь — про черновик.
   'Repair created with this Idempotency-Key was deleted':
-      'Ремонт по этому черновику уже создан и удалён на сервере. Удалите '
-          'черновик или создайте ремонт заново.',
+      repairCreatedByKeyDeletedMessage,
+  'Insufficient spare parts in warehouses': repairInsufficientStockMessage,
 
   // Оборудование и справочники
   'Equipment is already in repair': repairEquipmentBusyMessage,

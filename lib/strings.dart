@@ -535,6 +535,25 @@ class RepairCardStrings {
       'Отправлено на рассмотрение — уйдёт, как только появится связь. Чтобы '
       'снова править, отмените отправку.';
   static const String cancelSubmit = 'Отменить отправку';
+  static const String returnToEditing = 'Вернуть в редактирование';
+  static const String submittedPhotoErrorHint =
+      'Нажмите «Вернуть в редактирование», чтобы удалить или переснять '
+      'проблемные фото.';
+  static const String discardOfflinePhotosTitle =
+      'Нет связи для сохранения фото';
+  static const String discardOfflinePhotosBody =
+      'Чтобы отменить правку и сохранить неотправленные фото, нужно загрузить '
+      'актуальный ремонт с сервера. Без связи можно подождать интернет либо '
+      'удалить неотправленную правку целиком вместе с локальными фото.';
+  static const String discardNoAccessPhotosTitle =
+      'Не удалось загрузить ремонт';
+  static const String discardNoAccessPhotosBody =
+      'Сервер не отдал актуальный ремонт (нет доступа или ремонт удалён), '
+      'поэтому сохранить локальные фото поверх него не получится. Вы можете '
+      'оставить запись либо удалить неотправленную правку целиком вместе с '
+      'локальными фото.';
+  static const String discardDeleteAllConfirm = 'Удалить правку и фото';
+  static const String discardWaitConnection = 'Подождать связи';
   static const String commentHint = 'Что было сделано во время ремонта';
   static const String claim = 'Взять в работу';
   static const String save = 'Сохранить';
@@ -918,6 +937,10 @@ class ScanQueueStrings {
       'Эта запись уже отправлялась с другими данными. Удалите её и внесите '
       'заново.';
 
+  /// Фотография в осмотре превышает серверный лимит 10 МБ (413).
+  static const String errorPhotoTooLarge =
+      'Фото больше 10 МБ — переснимите его.';
+
   static const String rejectedTitle = 'Осмотры не отправлены';
   static const String rejectedAction = 'Разобраться';
   static const String rejectedUnknownEquipment = 'Оборудование не указано';
@@ -975,6 +998,14 @@ class UsageQueueStrings {
       'Наработка: ${readings.join(', ')}';
 
   static const String retry = 'Повторить';
+  static const String sentSuccess = 'Показание отправлено';
+  static const String deferredOffline =
+      'Нет связи с сервером — показание сохранено в очереди и отправится '
+      'автоматически';
+  static const String retryFailed =
+      'Не удалось повторить отправку. Попробуйте ещё раз.';
+  static const String linkedInspectionNote =
+      'Связан с ожидающим осмотром («только наработка»)';
   static const String delete = 'Удалить';
   static const String deleteTitle = 'Удалить наработку?';
 
@@ -1042,6 +1073,32 @@ class ScanConflictStrings {
       '(фотографии, комментарий и расход ЗИП) без наработки, а верное '
       'показание внести позже.';
 
+  /// Отправить осмотр без фотографий при отказе по размеру файла (> 10 МБ),
+  /// если в осмотре есть другие данные.
+  static const String sendWithoutFiles = 'Отправить без фото';
+  static const String photoTooLargeWithDataHint =
+      'Снимок превышает допустимый размер 10 МБ. Можно отправить осмотр без '
+      'фото либо удалить его и переснять заново.';
+  static const String photoTooLargeFinalHint =
+      'Снимок превышает допустимый размер 10 МБ, а других данных в осмотре '
+      'нет. Удалите запись и переснимите фото.';
+
+  /// Подсказки для окончательных отказов (без кнопки «Повторить отправку»).
+  static const String reworkOutdatedHint =
+      'Пока осмотр ждал отправки, проверяющий снова вернул задачу на '
+      'доработку. Скопируйте важное, удалите этот осмотр и выполните задачу '
+      'заново.';
+  static const String keyConflictHint =
+      'Этот осмотр уже отправлялся на сервер с другими данными. Скопируйте '
+      'важное, удалите запись и при необходимости внесите осмотр заново.';
+  static const String componentRefusedFinalHint =
+      'Компонент недоступен, и отправить осмотр без него сервер также не '
+      'принял. Скопируйте важное для руководителя и удалите осмотр.';
+
+  /// Подсказка после уменьшения расхода ЗИП до остатков на складе.
+  static const String stockFixedHint =
+      'Количество приведено к остаткам — нажмите «Отправить исправленное».';
+
   static const String delete = 'Удалить осмотр';
   static const String deleteTitle = 'Удалить осмотр?';
   static const String deleteBody =
@@ -1092,6 +1149,10 @@ class ScanConflictStrings {
 
   static const String photosLabel = 'Фотографии';
   static const String taskLabel = 'Задача';
+  static const String usageLabel = 'Наработка';
+  static const String problemLabel = 'Проблема';
+  static const String priorityLabel = 'Приоритет';
+  static const String unknownTypicalProblem = 'Типовая неисправность';
 
   /// Задачу закрыл другой исполнитель — повтор не поможет, кнопки повтора
   /// нет. Обходчику важно знать, что работа сделана, и что его данные можно
@@ -1293,6 +1354,14 @@ class ProblemReportStrings {
   static const String unknownEquipment = 'Оборудование не указано';
   static const String noComment = 'Без комментария';
   static const String retry = 'Повторить';
+  static const String copy = 'Скопировать';
+  static const String copiedSnack = 'Данные заявки скопированы в буфер';
+  static const String sentSuccess = 'Заявка отправлена';
+  static const String deferredOffline =
+      'Нет связи с сервером — заявка сохранена в очереди и отправится '
+      'автоматически';
+  static const String retryFailed =
+      'Не удалось повторить отправку. Попробуйте ещё раз.';
   static const String delete = 'Удалить';
   static const String deleteTitle = 'Удалить заявку?';
 
@@ -1368,6 +1437,28 @@ class DialogStrings {
       : 'Из очереди будут удалены неотправленные осмотры ($count). Фотографии '
           'и комментарии к ним не восстановятся.';
   static const String resetScansConfirm = 'Сбросить';
+  static String resetScansBreakdownBody({
+    required int waiting,
+    required int rejected,
+  }) {
+    final parts = <String>[
+      if (waiting > 0) 'Ждут связи: $waiting',
+      if (rejected > 0) 'Отклонены сервером: $rejected',
+    ];
+    final summary = parts.join(' · ');
+    if (waiting > 0 && rejected > 0) {
+      return '$summary.\n\n'
+          'Осмотры, ждущие связи, отправятся автоматически — их не '
+          'обязательно удалять.';
+    }
+    return '$summary.\n\n'
+        'Фотографии и комментарии к удалённым осмотрам не восстановятся.';
+  }
+
+  static String resetScansRejectedOnlyConfirm(int count) =>
+      'Удалить только отклонённые ($count)';
+  static String resetScansAllConfirm(int count) => 'Удалить все ($count)';
+  static const String rejectedScansReset = 'Отклонённые осмотры удалены';
   static const String resetScansEmpty = 'Неотправленных осмотров нет';
   /// Освободившихся задач нет в кэше: их удаляла прошлая версия при
   /// постановке осмотра в очередь (ревью 01.12.2026).
@@ -1859,4 +1950,29 @@ class InspectionComponentStrings {
   /// Ошибка локальной записи пакета осмотра в Hive.
   static const String saveFailedRetry =
       'Не удалось сохранить осмотр. Нажмите «Отправить» ещё раз.';
+}
+
+/// Единая полоса и экран «Не отправлено» — сводный разбор отклонённых сервером
+/// осмотров, ремонтов, наработки и заявок «Проблема».
+class RejectedQueueStrings {
+  RejectedQueueStrings._();
+
+  static const String screenTitle = 'Не отправлено';
+
+  static const String bannerTitle = 'Не удалось отправить данные';
+  static const String bannerSubtitle = 'Нажмите, чтобы посмотреть подробнее';
+
+  static const String tabScans = 'Осмотры';
+  static const String tabRepairs = 'Ремонты';
+  static const String tabUsage = 'Наработка';
+  static const String tabProblemReports = 'Заявки';
+
+  static const String emptyTitle = 'Все записи разобраны';
+  static const String emptyHint = 'Отклонённых сервером данных больше нет.';
+  static const String backHome = 'На главную';
+
+  /// Кнопка в отчёте ручной синхронизации при наличии отклонённых записей.
+  static const String syncResolveAll = 'Разобрать неотправленное';
+
+  static const String repairEditLabel = 'Правка ремонта';
 }

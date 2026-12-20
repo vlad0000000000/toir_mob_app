@@ -264,7 +264,7 @@ class PeriodicTaskRequestAdapter extends TypeAdapter<PeriodicTaskRequest> {
       customRoleIds: reader.read()?.cast<int>(),
       nextDueAt: reader.read(),
       params: Map<String, dynamic>.from(reader.read()),
-      photos: reader.read().cast<String>(),
+      photos: (reader.read() as List?)?.cast<String>(),
       // Поля добавлены позже — у записей прошлой версии их нет. Объект
       // верхнего уровня (свой бокс), поэтому дочитать конец записи безопасно.
       eventId: reader.availableBytes > 0 ? reader.read() as String? : null,

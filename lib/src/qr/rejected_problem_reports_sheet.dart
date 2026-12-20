@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../global_state.dart';
 import '../../strings.dart';
@@ -72,6 +73,25 @@ class _RejectedProblemReportsSheetState
       _busyKeys.remove(key);
       if (mounted) setState(() {});
     }
+  }
+
+  Future<void> _copy(PeriodicTaskRequest task) async {
+    final equipment = _equipmentName(task.equipmentUuid);
+    final description = (task.description ?? '').trim();
+    final component = (task.componentPath ?? '').trim();
+    final text = [
+      equipment,
+      if (component.isNotEmpty)
+        '${InspectionComponentStrings.title}: $component',
+      '${ScanConflictStrings.commentLabel}: '
+          '${description.isEmpty ? ProblemReportStrings.noComment : description}',
+      'Причина отказа: ${problemReportStoredReason(task.rejectedReason)}',
+    ].join('\n');
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(content: Text(ProblemReportStrings.copiedSnack)),
+    );
   }
 
   Future<void> _delete(PeriodicTaskRequest task) async {
@@ -176,28 +196,45 @@ class _RejectedProblemReportsSheetState
                         style: tt.bodySmall?.copyWith(color: cs.error),
                       ),
                       const SizedBox(height: AppConstants.spacingSM),
+                      if ((task.componentUuid != null &&
+                              isComponentRefusalReason(task.rejectedReason)) ||
+                          (task.description ?? '').length <= 500) ...[
+                        SizedBox(
+                          width: double.infinity,
+                          child: task.componentUuid != null &&
+                                  isComponentRefusalReason(task.rejectedReason)
+                              ? OutlinedButton(
+                                  onPressed: _busyKeys.contains(task.key())
+                                      ? null
+                                      : () => _recreateWithoutComponent(task),
+                                  child: const Text(
+                                    InspectionComponentStrings
+                                        .createWithoutComponent,
+                                  ),
+                                )
+                              : OutlinedButton(
+                                  onPressed: _busyKeys.contains(task.key())
+                                      ? null
+                                      : () => _retry(task),
+                                  child:
+                                      const Text(ProblemReportStrings.retry),
+                                ),
+                        ),
+                        const SizedBox(height: AppConstants.spacingXS),
+                      ],
                       Row(
                         children: [
                           Expanded(
-                            child: task.componentUuid != null &&
-                                    isComponentRefusalReason(
-                                        task.rejectedReason)
-                                ? OutlinedButton(
-                                    onPressed: _busyKeys.contains(task.key())
-                                        ? null
-                                        : () => _recreateWithoutComponent(task),
-                                    child: const Text(
-                                      InspectionComponentStrings
-                                          .createWithoutComponent,
-                                    ),
-                                  )
-                                : OutlinedButton(
-                                    onPressed: _busyKeys.contains(task.key())
-                                        ? null
-                                        : () => _retry(task),
-                                    child:
-                                        const Text(ProblemReportStrings.retry),
-                                  ),
+                            child: OutlinedButton.icon(
+                              onPressed: _busyKeys.contains(task.key())
+                                  ? null
+                                  : () => _copy(task),
+                              icon: const Icon(
+                                Icons.content_copy_rounded,
+                                size: 16,
+                              ),
+                              label: const Text(ProblemReportStrings.copy),
+                            ),
                           ),
                           const SizedBox(width: AppConstants.spacingSM),
                           Expanded(
