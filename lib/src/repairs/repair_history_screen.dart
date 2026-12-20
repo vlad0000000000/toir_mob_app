@@ -308,7 +308,6 @@ class _ChangesCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     return Container(
       // Карточка на всю ширину ленты, строки прижаты влево: у всех событий
       // карточки одного размера, подписи и значения — в один столбец.
@@ -333,7 +332,12 @@ class _ChangesCard extends StatelessWidget {
                 children: [
                   Text(
                     change.label,
-                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      height: 1.3,
+                      color: cs.onSurface,
+                    ),
                   ),
                   const SizedBox(height: 6),
                   _ChangeValue(change: change),
@@ -372,13 +376,13 @@ class _ChangeValue extends StatelessWidget {
     } else {
       to = Text(
         change.to,
-        style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+        style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
       );
       if (from != null) {
         was = Text(
           from,
           style: tt.bodyMedium?.copyWith(
-            color: cs.onSurfaceVariant,
+            color: cs.onSurfaceVariant.withValues(alpha: 0.7),
             decoration: TextDecoration.lineThrough,
           ),
         );

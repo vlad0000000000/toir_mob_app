@@ -1001,9 +1001,11 @@ class _ReworkCard extends StatelessWidget {
           padding: const EdgeInsets.only(top: AppConstants.spacingSM),
           child: Text(
             text,
-            style: tt.labelSmall?.copyWith(
-              color: cs.onSurfaceVariant,
-              letterSpacing: 0.4,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              height: 1.3,
+              color: cs.onSurface,
             ),
           ),
         );
@@ -1060,15 +1062,20 @@ class _ReworkCard extends StatelessWidget {
               ),
             if (comment.isNotEmpty) ...[
               label(ReworkStrings.previousComment),
-              Text(comment, style: tt.bodyMedium),
+              const SizedBox(height: 2),
+              Text(
+                comment,
+                style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+              ),
             ],
             if (consumption.isNotEmpty) ...[
               label(ReworkStrings.previousConsumption),
+              const SizedBox(height: 2),
               for (final item in consumption)
                 Text(
                   '${item.sparePartName} × '
                   '${formatConsumptionQuantity(item.quantity)}',
-                  style: tt.bodyMedium,
+                  style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 ),
             ],
             if (task.photos.isNotEmpty) ...[

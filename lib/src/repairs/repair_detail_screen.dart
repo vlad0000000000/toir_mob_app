@@ -3621,10 +3621,18 @@ class _Field extends StatelessWidget {
       children: [
         Text(
           label,
-          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+          style: TextStyle(
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
+            height: 1.3,
+            color: cs.onSurface,
+          ),
         ),
         const SizedBox(height: 2),
-        Text(value, style: tt.bodyLarge),
+        Text(
+          value,
+          style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+        ),
       ],
     );
   }

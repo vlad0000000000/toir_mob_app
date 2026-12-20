@@ -401,14 +401,17 @@ class _DetailRow extends StatelessWidget {
           children: [
             Text(
               label,
-              style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+              style: tt.bodyMedium?.copyWith(
+                color: cs.onSurface,
+                fontWeight: FontWeight.w600,
+              ),
             ),
             const SizedBox(width: AppConstants.spacingMD),
             Expanded(
               child: Text(
                 text,
                 textAlign: TextAlign.right,
-                style: tt.bodyMedium,
+                style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
               ),
             ),
           ],

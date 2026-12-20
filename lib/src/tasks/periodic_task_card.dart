@@ -303,7 +303,7 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
                       style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w400,
-                        color: cs.onSurface,
+                        color: cs.onSurfaceVariant,
                         height: 1.45,
                       ),
                     ),
@@ -567,8 +567,8 @@ class _KeyFactsCard extends StatelessWidget {
                   value: deadline!,
                   valueStyle: TextStyle(
                     fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: overdue ? cs.error : cs.onSurface,
+                    fontWeight: overdue ? FontWeight.w600 : FontWeight.w400,
+                    color: overdue ? cs.error : cs.onSurfaceVariant,
                     height: 1.35,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
@@ -585,8 +585,8 @@ class _KeyFactsCard extends StatelessWidget {
                   value: lastRun!,
                   valueStyle: TextStyle(
                     fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                    color: cs.onSurface,
+                    fontWeight: FontWeight.w400,
+                    color: cs.onSurfaceVariant,
                     height: 1.35,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
@@ -611,8 +611,8 @@ class _KeyFactsCard extends StatelessWidget {
           value: deadline!,
           valueStyle: TextStyle(
             fontSize: 13,
-            fontWeight: FontWeight.w600,
-            color: overdue ? cs.error : cs.onSurface,
+            fontWeight: overdue ? FontWeight.w600 : FontWeight.w400,
+            color: overdue ? cs.error : cs.onSurfaceVariant,
             height: 1.35,
             fontFeatures: const [FontFeature.tabularFigures()],
           ),
@@ -651,8 +651,8 @@ class _KeyFactsCard extends StatelessWidget {
                   value: lastRun!,
                   valueStyle: TextStyle(
                     fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                    color: cs.onSurface,
+                    fontWeight: FontWeight.w400,
+                    color: cs.onSurfaceVariant,
                     height: 1.35,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
@@ -670,8 +670,8 @@ class _KeyFactsCard extends StatelessWidget {
             value: lastRun!,
             valueStyle: TextStyle(
               fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: cs.onSurface,
+              fontWeight: FontWeight.w400,
+              color: cs.onSurfaceVariant,
               height: 1.35,
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
@@ -698,10 +698,10 @@ class _KeyFactsCard extends StatelessWidget {
               Text(
                 TaskCardStrings.locationLabel,
                 style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w500,
-                  color: cs.onSurfaceVariant,
-                  height: 1.25,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                  height: 1.3,
                 ),
               ),
               if (equipmentName.isNotEmpty) ...[
@@ -710,8 +710,8 @@ class _KeyFactsCard extends StatelessWidget {
                   equipmentName,
                   style: TextStyle(
                     fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurface,
+                    fontWeight: FontWeight.w400,
+                    color: cs.onSurfaceVariant,
                     height: 1.35,
                   ),
                 ),
@@ -735,22 +735,19 @@ class _KeyFactsCard extends StatelessWidget {
                             TaskComponentGlyph.block(
                               size: 12,
                               strokeWidth: 2.5,
-                              color: cs.onSurface,
+                              color: cs.onSurfaceVariant,
                             )
                           else if (i == 1)
                             TaskComponentGlyph.node(
                               size: 11,
                               strokeWidth: 2.5,
-                              color: cs.onSurface,
+                              color: cs.onSurfaceVariant,
                             )
                           else
                             TaskComponentGlyph.subnode(
                               size: 10,
                               strokeWidth: 2.6,
-                              color: Theme.of(context).brightness ==
-                                      Brightness.light
-                                  ? const Color(0xFF525252)
-                                  : cs.onSurface.withValues(alpha: 0.78),
+                              color: cs.onSurfaceVariant,
                             ),
                           const SizedBox(width: 5),
                           Flexible(
@@ -758,8 +755,8 @@ class _KeyFactsCard extends StatelessWidget {
                               componentSegments[i],
                               style: TextStyle(
                                 fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: cs.onSurface,
+                                fontWeight: FontWeight.w400,
+                                color: cs.onSurfaceVariant,
                                 height: 1.35,
                               ),
                             ),
@@ -869,10 +866,10 @@ class _FactCell extends StatelessWidget {
           Text(
             label,
             style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-              color: cs.onSurfaceVariant,
-              height: 1.25,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: cs.onSurface,
+              height: 1.3,
             ),
           ),
           const SizedBox(height: 3),
@@ -881,8 +878,8 @@ class _FactCell extends StatelessWidget {
             style: valueStyle ??
                 TextStyle(
                   fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                  color: cs.onSurface,
+                  fontWeight: FontWeight.w400,
+                  color: cs.onSurfaceVariant,
                   height: 1.35,
                 ),
           ),
