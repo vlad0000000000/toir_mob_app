@@ -996,8 +996,8 @@ class ScanConflictStrings {
   static const String reasonLabel = 'ПРИЧИНА ОТКАЗА';
   static const String dataLabel = 'ВАШИ ДАННЫЕ';
   static const String shortageLabel = 'ЧЕГО НЕ ХВАТАЕТ НА СКЛАДЕ';
-  static const String commentLabel = 'КОММЕНТАРИЙ';
-  static const String consumptionLabel = 'ФАКТИЧЕСКИЙ РАСХОД ЗИП';
+  static const String commentLabel = 'Комментарий';
+  static const String consumptionLabel = 'Фактический расход ЗИП';
   static const String noComment = 'Без комментария';
   static const String noConsumption = 'Расход не указан';
 
@@ -1007,6 +1007,9 @@ class ScanConflictStrings {
       'повторите отправку — осмотр всё это время хранится на устройстве.';
   static const String copy = 'Скопировать список';
   static const String copied = 'Список скопирован';
+  static const String copyData = 'Скопировать данные осмотра';
+  static const String dataCopied = 'Данные скопированы';
+  static const String dataCopiedSnack = 'Данные осмотра скопированы в буфер';
 
   static const String retry = 'Повторить отправку';
   static const String sending = 'Отправка…';
@@ -1087,8 +1090,8 @@ class ScanConflictStrings {
       'Результат с фото будет удалён с телефона безвозвратно. Пропущенная '
       'задача на сервере уже закрыта для выполнения.';
 
-  static const String photosLabel = 'ФОТО';
-  static const String taskLabel = 'ЗАДАЧА';
+  static const String photosLabel = 'Фотографии';
+  static const String taskLabel = 'Задача';
 
   /// Задачу закрыл другой исполнитель — повтор не поможет, кнопки повтора
   /// нет. Обходчику важно знать, что работа сделана, и что его данные можно
@@ -1101,9 +1104,8 @@ class ScanConflictStrings {
   /// Задачу взял другой, но не закрыл — её могут вернуть. Осмотр не
   /// удаляем сразу: после переназначения его можно отправить.
   static const String takenByOtherHint =
-      'Задачу сейчас выполняет другой исполнитель. Если её переназначат на '
-      'вас, нажмите «Повторить отправку». Если нет — уточните у руководителя и '
-      'удалите осмотр.';
+      'Если задачу переназначат обратно на вас — нажмите «Повторить отправку». '
+      'Если нет — скопируйте данные для руководителя и удалите осмотр.';
 
   /// Отказ, сохранённый прошлой версией: взял задачу другой или уже закрыл —
   /// неизвестно. Повтор и выясняет: сервер ответит точно.

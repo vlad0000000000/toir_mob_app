@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../global_state.dart';
 import '../../strings.dart';
@@ -12,6 +14,7 @@ import '../exceptions/app_exceptions.dart';
 import '../model/scan.dart';
 import '../repairs/repair_delete_dialog.dart';
 import '../repairs/spare_part_picker_sheet.dart';
+import '../utils/company_time.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'scan_error_messages.dart';
@@ -42,6 +45,8 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     with HoldsSessionSignOut<ScanConflictScreen> {
   bool _isBusy = false;
   bool _isDeleting = false;
+  bool _dataCopied = false;
+  Timer? _copiedResetTimer;
 
   /// Снимок состояния конфликта на время запроса: методы повтора сразу
   /// очищают `lastError`, `lastShortages`, `componentUuid` или `usageUpdates`
@@ -104,6 +109,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
 
   @override
   void dispose() {
+    _copiedResetTimer?.cancel();
     _scrollController.dispose();
     super.dispose();
   }
@@ -467,6 +473,110 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     );
   }
 
+  static String _two(int n) => n.toString().padLeft(2, '0');
+
+  DateTime? _scanTimestamp() {
+    final raw = (_scan.closedAt ?? '').trim().isNotEmpty
+        ? _scan.closedAt!.trim()
+        : (_scan.createdAt ?? '').trim();
+    if (raw.isEmpty) return null;
+    final parsed = DateTime.tryParse(raw);
+    if (parsed == null) return null;
+    return CompanyTime.of(parsed);
+  }
+
+  String? _headerSubtitle() {
+    final comp = (_scan.componentPath ?? '').trim();
+    final dt = _scanTimestamp();
+    if (dt == null) return comp.isEmpty ? null : comp;
+    final date = '${_two(dt.day)}.${_two(dt.month)}';
+    final time = '${_two(dt.hour)}:${_two(dt.minute)}';
+    if (comp.isNotEmpty) return '$comp · $date $time';
+    return 'Осмотр от $date · $time';
+  }
+
+  String _inspectionClipboardText() {
+    final lines = <String>[
+      _equipmentName(),
+      if ((_scan.componentPath ?? '').trim().isNotEmpty)
+        '${InspectionComponentStrings.title}: ${_scan.componentPath!.trim()}',
+      if (_scanTimestamp() case final dt?)
+        'Время: ${_two(dt.day)}.${_two(dt.month)} ${_two(dt.hour)}:${_two(dt.minute)}',
+      if ((_scan.taskTitle ?? '').trim().isNotEmpty)
+        '${ScanConflictStrings.taskLabel}: ${_scan.taskTitle!.trim()}',
+      '${ScanConflictStrings.commentLabel}: '
+          '${(_scan.comment ?? '').trim().isEmpty ? ScanConflictStrings.noComment : _scan.comment!.trim()}',
+      if (_lines.isEmpty)
+        '${ScanConflictStrings.consumptionLabel}: ${ScanConflictStrings.noConsumption}'
+      else ...[
+        '${ScanConflictStrings.consumptionLabel}:',
+        for (final line in _lines)
+          '- ${line.sparePartName}: ${_withUnit(line.quantity, line.unitName ?? '')}',
+      ],
+      'Причина отказа: $_reason',
+    ];
+    return lines.join('\n');
+  }
+
+  Future<void> _copyInspectionData() async {
+    await Clipboard.setData(ClipboardData(text: _inspectionClipboardText()));
+    if (!mounted) return;
+    _copiedResetTimer?.cancel();
+    setState(() => _dataCopied = true);
+    _copiedResetTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _dataCopied = false);
+    });
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    final cs = Theme.of(context).colorScheme;
+    messenger.clearSnackBars();
+    messenger.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 3),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: cs.inverseSurface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+        ),
+        content: Row(
+          children: [
+            Icon(Icons.check_rounded, size: 18, color: cs.primary),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                ScanConflictStrings.dataCopiedSnack,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                  color: cs.onInverseSurface,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _reasonHintText() => _isClosedByOther
+      ? ScanConflictStrings.closedByOtherHint
+      : _isTakenByOther
+          ? ScanConflictStrings.takenByOtherHint
+          : _isTakenOrClosedLegacy
+              ? ScanConflictStrings.takenOrClosedHint
+              : isNoRightsReason(_effectiveError)
+                  ? ScanConflictStrings.noRightsHint
+                  : _isWithdrawn
+                      ? ScanConflictStrings.withdrawnHint
+                      : _isMissed
+                          ? ScanConflictStrings.missedHint
+                          : _isComponentRefused
+                              ? InspectionComponentStrings.refusedHint
+                              : _canResendWithoutUsage
+                                  ? ScanConflictStrings.usageRefusedHint
+                                  : ScanConflictStrings.genericHint;
+
   // ── правка расхода ────────────────────────────────────────────────────
 
   void _changeQuantity(int index, double delta) {
@@ -777,10 +887,145 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         ? _shortages(_lines)
         : const <(String, double, double, String)>[];
 
+    final headerSub = _headerSubtitle();
+    final isLight = Theme.of(context).brightness == Brightness.light;
+    final reasonBg =
+        isLight ? cs.errorContainer : cs.error.withValues(alpha: 0.16);
+    final taskTitle = (_scan.taskTitle ?? '').trim();
+    final commentText = (_scan.comment ?? '').trim().isEmpty
+        ? ScanConflictStrings.noComment
+        : _scan.comment!.trim();
+
+    final dataRows = <Widget>[
+      if (taskTitle.isNotEmpty)
+        _DataFieldRow(
+          label: ScanConflictStrings.taskLabel,
+          child: Text(
+            taskTitle,
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.42,
+              fontWeight: FontWeight.w400,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      _DataFieldRow(
+        label: ScanConflictStrings.commentLabel,
+        child: Text(
+          commentText,
+          style: TextStyle(
+            fontSize: 14,
+            height: 1.42,
+            fontWeight: FontWeight.w400,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+      ),
+      if (_photos.isNotEmpty)
+        _DataFieldRow(
+          label: ScanConflictStrings.photosLabel,
+          spacing: 6,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Wrap(
+              spacing: AppConstants.spacingSM,
+              runSpacing: AppConstants.spacingSM,
+              children: [
+                for (final bytes in _photos)
+                  GestureDetector(
+                    onTap: () => _showPhoto(bytes),
+                    child: Container(
+                      width: 68,
+                      height: 68,
+                      decoration: BoxDecoration(
+                        borderRadius:
+                            BorderRadius.circular(AppConstants.radiusSM),
+                        border: Border.all(color: cs.outlineVariant, width: 1),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Image.memory(
+                        bytes,
+                        width: 68,
+                        height: 68,
+                        fit: BoxFit.cover,
+                        cacheWidth: 204,
+                        gaplessPlayback: true,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      _DataFieldRow(
+        label: ScanConflictStrings.consumptionLabel,
+        spacing: _lines.isNotEmpty || _canEditConsumption ? 6 : 4,
+        child: _canEditConsumption
+            ? SparePartConsumptionSection(
+                lines: _lines,
+                editable: !_isBusy,
+                hasNorm: false,
+                canFillFromNorm: false,
+                showStockWarnings: false,
+                writeOffNote: InspectionConsumptionStrings.writeOffNote,
+                emptyNote: ScanConflictStrings.noConsumption,
+                onAdd: _addPosition,
+                onFillFromNorm: () {},
+                onChangeQuantity: _changeQuantity,
+                onSetQuantity: _setQuantity,
+                onRemove: _removePosition,
+                secondaryAction: ConsumptionSecondaryAction(
+                  icon: Icons.south_rounded,
+                  label: ScanConflictStrings.reduceToAvailable,
+                  below: true,
+                  onPressed:
+                      _isBusy || !_canReduce ? null : _reduceToAvailable,
+                ),
+              )
+            : _lines.isEmpty
+                ? Text(
+                    ScanConflictStrings.noConsumption,
+                    style: TextStyle(
+                      fontSize: 14,
+                      height: 1.42,
+                      fontWeight: FontWeight.w400,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  )
+                : Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < _lines.length; i++) ...[
+                          if (i > 0) const SizedBox(height: 8),
+                          _ReadOnlyZipCard(
+                            name: _lines[i].sparePartName,
+                            quantityLabel: _withUnit(
+                              _lines[i].quantity,
+                              _lines[i].unitName ?? '',
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+      ),
+    ];
+
     return Scaffold(
       appBar: AppBar(
         leading: BackButton(onPressed: _close),
         title: const Text(ScanConflictStrings.title),
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(
+            height: 1,
+            thickness: 1,
+            color: cs.outlineVariant,
+          ),
+        ),
       ),
       body: ListView(
         controller: _scrollController,
@@ -788,33 +1033,51 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
           AppConstants.spacingMD,
           AppConstants.spacingMD,
           AppConstants.spacingMD,
-          AppConstants.spacingXL,
+          20,
         ),
         children: [
-          _Label(ScanConflictStrings.reasonLabel),
+          const _Label(ScanConflictStrings.reasonLabel),
           const SizedBox(height: AppConstants.spacingSM),
-          // Без значка и по центру — как все полосы-пояснения в приложении:
-          // значок повторял бы подпись «ПРИЧИНА ОТКАЗА», стоящую прямо над
-          // ним, а прижатый влево текст оставлял справа пустое поле.
+          // Объединённая плашка причины отказа и подсказки (по макетам UIFlow).
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.all(AppConstants.spacingMD),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
             decoration: BoxDecoration(
-              color: cs.error.withValues(alpha: 0.12),
+              color: reasonBg,
               borderRadius: BorderRadius.circular(AppConstants.radiusMD),
             ),
-            child: Text(
-              _reason,
-              textAlign: TextAlign.center,
-              style: tt.bodyMedium?.copyWith(color: cs.error),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _reason,
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                    height: 1.35,
+                    color: cs.error,
+                  ),
+                ),
+                if (shortages.isEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _reasonHintText(),
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.45,
+                      color: cs.error,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
 
           // Что просить у администратора. Блок только при нехватке остатков:
           // на прочих отказах пополнять нечего.
           if (shortages.isNotEmpty) ...[
-            const SizedBox(height: AppConstants.spacingLG),
-            _Label(ScanConflictStrings.shortageLabel),
+            const SizedBox(height: 20),
+            const _Label(ScanConflictStrings.shortageLabel),
             const SizedBox(height: AppConstants.spacingSM),
             Container(
               width: double.infinity,
@@ -838,9 +1101,6 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                     ScanConflictStrings.askAdminBody,
                     style: tt.bodySmall?.copyWith(color: cs.warning),
                   ),
-                  // Список отделён от обращения к администратору: выше —
-                  // что делать, ниже — что именно просить. Слитно они
-                  // читались как один абзац, и позиции терялись.
                   const SizedBox(height: AppConstants.spacingMD),
                   Divider(
                     height: 1,
@@ -866,8 +1126,6 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                       ),
                     ),
                   const SizedBox(height: AppConstants.spacingSM),
-                  // Кнопка та же, что на карточке черновика: во всю ширину,
-                  // обводкой, значок чёрным.
                   SizedBox(
                     width: double.infinity,
                     height: AppConstants.buttonHeight,
@@ -881,163 +1139,160 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 ],
               ),
             ),
-          ] else ...[
-            const SizedBox(height: AppConstants.spacingMD),
-            Text(
-              _isClosedByOther
-                  ? ScanConflictStrings.closedByOtherHint
-                  : _isTakenByOther
-                      ? ScanConflictStrings.takenByOtherHint
-                      : _isTakenOrClosedLegacy
-                          ? ScanConflictStrings.takenOrClosedHint
-                          : isNoRightsReason(_effectiveError)
-                              ? ScanConflictStrings.noRightsHint
-                              : _isWithdrawn
-                                  ? ScanConflictStrings.withdrawnHint
-                                  : _isMissed
-                                      ? ScanConflictStrings.missedHint
-                                      : _isComponentRefused
-                                          ? InspectionComponentStrings
-                                              .refusedHint
-                                          : _canResendWithoutUsage
-                                              ? ScanConflictStrings
-                                                  .usageRefusedHint
-                                              : ScanConflictStrings.genericHint,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
           ],
 
-          const SizedBox(height: AppConstants.spacingLG),
-          _Label(ScanConflictStrings.dataLabel),
+          const SizedBox(height: 20),
+          const _Label(ScanConflictStrings.dataLabel),
           const SizedBox(height: AppConstants.spacingSM),
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.all(AppConstants.spacingMD),
             decoration: BoxDecoration(
               color: cs.surfaceContainerLowest,
-              borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-              border: Border.all(color: cs.outlineVariant, width: 0.5),
+              borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+              border: Border.all(color: cs.outlineVariant, width: 1),
             ),
+            clipBehavior: Clip.antiAlias,
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Подписи полей — теми же прописными, что секции карточки
-                // ремонта: блок читается как её слепок, а не как отдельный
-                // стиль внутри одного приложения.
-                Text(_equipmentName(), style: tt.titleMedium),
-                // Название задачи — сохранённое с осмотром: задачу могли
-                // снять, и в списках её уже нет.
-                if ((_scan.taskTitle ?? '').trim().isNotEmpty) ...[
-                  const SizedBox(height: AppConstants.spacingMD),
-                  _Label(ScanConflictStrings.taskLabel),
-                  const SizedBox(height: AppConstants.spacingXS),
-                  Text(_scan.taskTitle!.trim(), style: tt.bodyMedium),
-                ],
-                // Компонент осмотра (бэкенд `c5d685d`) — по нему и отказ.
-                if ((_scan.componentPath ?? '').trim().isNotEmpty) ...[
-                  const SizedBox(height: AppConstants.spacingMD),
-                  _Label(InspectionComponentStrings.title.toUpperCase()),
-                  const SizedBox(height: AppConstants.spacingXS),
-                  Text(_scan.componentPath!.trim(), style: tt.bodyMedium),
-                ],
-                const SizedBox(height: AppConstants.spacingMD),
-                _Label(ScanConflictStrings.commentLabel),
-                const SizedBox(height: AppConstants.spacingXS),
-                Text(
-                  (_scan.comment ?? '').trim().isEmpty
-                      ? ScanConflictStrings.noComment
-                      : _scan.comment!.trim(),
-                  style: tt.bodyMedium,
-                ),
-                // Фото — чтобы обходчик видел, что они сохранены, и мог
-                // показать их руководителю до удаления осмотра.
-                if (_photos.isNotEmpty) ...[
-                  const SizedBox(height: AppConstants.spacingMD),
-                  _Label(ScanConflictStrings.photosLabel),
-                  const SizedBox(height: AppConstants.spacingSM),
-                  Wrap(
-                    spacing: AppConstants.spacingSM,
-                    runSpacing: AppConstants.spacingSM,
+                // Шапка карточки оборудования
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLow,
+                    border: Border(
+                      bottom: BorderSide(color: cs.outlineVariant, width: 1),
+                    ),
+                  ),
+                  child: Row(
                     children: [
-                      for (final bytes in _photos)
-                        GestureDetector(
-                          onTap: () => _showPhoto(bytes),
-                          child: ClipRRect(
-                            borderRadius:
-                                BorderRadius.circular(AppConstants.radiusSM),
-                            child: Image.memory(
-                              bytes,
-                              width: 88,
-                              height: 88,
-                              fit: BoxFit.cover,
-                              cacheWidth: 264,
-                              gaplessPlayback: true,
-                            ),
-                          ),
+                      Container(
+                        width: 44,
+                        height: 44,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerHigh,
+                          borderRadius:
+                              BorderRadius.circular(AppConstants.radiusMD),
                         ),
+                        child: Icon(
+                          Icons.precision_manufacturing_outlined,
+                          size: 24,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _equipmentName(),
+                              style: TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w600,
+                                height: 1.3,
+                                color: cs.onSurface,
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            if (headerSub != null) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                headerSub,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  height: 1.3,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
                     ],
                   ),
-                ],
-                const SizedBox(height: AppConstants.spacingMD),
-                _Label(ScanConflictStrings.consumptionLabel),
-                const SizedBox(height: AppConstants.spacingXS),
-                // При нехватке на складе расход не показываем, а даём править:
-                // это единственный отказ, который обходчик устраняет сам,
-                // уменьшив количества до того, что на складе есть. Остальные
-                // причины к расходу отношения не имеют — там он остаётся
-                // справкой, простым текстом.
-                if (_canEditConsumption)
-                  SparePartConsumptionSection(
-                    lines: _lines,
-                    editable: !_isBusy,
-                    // Плана у осмотра в очереди нет: он приходит с задачей, а
-                    // не с осмотром. Значит и сравнивать не с чем — без нормы
-                    // счётчик превышений всегда нулевой.
-                    hasNorm: false,
-                    canFillFromNorm: false,
-                    // Остатки в справочнике отстают от серверных, а точные
-                    // числа уже показаны выше отдельным блоком — вторая,
-                    // менее точная тревога рядом только путала бы.
-                    showStockWarnings: false,
-                    writeOffNote: InspectionConsumptionStrings.writeOffNote,
-                    emptyNote: ScanConflictStrings.noConsumption,
-                    onAdd: _addPosition,
-                    onFillFromNorm: () {},
-                    onChangeQuantity: _changeQuantity,
-                    onSetQuantity: _setQuantity,
-                    onRemove: _removePosition,
-                    // Место кнопки нормы занимает «Уменьшить до остатка»:
-                    // нормы у осмотра в очереди нет, а действие тут ровно того
-                    // же порядка — второе после «Добавить позицию». Гаснет,
-                    // когда уменьшать нечего, — как и кнопка нормы, когда
-                    // добавлять уже нечего.
-                    //
-                    // Своей строкой, а не рядом: подпись длиннее, чем
-                    // «Заполнить из нормы», и в половине ширины переносилась
-                    // на вторую строку внутри кнопки.
-                    secondaryAction: ConsumptionSecondaryAction(
-                      icon: Icons.south_rounded,
-                      label: ScanConflictStrings.reduceToAvailable,
-                      below: true,
-                      onPressed:
-                          _isBusy || !_canReduce ? null : _reduceToAvailable,
+                ),
+                // Строки данных осмотра
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 4,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < dataRows.length; i++) ...[
+                        if (i > 0)
+                          Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: cs.surfaceContainer,
+                          ),
+                        dataRows[i],
+                      ],
+                    ],
+                  ),
+                ),
+                // Подвал карточки с кнопкой «Скопировать данные осмотра»
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.surface,
+                    border: Border(
+                      top: BorderSide(color: cs.outlineVariant, width: 1),
                     ),
-                  )
-                else if (_lines.isEmpty)
-                  Text(ScanConflictStrings.noConsumption, style: tt.bodyMedium)
-                else
-                  for (final line in _lines)
-                    Padding(
-                      padding:
-                          const EdgeInsets.only(bottom: AppConstants.spacingXS),
-                      child: Text(
-                        ScanConflictStrings.position(
-                          line.sparePartName,
-                          _withUnit(line.quantity, line.unitName ?? ''),
+                  ),
+                  child: SizedBox(
+                    width: double.infinity,
+                    height: 44,
+                    child: OutlinedButton.icon(
+                      onPressed: _copyInspectionData,
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: _dataCopied
+                            ? cs.primaryContainer
+                            : cs.surfaceContainerLowest,
+                        foregroundColor: _dataCopied
+                            ? cs.onPrimaryContainer
+                            : cs.onSurface,
+                        side: BorderSide(
+                          color: _dataCopied ? cs.primary : cs.outline,
+                          width: 1,
                         ),
-                        style: tt.bodyMedium,
+                        shape: RoundedRectangleBorder(
+                          borderRadius:
+                              BorderRadius.circular(AppConstants.radiusMD),
+                        ),
+                        textStyle: TextStyle(
+                          fontSize: 14,
+                          fontWeight:
+                              _dataCopied ? FontWeight.w600 : FontWeight.w500,
+                        ),
+                      ),
+                      icon: Icon(
+                        _dataCopied
+                            ? Icons.check_rounded
+                            : Icons.content_copy_rounded,
+                        size: 18,
+                      ),
+                      label: Text(
+                        _dataCopied
+                            ? ScanConflictStrings.dataCopied
+                            : ScanConflictStrings.copyData,
                       ),
                     ),
+                  ),
+                ),
               ],
             ),
           ),
@@ -1045,14 +1300,16 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       ),
       bottomNavigationBar: SafeArea(
         child: Container(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppConstants.spacingMD,
-            vertical: 12,
+          padding: const EdgeInsets.fromLTRB(
+            AppConstants.spacingMD,
+            12,
+            AppConstants.spacingMD,
+            16,
           ),
           decoration: BoxDecoration(
             color: cs.surface,
             border: Border(
-              top: BorderSide(color: cs.outlineVariant, width: 0.5),
+              top: BorderSide(color: cs.outlineVariant, width: 1),
             ),
           ),
           child: Column(
@@ -1167,8 +1424,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   }
 }
 
-/// Секционная подпись формы: прописными, с разрядкой — как `_SectionLabel`
-/// на экране результата скана.
+/// Секционная подпись формы: прописными, с разрядкой — как на макетах UIFlow.
 class _Label extends StatelessWidget {
   final String text;
 
@@ -1177,13 +1433,132 @@ class _Label extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     return Text(
       text,
-      style: tt.labelSmall?.copyWith(
+      style: TextStyle(
+        fontSize: 11.5,
         color: cs.onSurfaceVariant,
         letterSpacing: 0.6,
         fontWeight: FontWeight.w600,
+      ),
+    );
+  }
+}
+
+/// Строка поля внутри карточки «Ваши данные»: чёрный полужирный заголовок +
+/// содержимое (серое текстовое значение, фото или список ЗИП).
+class _DataFieldRow extends StatelessWidget {
+  final String label;
+  final Widget child;
+  final double spacing;
+
+  const _DataFieldRow({
+    required this.label,
+    required this.child,
+    this.spacing = 4,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              height: 1.3,
+              color: cs.onSurface,
+            ),
+          ),
+          SizedBox(height: spacing),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
+/// Карточка позиции расхода ЗИП (1-в-1 с макетом UIFlow и `_NormSparePartCard`).
+class _ReadOnlyZipCard extends StatelessWidget {
+  final String name;
+  final String quantityLabel;
+
+  const _ReadOnlyZipCard({
+    required this.name,
+    required this.quantityLabel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+        border: Border.all(color: cs.outlineVariant, width: 1),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(AppConstants.radiusSM),
+            ),
+            child: SvgPicture.asset(
+              'assets/images/spare_part.svg',
+              width: 20,
+              height: 20,
+              colorFilter: ColorFilter.mode(
+                cs.onSurfaceVariant,
+                BlendMode.srcIn,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              name,
+              style: TextStyle(
+                fontSize: 14,
+                height: 1.3,
+                fontWeight: FontWeight.w400,
+                color: cs.onSurface,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Container(
+            constraints: const BoxConstraints(minWidth: 54, minHeight: 36),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(AppConstants.radiusFull),
+              border: Border.all(color: cs.outlineVariant, width: 1),
+            ),
+            child: Text(
+              quantityLabel,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w700,
+                color: cs.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
