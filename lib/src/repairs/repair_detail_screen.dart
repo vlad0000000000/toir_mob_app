@@ -17,6 +17,7 @@ import '../data/pending_repair_swap_coordinator.dart';
 import '../data/repair_photo_files.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../exceptions/app_exceptions.dart';
 import '../http/api.dart';
 import '../model/pending_repair.dart';
@@ -1317,6 +1318,9 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
     final source = await showModalBottomSheet<ImageSource>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (ctx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,

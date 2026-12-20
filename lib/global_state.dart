@@ -145,6 +145,7 @@ class GlobalState {
     String packageName = '',
     String version = '',
     String buildNumber = '',
+    bool includeHeading = true,
   }) {
     final pendingScans = formatQueueSummary(
       snapshot.scansTotal,
@@ -173,11 +174,10 @@ class GlobalState {
     final authState = dataProvider.authExpired.value
         ? "сессия истекла, нужно войти заново"
         : "в порядке";
+    final heading = includeHeading ? '## Информация\n\n' : '';
 
     return """
-## Информация
-
-- **Сервер**: ${serverAccess}
+$heading- **Сервер**: ${serverAccess}
 - **Осмотров не отправлено**: ${pendingScans}
 - **Наработок не отправлено**: ${pendingUsageUpdates}
 - **Ремонтов не отправлено**: ${pendingRepairs}

@@ -10,6 +10,7 @@ import '../../src/model/priority.dart';
 import '../../src/model/inventory_record.dart';
 import '../../src/model/usage_unit.dart';
 import '../../src/tasks/tasks.dart';
+import '../../src/widgets/app_bottom_sheet.dart';
 import '../../src/widgets/select_image_button.dart';
 import '../../src/widgets/select_task_button.dart';
 import '../../strings.dart';
@@ -552,6 +553,8 @@ class _ResultControlsState extends State<ResultControls> {
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (ctx) {
         return SafeArea(
           child: Padding(
@@ -622,6 +625,9 @@ class _ResultControlsState extends State<ResultControls> {
     final selected = await showModalBottomSheet<Priority>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (ctx) {
         return SafeArea(
           child: Padding(
@@ -759,6 +765,7 @@ class _ResultControlsState extends State<ResultControls> {
               _ActionRow(
                 icon: Icons.checklist_rounded,
                 title: 'Задачи',
+                titleWidth: _actionTitleColumnWidth,
                 value: taskValue,
                 valueColor: taskAccent,
                 enabled: _hasMachineTasks,
@@ -771,6 +778,7 @@ class _ResultControlsState extends State<ResultControls> {
                 _ActionRow(
                   icon: Icons.warning_amber_rounded,
                   title: 'Проблема',
+                  titleWidth: _actionTitleColumnWidth,
                   value: problemValue,
                   valueColor: problemAccent,
                   onTap: _pickProblem,
@@ -781,6 +789,7 @@ class _ResultControlsState extends State<ResultControls> {
                 _ActionRow(
                   icon: Icons.flag_outlined,
                   title: 'Приоритет',
+                  titleWidth: _actionTitleColumnWidth,
                   value:
                       priority == null ? 'Не выбран' : priority.name as String,
                   valueColor: priority?.color,
@@ -793,6 +802,7 @@ class _ResultControlsState extends State<ResultControls> {
                 _ActionRow(
                   icon: Icons.account_tree_outlined,
                   title: InspectionComponentStrings.title,
+                  titleWidth: _actionTitleColumnWidth,
                   value: component?.pathLabel ??
                       (selectedTasks.isEmpty
                           ? InspectionComponentStrings.wholeEquipment
@@ -1188,9 +1198,15 @@ class _ActionCard extends StatelessWidget {
   }
 }
 
+/// Ширина левой колонки заголовков в карточке «Что сделано во время обхода»,
+/// чтобы правые значения («Нет активных», «Не выбрана», «Всё оборудование»)
+/// всегда начинались на одной вертикальной линии.
+const double _actionTitleColumnWidth = 100;
+
 class _ActionRow extends StatelessWidget {
   final IconData icon;
   final String title;
+  final double? titleWidth;
   final String? value;
   final Color? valueColor;
   final VoidCallback? onTap;
@@ -1205,6 +1221,7 @@ class _ActionRow extends StatelessWidget {
   const _ActionRow({
     required this.icon,
     required this.title,
+    this.titleWidth,
     this.value,
     this.valueColor,
     this.onTap,
@@ -1224,6 +1241,17 @@ class _ActionRow extends StatelessWidget {
     final onTap = locked ? () => showNoAccessDialog(context, what) : this.onTap;
     // Запертая строка нажимается (объяснение), но выглядит неактивной.
     final disabled = locked || !enabled || onTap == null;
+    final titleStyle = tt.bodyLarge?.copyWith(
+      height: 1.25,
+      leadingDistribution: TextLeadingDistribution.even,
+      color: disabled ? cs.onSurface.withValues(alpha: 0.5) : cs.onSurface,
+    );
+    final valueStyle = tt.bodyMedium?.copyWith(
+      height: 1.25,
+      leadingDistribution: TextLeadingDistribution.even,
+      color: valueColor ?? cs.onSurfaceVariant,
+      fontWeight: valueColor != null ? FontWeight.w600 : FontWeight.w400,
+    );
     return InkWell(
       onTap: locked || !disabled
           ? () {
@@ -1243,42 +1271,58 @@ class _ActionRow extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Icon(
-                  icon,
-                  size: 20,
-                  color: disabled
-                      ? cs.onSurfaceVariant.withValues(alpha: 0.5)
-                      : cs.onSurfaceVariant,
+                SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: Center(
+                    child: Icon(
+                      icon,
+                      size: 20,
+                      color: disabled
+                          ? cs.onSurfaceVariant.withValues(alpha: 0.5)
+                          : cs.onSurfaceVariant,
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 12),
-                if (value != null) ...[
-                  Flexible(
-                    fit: FlexFit.loose,
-                    flex: 2,
+                if (value != null && titleWidth != null) ...[
+                  SizedBox(
+                    width: titleWidth,
                     child: Text(
                       title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: tt.bodyLarge?.copyWith(
-                        color: disabled
-                            ? cs.onSurface.withValues(alpha: 0.5)
-                            : cs.onSurface,
-                      ),
+                      style: titleStyle,
                     ),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    flex: 3,
+                    child: Text(
+                      value,
+                      textAlign: TextAlign.start,
+                      style: valueStyle,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                ] else if (value != null) ...[
+                  Expanded(
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: titleStyle,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Flexible(
                     child: Text(
                       value,
                       textAlign: TextAlign.end,
-                      style: tt.bodyMedium?.copyWith(
-                        color: valueColor ?? cs.onSurfaceVariant,
-                        fontWeight: valueColor != null
-                            ? FontWeight.w600
-                            : FontWeight.w400,
-                      ),
+                      style: valueStyle,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -1286,30 +1330,24 @@ class _ActionRow extends StatelessWidget {
                   const SizedBox(width: 4),
                 ] else
                   Expanded(
-                    child: Text(
-                      title,
-                      style: tt.bodyLarge?.copyWith(
-                        color: disabled
-                            ? cs.onSurface.withValues(alpha: 0.5)
-                            : cs.onSurface,
-                      ),
-                    ),
+                    child: Text(title, style: titleStyle),
                   ),
                 // Место под стрелку занято всегда, даже когда строка неактивна
-                // и стрелки нет. Иначе значение неактивной строки уезжало бы
-                // правее на её ширину, и «Нет активных» у задач не совпадало
-                // по краю с «Не выбрана» у проблемы.
+                // и стрелки нет, чтобы правая колонка сохраняла одинаковую ширину.
                 SizedBox(
                   width: 20,
-                  child: locked
-                      ? const NoAccessIcon()
-                      : disabled
-                          ? null
-                          : Icon(
-                              Icons.chevron_right_rounded,
-                              size: 20,
-                              color: cs.onSurfaceVariant,
-                            ),
+                  height: 20,
+                  child: Center(
+                    child: locked
+                        ? const NoAccessIcon()
+                        : disabled
+                            ? null
+                            : Icon(
+                                Icons.chevron_right_rounded,
+                                size: 20,
+                                color: cs.onSurfaceVariant,
+                              ),
+                  ),
                 ),
               ],
             ),
@@ -1659,38 +1697,74 @@ class _UsageRow extends StatelessWidget {
               vertical: 12,
             ),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Icon(Icons.speed_rounded, size: 20, color: cs.onSurfaceVariant),
+                SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: Center(
+                    child: Icon(Icons.speed_rounded,
+                        size: 20, color: cs.onSurfaceVariant),
+                  ),
+                ),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: Text(unit.displayName,
-                      style: tt.bodyLarge,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis),
+                  child: Text(
+                    unit.displayName,
+                    style: tt.bodyLarge?.copyWith(
+                      height: 1.25,
+                      leadingDistribution: TextLeadingDistribution.even,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 if (isChanged)
                   Row(
                     mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      Text('$current →',
-                          style: tt.bodySmall
-                              ?.copyWith(color: cs.onSurfaceVariant)),
+                      Text(
+                        '$current →',
+                        style: tt.bodySmall?.copyWith(
+                          height: 1.25,
+                          leadingDistribution: TextLeadingDistribution.even,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
                       const SizedBox(width: 4),
-                      Text('${formatQuantity(draft!)}$short',
-                          style: tt.bodyMedium?.copyWith(
-                              color: cs.primary, fontWeight: FontWeight.w600)),
+                      Text(
+                        '${formatQuantity(draft!)}$short',
+                        style: tt.bodyMedium?.copyWith(
+                          height: 1.25,
+                          leadingDistribution: TextLeadingDistribution.even,
+                          color: cs.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ],
                   )
                 else
-                  Text('$current$short',
-                      style:
-                          tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
+                  Text(
+                    '$current$short',
+                    style: tt.bodyMedium?.copyWith(
+                      height: 1.25,
+                      leadingDistribution: TextLeadingDistribution.even,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
                 const SizedBox(width: 4),
-                AnimatedRotation(
-                  turns: expanded ? 0.5 : 0,
-                  duration: const Duration(milliseconds: 180),
-                  child: Icon(Icons.expand_more_rounded,
-                      size: 20, color: cs.onSurfaceVariant),
+                SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: Center(
+                    child: AnimatedRotation(
+                      turns: expanded ? 0.5 : 0,
+                      duration: const Duration(milliseconds: 180),
+                      child: Icon(Icons.expand_more_rounded,
+                          size: 20, color: cs.onSurfaceVariant),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -1963,12 +2037,15 @@ class _PhotoStripState extends State<_PhotoStrip> {
             height: 80,
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Icon(Icons.camera_alt_rounded, color: cs.primary, size: 22),
                 const SizedBox(width: 8),
                 Text(
                   'Добавить фото',
                   style: tt.titleMedium?.copyWith(
+                    height: 1.2,
+                    leadingDistribution: TextLeadingDistribution.even,
                     color: cs.primary,
                     fontWeight: FontWeight.w600,
                   ),

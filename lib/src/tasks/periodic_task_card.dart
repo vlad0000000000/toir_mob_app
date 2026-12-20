@@ -10,6 +10,7 @@ import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../notifications/notification_formatters.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'task_components.dart';
 import 'task_deadline.dart';
@@ -41,8 +42,11 @@ void showPeriodicTaskCard(
     useSafeArea: true,
     showDragHandle: false,
     backgroundColor: cs.surface,
+    constraints: appBottomSheetConstraints(context),
     shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      borderRadius: BorderRadius.vertical(
+        top: Radius.circular(kAppBottomSheetTopRadius),
+      ),
     ),
     builder: (_) => _PeriodicTaskSheet(
       pt: pt,
@@ -261,12 +265,7 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
 
     return ConstrainedBox(
       key: const ValueKey('task_sheet_details'),
-      constraints: BoxConstraints(
-        // Как на макетах 4 и 5 (`top: 168px` при высоте `844px`): сверху
-        // остаётся видимым контекст экрана за затемнением, карточка не
-        // растягивается вплотную к верхнему краю экрана.
-        maxHeight: MediaQuery.sizeOf(context).height * 0.78,
-      ),
+      constraints: appBottomSheetConstraints(context),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -366,7 +365,11 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
   Widget _buildPhotoPage(BuildContext context, int activeIndex) {
     final cs = Theme.of(context).colorScheme;
     final screenHeight = MediaQuery.sizeOf(context).height;
-    final targetHeight = (screenHeight * 0.78).clamp(360.0, screenHeight * 0.78);
+    final targetHeight =
+        (screenHeight * kAppBottomSheetMaxHeightFactor).clamp(
+      360.0,
+      screenHeight * kAppBottomSheetMaxHeightFactor,
+    );
     final safeIndex = activeIndex.clamp(0, _photos.length - 1);
 
     return SizedBox(

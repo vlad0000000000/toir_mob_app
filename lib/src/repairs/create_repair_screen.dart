@@ -19,6 +19,7 @@ import '../model/repair.dart';
 import '../design/app_theme.dart';
 import '../utils/go_router_ext.dart';
 import '../utils/offline_error.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/date_range_sheet.dart';
 import '../widgets/no_access.dart';
 import '../widgets/offline_banner.dart';
@@ -428,6 +429,9 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     final picked = await showModalBottomSheet<TimeOfDay>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (_) => _TimeWheelSheet(
         initial: TimeOfDay.fromDateTime(_startedAt),
       ),
@@ -467,6 +471,8 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (_) => _NormPickerSheet(
         equipmentUuid: widget.equipment.uuid,
         selectedUuid: _norm?.uuid,

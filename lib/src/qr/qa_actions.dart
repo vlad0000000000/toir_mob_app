@@ -623,35 +623,25 @@ class _QRActionsState extends State<QRActions> {
     GlobalState.dataProvider.refreshQueueIndicators();
     if (!mounted) return;
     // Сводка строится реактивно из единого источника `queueIndicators` (A6):
-    // при добавлении, переходе «в полёт», отказе сети или доставке окно
+    // при добавлении, переходе «в полёт», отказе сети или доставке шторка
     // обновляется прямо на глазах, без повторного входа в раздел.
-    showInfoDialog(
+    showAppModalSheet<void>(
       context,
-      icon: Icons.info_outline_rounded,
-      tone: DialogTone.info,
-      title: DialogStrings.infoTitle,
-      content: Align(
-        alignment: Alignment.centerLeft,
-        child: ValueListenableBuilder<QueueIndicatorsSnapshot>(
-          valueListenable: GlobalState.dataProvider.queueIndicators,
-          builder: (context, snapshot, _) => MarkdownBody(
-            data: GlobalState.buildInfoFromSnapshot(
-              snapshot: snapshot,
-              serverAccess: serverAccess,
-              appName: packageInfo?.appName ?? '',
-              packageName: packageInfo?.packageName ?? '',
-              version: packageInfo?.version ?? '',
-              buildNumber: packageInfo?.buildNumber ?? '',
-            ),
-          ),
-        ),
+      expand: false,
+      child: _InfoSheet(
+        serverAccess: serverAccess,
+        appName: packageInfo?.appName ?? '',
+        packageName: packageInfo?.packageName ?? '',
+        version: packageInfo?.version ?? '',
+        buildNumber: packageInfo?.buildNumber ?? '',
       ),
     );
   }
 
   void _onSettings() {
-    showAppModalSheet(
+    showAppModalSheet<void>(
       context,
+      expand: false,
       child: const _SettingsSheet(),
     );
   }
@@ -836,6 +826,7 @@ class _QRActionsState extends State<QRActions> {
             const SizedBox(height: AppConstants.spacingMD),
             _SecondaryActionCard(
               icon: Icons.event_repeat_rounded,
+              iconAsset: 'assets/images/ppr.svg',
               label: 'ППР',
               onTap: _onPpr,
               fullWidth: true,
@@ -1600,116 +1591,231 @@ class _SettingsSheetState extends State<_SettingsSheet> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(AppConstants.spacingMD, 0,
-            AppConstants.spacingMD, AppConstants.spacingMD),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                'Настройки',
-                style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-                textAlign: TextAlign.center,
-              ),
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            AppConstants.spacingMD,
+            0,
+            AppConstants.spacingMD,
+            12,
+          ),
+          child: Text(
+            'Настройки',
+            style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+            textAlign: TextAlign.center,
+          ),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppConstants.spacingMD,
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _tasksFirst,
-              onChanged: (v) {
-                setState(() => _tasksFirst = v);
-                Settings.qrResultShowTasksFirst = v;
-              },
-              title: Text(
-                'Сразу показывать задачи',
-                style: tt.bodyLarge,
-              ),
-              subtitle: Text(
-                'После сканирования сначала откроется список задач',
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              ),
-            ),
-            Divider(height: 1, color: cs.outlineVariant),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _simplified,
-              onChanged: (v) {
-                setState(() => _simplified = v);
-                Settings.qrResultShowSimplifiedView = v;
-              },
-              title: Text(
-                'Упрощённый вид станка',
-                style: tt.bodyLarge,
-              ),
-              subtitle: Text(
-                'Скрыть подробный паспорт оборудования',
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              ),
-            ),
-            Divider(height: 1, color: cs.outlineVariant),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                  0, AppConstants.spacingMD, 0, AppConstants.spacingSM),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Тема оформления', style: tt.bodyLarge),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Палитра интерфейса и кнопок',
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _tasksFirst,
+                  onChanged: (v) {
+                    setState(() => _tasksFirst = v);
+                    Settings.qrResultShowTasksFirst = v;
+                  },
+                  title: Text(
+                    'Сразу показывать задачи',
+                    style: tt.bodyLarge,
+                  ),
+                  subtitle: Text(
+                    'После сканирования сначала откроется список задач',
                     style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                   ),
-                  const SizedBox(height: AppConstants.spacingSM),
-                  SizedBox(
-                    width: double.infinity,
-                    child: SegmentedButton<AppThemeId>(
-                      segments: const [
-                        ButtonSegment(
-                          value: AppThemeId.fresh,
-                          label: Text('Свежая'),
-                          icon: Icon(Icons.eco_outlined),
-                        ),
-                        ButtonSegment(
-                          value: AppThemeId.industrial,
-                          label: Text('Графит'),
-                          icon: Icon(Icons.factory_outlined),
-                        ),
-                      ],
-                      selected: {_themeId},
-                      showSelectedIcon: false,
-                      onSelectionChanged: (s) => _setTheme(s.first),
-                    ),
+                ),
+                Divider(height: 1, color: cs.outlineVariant),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _simplified,
+                  onChanged: (v) {
+                    setState(() => _simplified = v);
+                    Settings.qrResultShowSimplifiedView = v;
+                  },
+                  title: Text(
+                    'Упрощённый вид станка',
+                    style: tt.bodyLarge,
                   ),
-                ],
-              ),
+                  subtitle: Text(
+                    'Скрыть подробный паспорт оборудования',
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
+                Divider(height: 1, color: cs.outlineVariant),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                      0, AppConstants.spacingMD, 0, AppConstants.spacingSM),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Тема оформления', style: tt.bodyLarge),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Палитра интерфейса и кнопок',
+                        style:
+                            tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      ),
+                      const SizedBox(height: AppConstants.spacingSM),
+                      SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<AppThemeId>(
+                          segments: const [
+                            ButtonSegment(
+                              value: AppThemeId.fresh,
+                              label: Text('Свежая'),
+                              icon: Icon(Icons.eco_outlined),
+                            ),
+                            ButtonSegment(
+                              value: AppThemeId.industrial,
+                              label: Text('Графит'),
+                              icon: Icon(Icons.factory_outlined),
+                            ),
+                          ],
+                          selected: {_themeId},
+                          showSelectedIcon: false,
+                          onSelectionChanged: (s) => _setTheme(s.first),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+                SizedBox(
+                  height: 48,
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      Settings.resetOnboarding();
+                      GoRouter.of(context).clearStackAndNavigate('/onboarding');
+                    },
+                    icon: const Icon(Icons.school_outlined),
+                    label: const Text('Пройти обучение заново'),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+              ],
             ),
-            const SizedBox(height: AppConstants.spacingSM),
-            SizedBox(
-              height: 48,
-              child: OutlinedButton.icon(
-                onPressed: () {
-                  Navigator.of(context).pop();
-                  Settings.resetOnboarding();
-                  GoRouter.of(context).clearStackAndNavigate('/onboarding');
-                },
-                icon: const Icon(Icons.school_outlined),
-                label: const Text('Пройти обучение заново'),
-              ),
-            ),
-            const SizedBox(height: AppConstants.spacingSM),
-            SizedBox(
-              height: 48,
-              child: TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('Закрыть'),
-              ),
-            ),
-          ],
+          ),
         ),
-      ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            AppConstants.spacingMD,
+            12,
+            AppConstants.spacingMD,
+            16 + bottomInset,
+          ),
+          child: SizedBox(
+            height: 48,
+            child: FilledButton(
+              style: FilledButton.styleFrom(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Закрыть'),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _InfoSheet extends StatelessWidget {
+  final String serverAccess;
+  final String appName;
+  final String packageName;
+  final String version;
+  final String buildNumber;
+
+  const _InfoSheet({
+    required this.serverAccess,
+    required this.appName,
+    required this.packageName,
+    required this.version,
+    required this.buildNumber,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final tt = Theme.of(context).textTheme;
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            AppConstants.spacingMD,
+            0,
+            AppConstants.spacingMD,
+            12,
+          ),
+          child: Text(
+            DialogStrings.infoTitle,
+            style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+            textAlign: TextAlign.center,
+          ),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(
+              AppConstants.spacingMD,
+              0,
+              AppConstants.spacingMD,
+              AppConstants.spacingSM,
+            ),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: ValueListenableBuilder<QueueIndicatorsSnapshot>(
+                valueListenable: GlobalState.dataProvider.queueIndicators,
+                builder: (context, snapshot, _) => MarkdownBody(
+                  data: GlobalState.buildInfoFromSnapshot(
+                    snapshot: snapshot,
+                    serverAccess: serverAccess,
+                    appName: appName,
+                    packageName: packageName,
+                    version: version,
+                    buildNumber: buildNumber,
+                    includeHeading: false,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            AppConstants.spacingMD,
+            12,
+            AppConstants.spacingMD,
+            16 + bottomInset,
+          ),
+          child: SizedBox(
+            height: 48,
+            child: FilledButton(
+              style: FilledButton.styleFrom(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text(DialogStrings.understand),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

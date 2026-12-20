@@ -13,6 +13,7 @@ import '../tasks/task_deadline.dart';
 import '../utils/go_router_ext.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/empty_state.dart';
 import '../model/announcement.dart';
 import 'announcement_card.dart';
@@ -265,9 +266,12 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (ctx) {
-        final maxHeight = MediaQuery.of(ctx).size.height * 0.85;
+        final maxHeight =
+            MediaQuery.sizeOf(ctx).height * kAppBottomSheetMaxHeightFactor;
         return ValueListenableBuilder<List<AppNotification>>(
           valueListenable: _service.notifications,
           builder: (ctx, items, _) {

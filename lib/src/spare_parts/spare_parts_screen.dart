@@ -11,6 +11,7 @@ import '../data/data_provider.dart';
 import '../design/app_constants.dart';
 import '../model/spare_part.dart';
 import '../utils/search_text.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/filter_controls.dart';
 import '../widgets/filter_sheet.dart';
@@ -137,6 +138,8 @@ class _SparePartsScreenState extends State<SparePartsScreen> {
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (_) => _SparePartsFilterSheet(
         initial: _filter,
         query: _search,

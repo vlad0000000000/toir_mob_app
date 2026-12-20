@@ -8,6 +8,7 @@ import '../../src/model/inventory_record.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../utils/search_text.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/filter_controls.dart';
 import '../widgets/filter_sheet.dart';
@@ -205,6 +206,8 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (_) => _EquipmentFilterSheet(
         initial: _filter,
         hasScope: _hasScope,

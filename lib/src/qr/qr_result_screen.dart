@@ -16,6 +16,7 @@ import '../../src/model/inventory_record.dart';
 import '../../src/model/priority.dart';
 import '../../src/model/scan.dart';
 import '../../src/tasks/tasks.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/info_dialog.dart';
 import '../../src/utils/go_router_ext.dart';
 import '../../src/widgets/controller_listener_mixin.dart';
@@ -2020,7 +2021,10 @@ class _StateChipState extends State<_StateChip> with ControllerListenerMixin {
     final cs = Theme.of(context).colorScheme;
     final selected = await showModalBottomSheet<String?>(
       context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (ctx) => SafeArea(
         child: ListView(
           shrinkWrap: true,

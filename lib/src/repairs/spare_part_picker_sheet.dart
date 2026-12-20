@@ -6,6 +6,7 @@ import '../../global_state.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../model/spare_part.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/spare_part_row.dart';
 
@@ -23,7 +24,9 @@ Future<SparePart?> showSparePartPicker(
   return showModalBottomSheet<SparePart>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     showDragHandle: true,
+    constraints: appBottomSheetConstraints(context),
     builder: (_) => _SparePartPickerSheet(alreadyAdded: alreadyAddedUuids),
   );
 }
@@ -101,7 +104,7 @@ class _SparePartPickerSheetState extends State<_SparePartPickerSheet> {
     final asOf = _catalogAsOf;
 
     return SizedBox(
-      height: MediaQuery.of(context).size.height * 0.8,
+      height: MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor,
       child: Padding(
         padding: EdgeInsets.only(
           bottom: MediaQuery.of(context).viewInsets.bottom,

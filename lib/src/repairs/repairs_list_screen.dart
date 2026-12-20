@@ -18,6 +18,7 @@ import '../model/pending_repair.dart';
 import '../model/pending_repair_update.dart';
 import '../model/repair.dart';
 import '../utils/search_text.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/filter_sheet.dart';
 import '../widgets/offline_banner.dart';
@@ -261,6 +262,8 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (_) => _StatusFilterSheet(
         initial: _effectiveStatuses,
         countFor: (statuses) {

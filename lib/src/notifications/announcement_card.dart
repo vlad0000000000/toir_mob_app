@@ -8,6 +8,7 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../model/announcement.dart';
 import '../utils/company_time.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/support_status_banner.dart';
 import 'announcements_service.dart';
 
@@ -272,7 +273,9 @@ Future<void> showAnnouncementDetail(
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     showDragHandle: true,
+    constraints: appBottomSheetConstraints(context),
     builder: (ctx) {
       var isDeleting = false;
       return StatefulBuilder(
@@ -340,9 +343,7 @@ Future<void> showAnnouncementDetail(
 
             return SafeArea(
               child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.of(ctx).size.height * 0.85,
-                ),
+                constraints: appBottomSheetConstraints(ctx),
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(
                     AppConstants.spacingMD,

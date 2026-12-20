@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../strings.dart';
 import '../design/app_constants.dart';
+import 'app_bottom_sheet.dart';
 
 /// Месяцы: именительный для выпадающего списка в календаре, родительный для
 /// подписей вида «12 марта 2026».
@@ -59,6 +60,8 @@ Future<DateTime?> showSingleDateSheet(
     context: context,
     showDragHandle: true,
     isScrollControlled: true,
+    useSafeArea: true,
+    constraints: appBottomSheetConstraints(context),
     builder: (_) => _SingleDateSheet(
       initial: initial,
       firstDate: firstDate,
@@ -208,6 +211,8 @@ Future<DateRange?> showDateRangeSheet(
     context: context,
     showDragHandle: true,
     isScrollControlled: true,
+    useSafeArea: true,
+    constraints: appBottomSheetConstraints(context),
     builder: (_) => _DateRangeSheet(
       from: from,
       to: to,

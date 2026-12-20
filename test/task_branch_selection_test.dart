@@ -365,7 +365,7 @@ void main() {
     }
 
     testWidgets(
-      'выбор А1 и А2 в Блоке А → переход в Блок Б сохраняет обе задачи в «Выбрано» с путями и снимает выбор',
+      'модальный выбор задач открывается на общем списке оборудования без фильтра веток и без путей у задач',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -383,7 +383,6 @@ void main() {
         );
         final controller = EquipmentDetailController();
         addTearDown(controller.dispose);
-        EquipmentComponentItem? lastReportedBranch = blockA;
 
         await tester.pumpWidget(
           MaterialApp(
@@ -393,61 +392,59 @@ void main() {
                 isModal: true,
                 controller: controller,
                 initialBranch: blockA,
-                onBranchChanged: (branch) => lastReportedBranch = branch,
               ),
             ),
           ),
         );
         await tester.pumpAndSettle();
 
-        // В ветке «Блок А» видны задачи узлов А1 и А2, а Насос Б1 скрыт.
-        expect(find.text('Проверить Насос А1'), findsOneWidget);
-        expect(find.text('Проверить Клапан А2'), findsOneWidget);
-        expect(find.text('Проверить Насос Б1'), findsNothing);
-        expect(find.text('Компрессор 7 › Блок А › Насос'), findsOneWidget);
-
-        // Выбираем обе задачи А1 и А2.
-        await tester.tap(find.text('Проверить Насос А1'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Проверить Клапан А2'));
-        await tester.pumpAndSettle();
+        // Кнопка «Выбрать» внизу без иконки галочки.
+        final confirmButton = find.widgetWithText(FilledButton, 'Выбрать');
+        expect(confirmButton, findsOneWidget);
         expect(
-          controller.selectedTasks.map((t) => t.uuid).toSet(),
-          {'t-a1', 't-a2'},
+          find.descendant(
+            of: confirmButton,
+            matching: find.byIcon(Icons.check_rounded),
+          ),
+          findsNothing,
         );
-        expect(find.text('ВЫБРАНО (2)'), findsOneWidget);
 
-        // Переключаем ветку на «Блок Б» без диалога подтверждения.
+        // Верхнего фильтра веток нет, сразу открыт общий список оборудования.
+        expect(find.text('Всё оборудование'), findsNothing);
+        expect(find.text('ПО БЛОКАМ'), findsOneWidget);
+        expect(find.text('Блок А'), findsOneWidget);
+        expect(find.text('Блок Б'), findsOneWidget);
+
+        // Заходим в «Блок А» и раскрываем узлы.
         await tester.tap(find.text('Блок А'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Блок Б'));
+        expect(find.text('Всё оборудование'), findsNothing);
+        await tester.tap(find.text('Насос'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Ежедневно').first);
         await tester.pumpAndSettle();
 
-        expect(lastReportedBranch?.uuid, 'block-b');
-        // Задачи А1 и А2 остались в «Выбрано» со своими путями, а в списке
-        // ветки показан Насос Б1.
-        expect(find.text('ВЫБРАНО (2)'), findsOneWidget);
-        expect(find.text('Компрессор 7 › Блок А › Насос'), findsOneWidget);
-        expect(find.text('Компрессор 7 › Блок А › Клапан'), findsOneWidget);
-        expect(find.text('Проверить Насос Б1'), findsOneWidget);
+        // Показано только название задачи — пути компонента под задачей нет.
+        expect(find.text('Проверить Насос А1'), findsOneWidget);
+        expect(find.text('Компрессор 7 › Блок А › Насос'), findsNothing);
 
-        // Снимаем выбор с одной задачи прямо из блока «Выбрано».
+        // Выбираем задачу А1: в «ВЫБРАНО (1)» тоже только название, без пути.
+        await tester.tap(find.text('Проверить Насос А1'));
+        await tester.pumpAndSettle();
+        expect(controller.selectedTasks.map((t) => t.uuid), ['t-a1']);
+        expect(find.text('ВЫБРАНО (1)'), findsOneWidget);
+        expect(find.text('Компрессор 7 › Блок А › Насос'), findsNothing);
+
+        // Снимаем выбор прямо из блока «Выбрано».
         await tester.tap(find.byTooltip('Снять выбор').first);
         await tester.pumpAndSettle();
-        expect(controller.selectedTasks, hasLength(1));
-        expect(find.text('ВЫБРАНО (1)'), findsOneWidget);
-
-        // Возврат к списку «Всё оборудование» сбрасывает ветку и хранит выбор.
-        await tester.tap(find.text('Всё оборудование'));
-        await tester.pumpAndSettle();
-        expect(lastReportedBranch, isNull);
-        expect(controller.selectedTasks, hasLength(1));
+        expect(controller.selectedTasks, isEmpty);
         expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'ResultControls отделяет фильтр ветки от уточнения компонента и сохраняет комментарий и фото',
+      'ResultControls открывает выбор задач нижней шторкой, сохраняет комментарий и фото и сбрасывает компонент при выборе задач на компонент',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -465,109 +462,6 @@ void main() {
         );
         final descController = TextEditingController(text: 'Шум на входе');
         final photo1 = SelectImageButtonController()..value = 'fake-base64';
-        final photo2 = SelectImageButtonController();
-        final photo3 = SelectImageButtonController();
-        final priorityController = AnyController<Priority>();
-        final problemController = AnyController<TypicalProblem>();
-        final equipmentController = EquipmentDetailController();
-        final usageController = AnyController<List<UsageUpdate>>();
-        final consumptionController = AnyController<List<ConsumptionLine>>();
-        final componentController = AnyController<EquipmentComponentItem>()
-          ..value = blockA;
-        final branchFilterController = AnyController<EquipmentComponentItem>()
-          ..value = blockA;
-
-        addTearDown(() {
-          descController.dispose();
-          photo1.dispose();
-          photo2.dispose();
-          photo3.dispose();
-          priorityController.dispose();
-          problemController.dispose();
-          equipmentController.dispose();
-          usageController.dispose();
-          consumptionController.dispose();
-          componentController.dispose();
-          branchFilterController.dispose();
-        });
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SingleChildScrollView(
-                child: ResultControls(
-                  descController: descController,
-                  imageData1Controller: photo1,
-                  imageData2Controller: photo2,
-                  imageData3Controller: photo3,
-                  priorityController: priorityController,
-                  problemController: problemController,
-                  equipmentDetailController: equipmentController,
-                  usageController: usageController,
-                  consumptionController: consumptionController,
-                  componentController: componentController,
-                  branchFilterController: branchFilterController,
-                  machine: machine,
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Открываем модалку задач — она стартует на ветке «Блок А».
-        await tester.tap(find.text('Задачи'));
-        await tester.pumpAndSettle();
-        expect(find.text('Проверить Насос А1'), findsOneWidget);
-
-        // Выбираем А1 и А2, переключаем ветку на Блок Б и закрываем модалку.
-        await tester.tap(find.text('Проверить Насос А1'));
-        await tester.pumpAndSettle();
-        await tester.ensureVisible(find.text('Проверить Клапан А2'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Проверить Клапан А2'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Блок А'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Блок Б'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Выбрать'));
-        await tester.pumpAndSettle();
-
-        // Ветка фильтра запомнила Блок Б, но уточнение места осмотра
-        // сброшено в null (каждая задача уйдёт со своей целью А1 и А2, без 422),
-        // а комментарий и фото не потеряны.
-        expect(branchFilterController.value?.uuid, 'block-b');
-        expect(componentController.value, isNull);
-        expect(
-          equipmentController.selectedTasks.map((t) => t.uuid).toSet(),
-          {'t-a1', 't-a2'},
-        );
-        expect(descController.text, 'Шум на входе');
-        expect(photo1.value, 'fake-base64');
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'сброс ветки на «Всё оборудование» удерживается при повторном открытии модалки даже при выбранном компоненте',
-      (tester) async {
-        tester.view.physicalSize = const Size(360, 800);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
-        await tester.runAsync(seedProvider);
-
-        const machine = InventoryRecord(
-          id: 1,
-          uuid: 'eq-1',
-          name: 'Компрессор 7',
-          typeModel: 'K-7',
-          serialNumber: 'SN-7',
-        );
-        final descController = TextEditingController();
-        final photo1 = SelectImageButtonController();
         final photo2 = SelectImageButtonController();
         final photo3 = SelectImageButtonController();
         final priorityController = AnyController<Priority>();
@@ -617,26 +511,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Первый вход в модалку стартует на «Блок А» (из componentController).
-        await tester.tap(find.text('Задачи'));
-        await tester.pumpAndSettle();
-        expect(find.text('Проверить Насос А1'), findsOneWidget);
-
-        // Сбрасываем ветку на «Всё оборудование» и закрываем модалку.
-        await tester.tap(find.text('Всё оборудование'));
-        await tester.pumpAndSettle();
-        expect(branchFilterController.value, isNull);
-        expect(componentController.value?.uuid, 'block-a');
-        await tester.tap(
-          find.descendant(
-            of: find.byType(EquipmentDetailScreen),
-            matching: find.text('Выбрать'),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Повторное открытие модалки должно оставаться на «Всё оборудование»,
-        // а не откатываться снова в «Блок А».
+        // Открываем шторку выбора задач — стартует на общем списке без фильтра веток.
         await tester.tap(find.text('Задачи'));
         await tester.pumpAndSettle();
         final modal = find.byType(EquipmentDetailScreen);
@@ -645,13 +520,37 @@ void main() {
           findsOneWidget,
         );
         expect(
+          find.descendant(of: modal, matching: find.text('Всё оборудование')),
+          findsNothing,
+        );
+
+        // Заходим в «Блок А», выбираем А1 и подтверждаем кнопкой «Выбрать».
+        await tester.tap(
           find.descendant(of: modal, matching: find.text('Блок А')),
-          findsOneWidget,
         );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(of: modal, matching: find.text('Насос')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(of: modal, matching: find.text('Ежедневно')).first,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Проверить Насос А1'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(of: modal, matching: find.text('Выбрать')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(componentController.value, isNull);
         expect(
-          find.descendant(of: modal, matching: find.text('Блок Б')),
-          findsOneWidget,
+          equipmentController.selectedTasks.map((t) => t.uuid).toSet(),
+          {'t-a1'},
         );
+        expect(descController.text, 'Шум на входе');
+        expect(photo1.value, 'fake-base64');
         expect(tester.takeException(), isNull);
       },
     );
@@ -693,152 +592,6 @@ void main() {
           layout.top.single.tasks.map((t) => t.uuid),
           unorderedEquals(['t-legacy-text', 't-rework-whole']),
         );
-      },
-    );
-
-    testWidgets(
-      'фоновое обновление структуры переименовывает открытую ветку, а её отключение сбрасывает ветку на «Всё оборудование»',
-      (tester) async {
-        tester.view.physicalSize = const Size(360, 800);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
-        await tester.runAsync(seedProvider);
-
-        const machine = InventoryRecord(
-          id: 1,
-          uuid: 'eq-1',
-          name: 'Компрессор 7',
-          typeModel: 'K-7',
-          serialNumber: 'SN-7',
-        );
-        final controller = EquipmentDetailController();
-        addTearDown(controller.dispose);
-        final reported = <EquipmentComponentItem?>[];
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: EquipmentDetailScreen(
-                machine: machine,
-                isModal: true,
-                controller: controller,
-                initialBranch: blockA,
-                onBranchChanged: reported.add,
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(find.text('Блок А'), findsOneWidget);
-
-        // Переименовываем «Блок А» в кэше и поднимаем inventoryRevision.
-        await tester.runAsync(() async {
-          await GlobalState.dataProvider.equipmentComponentBox!.put(
-            'eq-1',
-            jsonEncode([
-              for (final item in allComponents)
-                {
-                  'uuid': item.uuid,
-                  'parent_uuid': item.parentUuid,
-                  'kind': item.kind,
-                  'name': item.uuid == 'block-a' ? 'Блок А (новый)' : item.name,
-                  'position': item.position,
-                  'is_active': item.isActive,
-                  'path': item.uuid == 'block-a'
-                      ? ['Блок А (новый)']
-                      : item.path,
-                },
-            ]),
-          );
-          GlobalState.dataProvider.inventoryRevision.value++;
-        });
-        await tester.pumpAndSettle();
-
-        expect(find.text('Блок А (новый)'), findsOneWidget);
-        expect(reported, hasLength(1));
-        expect(reported.last?.name, 'Блок А (новый)');
-
-        // Отключаем «Блок А» (is_active: false) — ветка должна сброситься на null.
-        await tester.runAsync(() async {
-          await GlobalState.dataProvider.equipmentComponentBox!.put(
-            'eq-1',
-            jsonEncode([
-              for (final item in allComponents)
-                {
-                  'uuid': item.uuid,
-                  'parent_uuid': item.parentUuid,
-                  'kind': item.kind,
-                  'name': item.name,
-                  'position': item.position,
-                  'is_active': item.uuid == 'block-a' ? false : item.isActive,
-                  'path': item.path,
-                },
-            ]),
-          );
-          GlobalState.dataProvider.inventoryRevision.value++;
-        });
-        await tester.pumpAndSettle();
-
-        expect(reported, hasLength(2));
-        expect(reported.last, isNull);
-        expect(find.text('Всё оборудование'), findsOneWidget);
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'в модальном drill-down по блоку доступна панель переключения ветки',
-      (tester) async {
-        tester.view.physicalSize = const Size(360, 800);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
-        await tester.runAsync(seedProvider);
-
-        const machine = InventoryRecord(
-          id: 1,
-          uuid: 'eq-1',
-          name: 'Компрессор 7',
-          typeModel: 'K-7',
-          serialNumber: 'SN-7',
-        );
-        final controller = EquipmentDetailController();
-        addTearDown(controller.dispose);
-        EquipmentComponentItem? lastBranch;
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: EquipmentDetailScreen(
-                machine: machine,
-                isModal: true,
-                controller: controller,
-                initialBranch: null,
-                onBranchChanged: (b) => lastBranch = b,
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Переходим в «Блок А» тапом по строке блока из корневого списка.
-        await tester.tap(find.text('Блок А'));
-        await tester.pumpAndSettle();
-
-        // Внутри drill-down видна панель выбора ветки («Всё оборудование»),
-        // через которую можно в 1 тап переключиться на «Блок Б».
-        expect(find.text('Всё оборудование'), findsOneWidget);
-        await tester.tap(find.text('Всё оборудование'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Блок Б'));
-        await tester.pumpAndSettle();
-
-        expect(lastBranch?.uuid, 'block-b');
-        expect(find.text('Проверить Насос Б1'), findsOneWidget);
-        expect(tester.takeException(), isNull);
       },
     );
   });

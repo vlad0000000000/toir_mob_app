@@ -5,6 +5,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../model/component_target.dart';
+import '../widgets/app_bottom_sheet.dart';
 
 /// Результат шторки выбора компонента. Отдельный тип нужен, чтобы отличить
 /// «закрыли шторку» (`null`) от «выбрали Всё оборудование» (`component == null`).
@@ -234,6 +235,8 @@ Future<EquipmentComponentChoice?> showEquipmentComponentPicker(
     context: context,
     showDragHandle: true,
     isScrollControlled: true,
+    useSafeArea: true,
+    constraints: appBottomSheetConstraints(context),
     builder: (_) => EquipmentComponentPickerSheet(
       loadState: loadState,
       selectedUuid: selectedUuid,
@@ -363,7 +366,7 @@ class _EquipmentComponentPickerSheetState
     final query = _query.trim();
 
     return SizedBox(
-      height: MediaQuery.of(context).size.height * 0.78,
+      height: MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor,
       child: Padding(
         padding: EdgeInsets.only(
           bottom: MediaQuery.viewInsetsOf(context).bottom,

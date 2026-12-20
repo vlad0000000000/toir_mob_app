@@ -7,6 +7,7 @@ import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../model/task.dart';
 import '../utils/search_text.dart';
+import '../widgets/app_bottom_sheet.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/filter_sheet.dart';
 import 'task_components.dart';
@@ -147,6 +148,8 @@ class _BlockTasksScreenState extends State<BlockTasksScreen> {
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
+      useSafeArea: true,
+      constraints: appBottomSheetConstraints(context),
       builder: (_) => TaskFilterSheet(
         options: options,
         scopeOptions: _scopeOptions,

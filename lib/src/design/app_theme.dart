@@ -650,6 +650,7 @@ class AppTheme {
         elevation: 0,
         showDragHandle: true,
         dragHandleColor: cs.outlineVariant,
+        dragHandleSize: const Size(36, 4),
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(
             top: Radius.circular(28),
