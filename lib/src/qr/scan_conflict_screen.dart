@@ -1022,11 +1022,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         _close();
         return;
       case ScanRetryOutcome.delivered:
-        // Если следом сразу откроется следующий конфликт, не перекрываем его
-        // нижние кнопки плавающим снекбаром.
-        if (GlobalState.dataProvider.rejectedScans.isEmpty) {
-          _showSnack(ScanConflictStrings.sentSuccess);
-        }
+        _showSnack(ScanConflictStrings.sentSuccess);
         _close();
         return;
       case ScanRetryOutcome.deferred:
@@ -1201,10 +1197,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                               : true);
                       return ConflictPhotoStatusTile(
                         hasError: isFailed,
-                        statusLabel: _isPhotoRefused
-                            ? (isFailed
-                                ? RejectedQueueStrings.repairPhotoFailed
-                                : RejectedQueueStrings.repairPhotoUploaded)
+                        // Осмотр отправляется одним атомарным запросом: при
+                        // отказе на сервер не уехало ни одного фото, поэтому
+                        // валидным снимкам нельзя показывать зелёное «Загружено».
+                        statusLabel: isFailed
+                            ? RejectedQueueStrings.repairPhotoFailed
                             : null,
                         onTap: () => _showPhoto(bytes),
                         image: Image.memory(
@@ -1212,6 +1209,15 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                           fit: BoxFit.cover,
                           cacheWidth: 222,
                           gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) => Container(
+                            color: cs.surfaceContainerHigh,
+                            alignment: Alignment.center,
+                            child: Icon(
+                              Icons.broken_image_outlined,
+                              size: 24,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
                         ),
                       );
                     }(),
@@ -1589,9 +1595,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
               // Задачу закрыл другой или её пропустили — повтор даст тот же
               // отказ, кнопки нет: остаётся только удалить.
               if (_isComponentRefused) ...[
-                SizedBox(
-                  height: 52,
-                  width: double.infinity,
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
                   child: ElevatedButton.icon(
                     onPressed: _isBusy ? null : _resendWithoutComponent,
                     icon: _isBusy && !_isDeleting
@@ -1612,9 +1620,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 ),
                 const SizedBox(height: AppConstants.spacingSM),
               ] else if (_canResendWithoutFiles) ...[
-                SizedBox(
-                  height: 52,
-                  width: double.infinity,
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
                   child: ElevatedButton.icon(
                     onPressed: _isBusy ? null : _resendWithoutFiles,
                     icon: _isBusy && !_isDeleting
@@ -1633,9 +1643,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 ),
                 const SizedBox(height: AppConstants.spacingSM),
               ] else if (_canResendWithoutFault) ...[
-                SizedBox(
-                  height: 52,
-                  width: double.infinity,
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
                   child: ElevatedButton.icon(
                     onPressed: _isBusy ? null : _resendWithoutFault,
                     icon: _isBusy && !_isDeleting
@@ -1654,9 +1666,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 ),
                 const SizedBox(height: AppConstants.spacingSM),
               ] else if (_canResendWithoutUsage) ...[
-                SizedBox(
-                  height: 52,
-                  width: double.infinity,
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
                   child: ElevatedButton.icon(
                     onPressed: _isBusy ? null : _resendWithoutUsage,
                     icon: _isBusy && !_isDeleting
@@ -1675,9 +1689,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 ),
                 const SizedBox(height: AppConstants.spacingSM),
               ] else if (!_isFinal) ...[
-                SizedBox(
-                  height: 52,
-                  width: double.infinity,
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
                   // Правил расход — отправляем исправленное, не правил —
                   // повторяем прежнее. Разные действия и подписаны по-разному:
                   // повтор без правки при неизменившемся складе даст тот же
@@ -1710,9 +1726,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
               // Заливкой, а не текстом: удаление необратимо, и рядом с
               // зелёной «Повторить отправку» бледная надпись читалась как
               // второстепенная ссылка, а не как опасное действие.
-              SizedBox(
-                height: AppConstants.buttonHeight,
-                width: double.infinity,
+              ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minHeight: AppConstants.buttonHeight,
+                  minWidth: double.infinity,
+                ),
                 child: ElevatedButton.icon(
                   style: ElevatedButton.styleFrom(
                     backgroundColor: cs.error,

@@ -184,30 +184,91 @@ void main() {
       expect(commonTaskComponent(const []), isNull);
       expect(
         commonTaskComponent(const [
-          (targetUuid: 'b-1', issuedUuid: 'b-1', path: 'Первый блок'),
+          (
+            targetUuid: 'b-1',
+            issuedUuid: 'b-1',
+            path: 'Первый блок',
+            issuedPath: 'Первый блок',
+          ),
         ]),
         (uuid: 'b-1', path: 'Первый блок'),
       );
       expect(
         commonTaskComponent(const [
-          (targetUuid: 'n-1', issuedUuid: 'b-1', path: 'Первый блок › узел 1'),
-          (targetUuid: 'n-1', issuedUuid: 'n-1', path: 'Первый блок › узел 1'),
+          (
+            targetUuid: 'n-1',
+            issuedUuid: 'b-1',
+            path: 'Первый блок › узел 1',
+            issuedPath: 'Первый блок',
+          ),
+          (
+            targetUuid: 'n-1',
+            issuedUuid: 'n-1',
+            path: 'Первый блок › узел 1',
+            issuedPath: 'Первый блок › узел 1',
+          ),
         ]),
         (uuid: 'n-1', path: 'Первый блок › узел 1'),
       );
       // Разные компоненты или задача на всё оборудование — общего компонента нет.
       expect(
         commonTaskComponent(const [
-          (targetUuid: 'b-1', issuedUuid: 'b-1', path: 'Первый блок'),
-          (targetUuid: 'b-2', issuedUuid: 'b-2', path: 'Второй блок'),
+          (
+            targetUuid: 'b-1',
+            issuedUuid: 'b-1',
+            path: 'Первый блок',
+            issuedPath: 'Первый блок',
+          ),
+          (
+            targetUuid: 'b-2',
+            issuedUuid: 'b-2',
+            path: 'Второй блок',
+            issuedPath: 'Второй блок',
+          ),
         ]),
         isNull,
       );
       expect(
         commonTaskComponent(const [
-          (targetUuid: 'b-1', issuedUuid: 'b-1', path: 'Первый блок'),
-          (targetUuid: '', issuedUuid: '', path: null),
+          (
+            targetUuid: 'b-1',
+            issuedUuid: 'b-1',
+            path: 'Первый блок',
+            issuedPath: 'Первый блок',
+          ),
+          (targetUuid: '', issuedUuid: '', path: null, issuedPath: null),
         ]),
+        isNull,
+      );
+      // При известном кэше активных компонентов отключённое уточнение
+      // пропускается в пользу активного issuedUuid, а полностью отключённый
+      // компонент не наследуется.
+      expect(
+        commonTaskComponent(
+          const [
+            (
+              targetUuid: 'n-inactive',
+              issuedUuid: 'b-1',
+              path: 'Первый блок › старый узел',
+              issuedPath: 'Первый блок',
+            ),
+          ],
+          activeComponentUuids: const {'b-1'},
+        ),
+        (uuid: 'b-1', path: 'Первый блок'),
+      );
+      expect(
+        commonTaskComponent(
+          const [
+            (
+              targetUuid: 'n-inactive',
+              issuedUuid: 'b-inactive',
+              path: 'Старый блок › старый узел',
+              issuedPath: 'Старый блок',
+            ),
+          ],
+          activeComponentUuids: const {'b-1'},
+        ),
         isNull,
       );
     });

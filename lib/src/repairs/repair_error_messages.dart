@@ -235,15 +235,23 @@ RepairConflictKind resolveDraftConflictKind(
   Repair? blockingRepair,
   String? currentUserUuid,
 }) {
+  final hasServerRepair = (draft.serverUuid ?? '').isNotEmpty;
   final stored = RepairConflictKind.fromCode(draft.conflictKind);
-  if (stored != RepairConflictKind.other) return stored;
-  if (draft.lastError == repairDraftComponentUnavailableMessage) {
+  if (stored != RepairConflictKind.other) {
+    if (hasServerRepair &&
+        (stored == RepairConflictKind.componentUnavailable ||
+            stored == RepairConflictKind.normUnavailable)) {
+      return RepairConflictKind.other;
+    }
+    return stored;
+  }
+  if (!hasServerRepair &&
+      draft.lastError == repairDraftComponentUnavailableMessage) {
     return RepairConflictKind.componentUnavailable;
   }
-  if (draft.lastError == repairDraftNormUnavailableMessage ||
-      (draft.lastError ?? '').contains(
-        'Норма расхода не найдена для выбранного оборудования',
-      )) {
+  if (!hasServerRepair &&
+      (draft.lastError == repairDraftNormUnavailableMessage ||
+          isNormUnavailableError(draft.lastError ?? ''))) {
     return RepairConflictKind.normUnavailable;
   }
   if (isPermanentRepairReason(draft.lastError)) {

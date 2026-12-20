@@ -103,13 +103,22 @@ class _SparePartPickerSheetState extends State<_SparePartPickerSheet> {
     final tt = Theme.of(context).textTheme;
     final asOf = _catalogAsOf;
 
-    return SizedBox(
-      height: MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor,
-      child: Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.of(context).viewInsets.bottom,
-        ),
-        child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final fallbackHeight =
+            MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor;
+        final sheetHeight = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : fallbackHeight;
+        final rawKeyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+        final maxBottomInset = (sheetHeight - 160.0).clamp(0.0, sheetHeight);
+        final bottomInset = rawKeyboardInset.clamp(0.0, maxBottomInset);
+
+        return SizedBox(
+          height: sheetHeight,
+          child: Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: Column(
           children: [
             Padding(
               padding: const EdgeInsets.symmetric(
@@ -197,6 +206,8 @@ class _SparePartPickerSheetState extends State<_SparePartPickerSheet> {
           ],
         ),
       ),
+        );
+      },
     );
   }
 }

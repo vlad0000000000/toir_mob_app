@@ -58,9 +58,15 @@ class _PprListScreenState extends State<PprListScreen> {
   Future<void> _syncInBackground() async {
     if (!GlobalState.allowSyncMainOnce) return;
     setState(() => _isSyncing = true);
-    await GlobalState.syncMainOnce();
-    if (!mounted) return;
-    setState(() => _isSyncing = false);
+    try {
+      await GlobalState.syncMainOnce();
+    } catch (_) {
+      // При сбое оставляем кэш ППР и обязательно гасим индикатор загрузки.
+    } finally {
+      if (mounted) {
+        setState(() => _isSyncing = false);
+      }
+    }
   }
 
   @override

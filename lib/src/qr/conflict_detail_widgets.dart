@@ -548,9 +548,11 @@ class ConflictPrimaryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 52,
-      width: double.infinity,
+    return ConstrainedBox(
+      constraints: const BoxConstraints(
+        minHeight: 52,
+        minWidth: double.infinity,
+      ),
       child: ElevatedButton.icon(
         onPressed: onPressed,
         icon: loading
@@ -589,9 +591,11 @@ class ConflictOutlineButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return SizedBox(
-      height: AppConstants.buttonHeight,
-      width: double.infinity,
+    return ConstrainedBox(
+      constraints: const BoxConstraints(
+        minHeight: AppConstants.buttonHeight,
+        minWidth: double.infinity,
+      ),
       child: OutlinedButton.icon(
         onPressed: onPressed,
         style: OutlinedButton.styleFrom(
@@ -642,9 +646,11 @@ class ConflictDangerButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return SizedBox(
-      height: AppConstants.buttonHeight,
-      width: double.infinity,
+    return ConstrainedBox(
+      constraints: const BoxConstraints(
+        minHeight: AppConstants.buttonHeight,
+        minWidth: double.infinity,
+      ),
       child: ElevatedButton.icon(
         style: ElevatedButton.styleFrom(
           backgroundColor: cs.error,

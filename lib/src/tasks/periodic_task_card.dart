@@ -365,20 +365,21 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
 
   Widget _buildPhotoPage(BuildContext context, int activeIndex) {
     final cs = Theme.of(context).colorScheme;
-    final screenHeight = MediaQuery.sizeOf(context).height;
-    final targetHeight =
-        (screenHeight * kAppBottomSheetMaxHeightFactor).clamp(
-      360.0,
-      screenHeight * kAppBottomSheetMaxHeightFactor,
-    );
     final safeIndex = activeIndex.clamp(0, _photos.length - 1);
 
-    return SizedBox(
+    return LayoutBuilder(
       key: const ValueKey('task_sheet_photo'),
-      height: targetHeight,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
+      builder: (context, constraints) {
+        final fallbackHeight =
+            MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor;
+        final targetHeight = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : fallbackHeight;
+        return SizedBox(
+          height: targetHeight,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
           _buildDragHandle(context),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -419,30 +420,27 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
           Expanded(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerLow,
+              child: Material(
+                color: cs.surfaceContainerLow,
+                clipBehavior: Clip.antiAlias,
+                shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-                  border: Border.all(color: cs.outlineVariant, width: 0.5),
+                  side: BorderSide(color: cs.outlineVariant, width: 0.5),
                 ),
-                child: ClipRRect(
-                  borderRadius:
-                      BorderRadius.circular(AppConstants.radiusLG - 0.5),
-                  child: PageView.builder(
-                    controller: _pageController,
-                    itemCount: _photos.length,
-                    onPageChanged: (index) {
-                      setState(() => _viewingPhotoIndex = index);
-                    },
-                    itemBuilder: (context, index) => InteractiveViewer(
-                      minScale: 1.0,
-                      maxScale: 4.0,
-                      child: SizedBox.expand(
-                        child: _buildImage(
-                          context,
-                          _photos[index].url,
-                          BoxFit.contain,
-                        ),
+                child: PageView.builder(
+                  controller: _pageController,
+                  itemCount: _photos.length,
+                  onPageChanged: (index) {
+                    setState(() => _viewingPhotoIndex = index);
+                  },
+                  itemBuilder: (context, index) => InteractiveViewer(
+                    minScale: 1.0,
+                    maxScale: 4.0,
+                    child: SizedBox.expand(
+                      child: _buildImage(
+                        context,
+                        _photos[index].url,
+                        BoxFit.contain,
                       ),
                     ),
                   ),
@@ -485,6 +483,8 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
           ),
         ],
       ),
+        );
+      },
     );
   }
 
@@ -777,25 +777,23 @@ class _KeyFactsCard extends StatelessWidget {
 
     if (rows.isEmpty) return const SizedBox.shrink();
 
-    return Container(
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
+    return Material(
+      color: cs.surfaceContainerLow,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(color: cs.outlineVariant, width: 0.5),
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(13.5),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (var i = 0; i < rows.length; i++) ...[
-              if (i > 0)
-                Divider(height: 0.5, thickness: 0.5, color: cs.outlineVariant),
-              rows[i],
-            ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < rows.length; i++) ...[
+            if (i > 0)
+              Divider(height: 0.5, thickness: 0.5, color: cs.outlineVariant),
+            rows[i],
           ],
-        ),
+        ],
       ),
     );
   }
@@ -943,16 +941,16 @@ class _PhotoThumbTile extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return GestureDetector(
       onTap: onTap,
-      child: Container(
+      child: SizedBox(
         width: 64,
         height: 64,
-        decoration: BoxDecoration(
+        child: Material(
           color: cs.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(AppConstants.radiusSM),
-          border: Border.all(color: cs.outlineVariant, width: 0.5),
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppConstants.radiusSM - 0.5),
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppConstants.radiusSM),
+            side: BorderSide(color: cs.outlineVariant, width: 0.5),
+          ),
           child: child,
         ),
       ),
@@ -999,16 +997,16 @@ class _PhotoStripThumb extends StatelessWidget {
       onTap: onTap,
       child: Opacity(
         opacity: 0.6,
-        child: Container(
+        child: SizedBox(
           width: 54,
           height: 54,
-          decoration: BoxDecoration(
+          child: Material(
             color: cs.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(9),
-            border: Border.all(color: cs.outlineVariant, width: 0.5),
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8.5),
+            clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(9),
+              side: BorderSide(color: cs.outlineVariant, width: 0.5),
+            ),
             child: child,
           ),
         ),
@@ -1041,15 +1039,15 @@ class _ReworkBlock extends StatelessWidget {
     final titleColor = isLight ? const Color(0xFFC2410C) : cs.warning;
     final labelColor = isLight ? const Color(0xFF8A6A55) : cs.onSurfaceVariant;
 
-    return Container(
+    return SizedBox(
       width: double.infinity,
-      decoration: BoxDecoration(
+      child: Material(
         color: bgColor,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: borderColor, width: 0.5),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(13.5),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: borderColor, width: 0.5),
+        ),
         child: Stack(
           children: [
             const Positioned(

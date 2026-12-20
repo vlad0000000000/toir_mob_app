@@ -18,7 +18,6 @@ import 'package:qr_scan_industry/src/model/user.dart';
 import 'package:qr_scan_industry/src/qr/result_controls.dart';
 import 'package:qr_scan_industry/src/tasks/equipment_detail_controller.dart';
 import 'package:qr_scan_industry/src/tasks/equipment_detail_screen.dart';
-import 'package:qr_scan_industry/src/tasks/task_branch_filter.dart';
 import 'package:qr_scan_industry/src/tasks/task_layout.dart';
 import 'package:qr_scan_industry/src/utils/any_controller.dart';
 import 'package:qr_scan_industry/src/widgets/select_image_button.dart';
@@ -131,134 +130,7 @@ void main() {
   );
   const allComponents = [blockA, nodeA1, subnodeA1, nodeA2, blockB, nodeB1];
 
-  group('filterTasksForBranch — таблица спецификации 1.1', () {
-    final tMachine = _branchTask(
-      uuid: 't-machine',
-      title: 'Осмотр всей машины',
-      issuedKind: 'equipment',
-      issuedComponentUuid: '',
-      issuedPath: const [],
-      issuedPathUuids: const [],
-    );
-    final tUnknown = _branchTask(
-      uuid: 't-unknown',
-      title: 'Историческая задача без снимка',
-      issuedKind: null,
-      issuedComponentUuid: null,
-      legacyNode: 'Насос',
-    );
-    final tBlockA = _branchTask(
-      uuid: 't-block-a',
-      title: 'Осмотр Блока А',
-      issuedKind: 'block',
-      issuedComponentUuid: 'block-a',
-      issuedPath: const ['Блок А'],
-      issuedPathUuids: const ['block-a'],
-    );
-    final tNodeA1 = _branchTask(
-      uuid: 't-node-a1',
-      title: 'Осмотр Насоса А',
-      issuedKind: 'node',
-      issuedComponentUuid: 'node-a1',
-      issuedPath: const ['Блок А', 'Насос'],
-      issuedPathUuids: const ['block-a', 'node-a1'],
-    );
-    final tSubnodeA1 = _branchTask(
-      uuid: 't-subnode-a1',
-      title: 'Осмотр Подшипника А1',
-      issuedKind: 'node',
-      issuedComponentUuid: 'subnode-a1',
-      issuedPath: const ['Блок А', 'Насос', 'Подшипник'],
-      issuedPathUuids: const ['block-a', 'node-a1', 'subnode-a1'],
-    );
-    final tNodeB1 = _branchTask(
-      uuid: 't-node-b1',
-      title: 'Осмотр Насоса Б',
-      issuedKind: 'node',
-      issuedComponentUuid: 'node-b1',
-      issuedPath: const ['Блок Б', 'Насос'],
-      issuedPathUuids: const ['block-b', 'node-b1'],
-    );
-    final allTasks = [
-      tMachine,
-      tUnknown,
-      tBlockA,
-      tNodeA1,
-      tSubnodeA1,
-      tNodeB1,
-    ];
-
-    test('Оборудование: сначала машина и неизвестные, затем все блоки и узлы', () {
-      final result = filterTasksForBranch(
-        tasks: allTasks,
-        branch: null,
-        components: allComponents,
-      );
-      expect(result.direct.map((t) => t.uuid), ['t-machine', 't-unknown']);
-      expect(
-        result.nested.map((t) => t.uuid),
-        ['t-block-a', 't-node-a1', 't-subnode-a1', 't-node-b1'],
-      );
-    });
-
-    test('Блок А: сначала Блок А, затем его узлы; машина, Блок Б и неизвестные исключены', () {
-      final result = filterTasksForBranch(
-        tasks: allTasks,
-        branch: blockA,
-        components: allComponents,
-      );
-      expect(result.direct.map((t) => t.uuid), ['t-block-a']);
-      // Одноимённый «Насос» в Блоке Б (`t-node-b1`) и старый `node: 'Насос'`
-      // (`t-unknown`) не попадают — сопоставление строго по UUID.
-      expect(
-        result.nested.map((t) => t.uuid),
-        ['t-node-a1', 't-subnode-a1'],
-      );
-    });
-
-    test('Узел «Насос» А: только этот узел, без дочерних подузлов и без Насоса Б', () {
-      final result = filterTasksForBranch(
-        tasks: allTasks,
-        branch: nodeA1,
-        components: allComponents,
-      );
-      expect(result.direct.map((t) => t.uuid), ['t-node-a1']);
-      expect(result.nested, isEmpty);
-    });
-
-    test('первый запуск без дерева компонентов: фильтрация работает по path_uuids', () {
-      final result = filterTasksForBranch(
-        tasks: allTasks,
-        branch: blockA,
-        components: const [],
-      );
-      expect(result.direct.map((t) => t.uuid), ['t-block-a']);
-      expect(
-        result.nested.map((t) => t.uuid),
-        ['t-node-a1', 't-subnode-a1'],
-      );
-    });
-
-    test('старый снимок без path_uuids сопоставляется по дереву компонентов (по UUID)', () {
-      final legacyNodeTask = _branchTask(
-        uuid: 't-legacy-a1',
-        title: 'Старая задача на Насос А',
-        issuedKind: 'node',
-        issuedComponentUuid: 'node-a1',
-        issuedPath: const ['Блок А', 'Насос'],
-        issuedPathUuids: null,
-      );
-      final result = filterTasksForBranch(
-        tasks: [legacyNodeTask, tNodeB1],
-        branch: blockA,
-        components: allComponents,
-      );
-      expect(result.direct, isEmpty);
-      expect(result.nested.map((t) => t.uuid), ['t-legacy-a1']);
-    });
-  });
-
-  group('UI: модальный выбор задач по веткам и сохранение состояния', () {
+  group('UI: модальный выбор задач и сохранение состояния', () {
     late Directory hiveDir;
 
     setUp(() async {
@@ -391,7 +263,6 @@ void main() {
                 machine: machine,
                 isModal: true,
                 controller: controller,
-                initialBranch: blockA,
               ),
             ),
           ),
@@ -471,7 +342,6 @@ void main() {
         final consumptionController = AnyController<List<ConsumptionLine>>();
         final componentController = AnyController<EquipmentComponentItem>()
           ..value = blockA;
-        final branchFilterController = AnyController<EquipmentComponentItem>();
 
         addTearDown(() {
           descController.dispose();
@@ -484,7 +354,6 @@ void main() {
           usageController.dispose();
           consumptionController.dispose();
           componentController.dispose();
-          branchFilterController.dispose();
         });
 
         await tester.pumpWidget(
@@ -502,7 +371,6 @@ void main() {
                   usageController: usageController,
                   consumptionController: consumptionController,
                   componentController: componentController,
-                  branchFilterController: branchFilterController,
                   machine: machine,
                 ),
               ),

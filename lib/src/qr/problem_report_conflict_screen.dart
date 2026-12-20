@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -40,12 +41,37 @@ class _ProblemReportConflictScreenState
   bool _deleting = false;
   bool _copied = false;
   Timer? _copiedTimer;
-  late final List<Uint8List> _photos = _decodePhotos(widget.task.photos);
+  List<String>? _cachedRawPhotos;
+  List<Uint8List> _cachedPhotos = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    final dp = GlobalState.dataProvider;
+    dp.rejectedProblemReportsRevision.addListener(_onQueueChanged);
+    dp.inventoryRevision.addListener(_onQueueChanged);
+  }
 
   @override
   void dispose() {
+    final dp = GlobalState.dataProvider;
+    dp.rejectedProblemReportsRevision.removeListener(_onQueueChanged);
+    dp.inventoryRevision.removeListener(_onQueueChanged);
     _copiedTimer?.cancel();
     super.dispose();
+  }
+
+  void _onQueueChanged() {
+    if (mounted) setState(() {});
+  }
+
+  List<Uint8List> _photosOf(PeriodicTaskRequest task) {
+    final raw = task.photos;
+    if (!listEquals(_cachedRawPhotos, raw)) {
+      _cachedRawPhotos = raw == null ? null : List<String>.from(raw);
+      _cachedPhotos = _decodePhotos(raw);
+    }
+    return _cachedPhotos;
   }
 
   PeriodicTaskRequest get _currentTask =>
@@ -273,7 +299,7 @@ class _ProblemReportConflictScreenState
           _busy = false;
           _deleting = false;
         });
-        _showSnack(ScanConflictStrings.deleteFailed, isError: true);
+        _showSnack(ProblemReportStrings.deleteFailed, isError: true);
       }
     }
   }
@@ -288,7 +314,17 @@ class _ProblemReportConflictScreenState
           alignment: Alignment.topRight,
           children: [
             InteractiveViewer(
-              child: Image.memory(bytes, fit: BoxFit.contain),
+              child: Image.memory(
+                bytes,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => const Center(
+                  child: Icon(
+                    Icons.broken_image_outlined,
+                    color: Colors.white54,
+                    size: 48,
+                  ),
+                ),
+              ),
             ),
             IconButton(
               onPressed: () => Navigator.of(ctx).pop(),
@@ -327,6 +363,7 @@ class _ProblemReportConflictScreenState
       canRecreateWithoutComponent: canRecreateWithoutComponent,
     );
 
+    final photos = _photosOf(task);
     final rows = <Widget>[
       if (component.isNotEmpty)
         ConflictDataRow(
@@ -347,7 +384,7 @@ class _ProblemReportConflictScreenState
           description.isEmpty ? ProblemReportStrings.noComment : description,
         ),
       ),
-      if (_photos.isNotEmpty)
+      if (photos.isNotEmpty)
         ConflictDataRow(
           label: ScanConflictStrings.photosLabel,
           spacing: 6,
@@ -357,13 +394,27 @@ class _ProblemReportConflictScreenState
               spacing: 12,
               runSpacing: 12,
               children: [
-                for (final bytes in _photos)
+                for (final bytes in photos)
                   ConflictPhotoStatusTile(
                     hasError: photosOnlyFailure,
                     statusLabel: photosOnlyFailure
                         ? RejectedQueueStrings.repairPhotoFailed
                         : null,
-                    image: Image.memory(bytes, fit: BoxFit.cover),
+                    image: Image.memory(
+                      bytes,
+                      fit: BoxFit.cover,
+                      cacheWidth: 222,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, __, ___) => Container(
+                        color: cs.surfaceContainerHigh,
+                        alignment: Alignment.center,
+                        child: Icon(
+                          Icons.broken_image_outlined,
+                          size: 24,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
                     onTap: () => _showPhoto(bytes),
                   ),
               ],
@@ -411,7 +462,7 @@ class _ProblemReportConflictScreenState
             headerSubtitle: headerSub,
             rows: rows,
             copyLabel: RejectedQueueStrings.requestCopyData,
-            copiedLabel: ScanConflictStrings.copied,
+            copiedLabel: ScanConflictStrings.dataCopied,
             copied: _copied,
             onCopy: () => _copyData(task, equipmentName),
           ),

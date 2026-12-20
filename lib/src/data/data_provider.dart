@@ -2800,7 +2800,7 @@ class DataProvider {
 
   /// Ревизия списка отклонённых заявок: растёт при любом изменении (включая
   /// подтверждение доставки связанного осмотра при том же числе заявок), чтобы
-  /// открытый [RejectedProblemReportsSheet] сразу обновил подсказку.
+  /// открытый экран ошибок отправки сразу обновил подсказку.
   final ValueNotifier<int> rejectedProblemReportsRevision =
       ValueNotifier<int>(0);
 

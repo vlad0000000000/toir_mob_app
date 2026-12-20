@@ -4,13 +4,13 @@ import 'package:flutter/material.dart';
 
 import '../../global_state.dart';
 import '../../src/app_bar/app_bar.dart';
-import '../../src/model/component_target.dart';
 import '../../src/model/inventory_record.dart';
 import '../../src/model/task.dart';
 import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../utils/search_text.dart';
 import '../widgets/app_bottom_sheet.dart';
+import '../widgets/component_path_text.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/filter_sheet.dart';
 import 'block_tasks_screen.dart';
@@ -35,22 +35,12 @@ class EquipmentDetailScreen extends StatefulWidget {
   final void Function(Task)? onTaskTap;
   final EquipmentDetailController? controller;
 
-  /// Начальная ветка фильтра списка задач в модальном выборе по QR-коду
-  /// (спецификация 1.1). `null` — «Всё оборудование».
-  final EquipmentComponentItem? initialBranch;
-
-  /// Вызывается при смене ветки фильтра внутри модального списка задач.
-  /// Не влияет на выбор задач и уточнение места результата осмотра.
-  final ValueChanged<EquipmentComponentItem?>? onBranchChanged;
-
   const EquipmentDetailScreen({
     super.key,
     required this.machine,
     this.isModal = false,
     this.onTaskTap,
     this.controller,
-    this.initialBranch,
-    this.onBranchChanged,
   });
 
   @override
@@ -59,6 +49,7 @@ class EquipmentDetailScreen extends StatefulWidget {
 
 class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
   late EquipmentDetailController _selectionController;
+  bool _ownsSelectionController = false;
 
   bool get _isSelectionMode => widget.controller != null;
 
@@ -93,6 +84,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
   void initState() {
     super.initState();
     equipment = createEquipment(_resolveMachine());
+    _ownsSelectionController = widget.controller == null;
     _selectionController = widget.controller ?? EquipmentDetailController();
     _selectionController.onSelectionChanged = _handleSelectionChanged;
     final provider = GlobalState.dataProvider;
@@ -108,6 +100,10 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
       if (_selectionController.onSelectionChanged == _handleSelectionChanged) {
         _selectionController.onSelectionChanged = null;
       }
+      if (_ownsSelectionController) {
+        _selectionController.dispose();
+      }
+      _ownsSelectionController = widget.controller == null;
       _selectionController = widget.controller ?? EquipmentDetailController();
       _selectionController.onSelectionChanged = _handleSelectionChanged;
     }
@@ -124,6 +120,9 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     provider.accessProfile.removeListener(_onDataChanged);
     if (_selectionController.onSelectionChanged == _handleSelectionChanged) {
       _selectionController.onSelectionChanged = null;
+    }
+    if (_ownsSelectionController) {
+      _selectionController.dispose();
     }
     _searchDebounce?.cancel();
     _searchController.dispose();
@@ -244,7 +243,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
       return ppr.groupTitle;
     }
     if (task.resultStatus == 'open') return TaskFilterStrings.assignedGroup;
-    return task.periodicTask!.periodicityRuleDisplay;
+    return task.periodicTask?.periodicityRuleDisplay ?? '';
   }
 
   Equipment createEquipment(InventoryRecord machine) {
@@ -401,15 +400,15 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     List<ComponentSection> blocks,
   ) {
     final cs = Theme.of(context).colorScheme;
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: AppConstants.spacingMD),
-      decoration: BoxDecoration(
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: AppConstants.spacingMD),
+      child: Material(
         color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-        border: Border.all(color: cs.outlineVariant, width: 0.5),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(AppConstants.radiusLG - 0.5),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+          side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -441,6 +440,11 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
     if (selected.isEmpty) return null;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final titleCounts = <String, int>{};
+    for (final task in selected) {
+      final title = task.periodicTask?.title ?? TaskFilterStrings.assignedGroup;
+      titleCounts[title] = (titleCounts[title] ?? 0) + 1;
+    }
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -450,18 +454,19 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
           '${TaskFilterStrings.selectedHeader} (${selected.length})',
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
         ),
-        Container(
-          margin: const EdgeInsets.symmetric(horizontal: AppConstants.spacingMD),
-          decoration: BoxDecoration(
+        Padding(
+          padding:
+              const EdgeInsets.symmetric(horizontal: AppConstants.spacingMD),
+          child: Material(
             color: cs.primaryContainer.withValues(alpha: 0.32),
-            borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-            border: Border.all(
-              color: cs.primary.withValues(alpha: 0.35),
-              width: 0.6,
+            clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+              side: BorderSide(
+                color: cs.primary.withValues(alpha: 0.35),
+                width: 0.6,
+              ),
             ),
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(AppConstants.radiusLG - 0.6),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -473,34 +478,61 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
                       thickness: 0.5,
                       color: cs.primary.withValues(alpha: 0.2),
                     ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            selected[i].periodicTask?.title ??
-                                TaskFilterStrings.assignedGroup,
-                            style: tt.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                              color: cs.onSurface,
-                              height: 1.25,
+                  () {
+                    final task = selected[i];
+                    final title = task.periodicTask?.title ??
+                        TaskFilterStrings.assignedGroup;
+                    final showSubtitle = (titleCounts[title] ?? 0) > 1;
+                    final nodeLabel = task.nodeLabel?.trim() ?? '';
+                    final subtitle = nodeLabel.isNotEmpty
+                        ? nodeLabel
+                        : TaskFilterStrings.scopeWholeEquipment;
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  title,
+                                  style: tt.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurface,
+                                    height: 1.25,
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                if (showSubtitle) ...[
+                                  const SizedBox(height: 2),
+                                  ComponentPathText(
+                                    subtitle,
+                                    style: tt.bodySmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                      height: 1.2,
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ],
                             ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
                           ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.close_rounded, size: 18),
-                          color: cs.onSurfaceVariant,
-                          tooltip: TaskFilterStrings.removeSelectedTooltip,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => _selectionController
-                              .toggleTaskSelection(selected[i]),
-                        ),
-                      ],
-                    ),
-                  ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                            color: cs.onSurfaceVariant,
+                            tooltip: TaskFilterStrings.removeSelectedTooltip,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () =>
+                                _selectionController.toggleTaskSelection(task),
+                          ),
+                        ],
+                      ),
+                    );
+                  }(),
                 ],
               ],
             ),

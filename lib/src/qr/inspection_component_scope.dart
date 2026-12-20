@@ -69,29 +69,60 @@ bool hasComponentTargetedTask(Iterable<String?> taskScopes) =>
 /// созданных в том же пакете, когда выбор компонента скрыт. Возвращает запись,
 /// только если выбрана хотя бы одна задача и **все** выбранные задачи имеют
 /// один и тот же непустой компонент (блок или узел).
+///
+/// Если передан [activeComponentUuids] (кэш активных компонентов известен),
+/// неактивное уточнение `targetUuid` пропускается в пользу активного
+/// `issuedUuid`, а полностью неактивный компонент не наследуется — иначе
+/// заявка «Проблема» и прямой осмотр гарантированно получили бы `409
+/// inactive_component`.
 ({String uuid, String? path})? commonTaskComponent(
-  Iterable<({String? targetUuid, String? issuedUuid, String? path})> tasks,
-) {
+  Iterable<
+      ({
+        String? targetUuid,
+        String? issuedUuid,
+        String? path,
+        String? issuedPath,
+      })> tasks, {
+  Set<String>? activeComponentUuids,
+}) {
+  bool isUsable(String? uuid) =>
+      uuid != null &&
+      uuid.isNotEmpty &&
+      (activeComponentUuids == null || activeComponentUuids.contains(uuid));
+
   String? commonUuid;
   String? commonPath;
   var count = 0;
   for (final task in tasks) {
     count++;
-    final candidate =
-        (task.targetUuid != null && task.targetUuid!.isNotEmpty)
-            ? task.targetUuid
-            : task.issuedUuid;
-    if (candidate == null || candidate.isEmpty) return null;
+    final String? candidate;
+    final String? candidatePath;
+    if (isUsable(task.targetUuid)) {
+      candidate = task.targetUuid;
+      candidatePath = (task.path != null && task.path!.isNotEmpty)
+          ? task.path
+          : (task.issuedPath != null && task.issuedPath!.isNotEmpty
+              ? task.issuedPath
+              : null);
+    } else if (isUsable(task.issuedUuid)) {
+      candidate = task.issuedUuid;
+      candidatePath = (task.issuedPath != null && task.issuedPath!.isNotEmpty)
+          ? task.issuedPath
+          : (task.targetUuid == task.issuedUuid &&
+                  task.path != null &&
+                  task.path!.isNotEmpty
+              ? task.path
+              : null);
+    } else {
+      return null;
+    }
     if (commonUuid == null) {
       commonUuid = candidate;
-      commonPath =
-          (task.path != null && task.path!.isNotEmpty) ? task.path : null;
+      commonPath = candidatePath;
     } else if (commonUuid != candidate) {
       return null;
-    } else if (commonPath == null &&
-        task.path != null &&
-        task.path!.isNotEmpty) {
-      commonPath = task.path;
+    } else if (commonPath == null && candidatePath != null) {
+      commonPath = candidatePath;
     }
   }
   if (count == 0 || commonUuid == null) return null;

@@ -58,11 +58,10 @@ Future<T?> showAppModalSheet<T>(
   bool enableDrag = true,
   bool expand = true,
 }) {
-  final cs = Theme.of(context).colorScheme;
   return showModalBottomSheet<T>(
     context: context,
     barrierColor: Colors.black54,
-    backgroundColor: cs.surface,
+    backgroundColor: Colors.transparent,
     useSafeArea: true,
     showDragHandle: false,
     shape: const RoundedRectangleBorder(

@@ -103,9 +103,13 @@ class _EquipmentListScreenState extends State<EquipmentListScreen> {
   Future<void> _syncInBackground() async {
     if (!GlobalState.allowSyncMainOnce) return;
     setState(() => _isSyncing = true);
-    await GlobalState.syncMainOnce();
-    if (!mounted) return;
-    setState(() => _isSyncing = false);
+    try {
+      await GlobalState.syncMainOnce();
+    } catch (_) {
+      // Сбой фоновой синхронизации: оставляем кэш, индикатор всё равно снимаем.
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
+    }
   }
 
   void _onSearchChanged(String value) {

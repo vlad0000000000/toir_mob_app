@@ -179,12 +179,6 @@ class ResultControls extends StatefulWidget {
   /// контроллера строки «Компонент» нет.
   final AnyController<EquipmentComponentItem>? componentController;
 
-  /// Активная ветка фильтра списка задач в модальном окне выбора по QR
-  /// (спецификация 1.1). Полностью отделена от [componentController]:
-  /// переключение ветки списка никогда не подставляет выбранную ветку в
-  /// `component_uuid` результата осмотра и не сбрасывает выбранные задачи.
-  final AnyController<EquipmentComponentItem>? branchFilterController;
-
   /// Вызывается перед открытием системной камеры, чтобы экран сохранил
   /// черновик формы на случай пересоздания Android Activity.
   final Future<void> Function(int slotIndex)? onBeforeCameraPick;
@@ -213,7 +207,6 @@ class ResultControls extends StatefulWidget {
     this.usageCommitter,
     this.allowProblem = true,
     this.componentController,
-    this.branchFilterController,
     this.onBeforeCameraPick,
     this.onAfterCameraPick,
     this.photoBytesPicker,
@@ -225,33 +218,12 @@ class ResultControls extends StatefulWidget {
 
 class _ResultControlsState extends State<ResultControls> {
   bool firstPaint = true;
-  EquipmentComponentItem? _localBranchFilter;
-  bool _branchFilterTouched = false;
-
-  EquipmentComponentItem? get _activeBranchFilter =>
-      widget.branchFilterController != null
-          ? widget.branchFilterController!.value
-          : _localBranchFilter;
-
-  void _setActiveBranchFilter(EquipmentComponentItem? branch) {
-    _branchFilterTouched = true;
-    if (widget.branchFilterController != null) {
-      widget.branchFilterController!.value = branch;
-    } else {
-      _localBranchFilter = branch;
-    }
-  }
 
   void _openTasksModal() {
-    final initialBranch = _branchFilterTouched
-        ? _activeBranchFilter
-        : (_activeBranchFilter ?? widget.componentController?.value);
     SelectTaskButton.showModal(
       context,
       widget.machine,
       widget.equipmentDetailController,
-      initialBranch: initialBranch,
-      onBranchChanged: _setActiveBranchFilter,
     );
   }
 
@@ -451,17 +423,25 @@ class _ResultControlsState extends State<ResultControls> {
       EquipmentComponentsLoadState.ready(allowed, found: true),
     );
     final isRefreshing = ValueNotifier<bool>(false);
+    final selectedUuid = ValueNotifier<String?>(controller.value?.uuid);
     var closed = false;
+    var disposed = false;
+    void syncSelectedUuid() {
+      if (!closed && !disposed) selectedUuid.value = controller.value?.uuid;
+    }
+
+    controller.valueNotifier.addListener(syncSelectedUuid);
     final taskScopes = [
       for (final task in widget.equipmentDetailController.selectedTasks)
         task.issuedTargetComponentUuid,
     ];
-    Future<void> refreshInBackground() async {
+    Future<void> refreshInBackground({bool force = false}) async {
+      if (force) API.retryConnectionNow();
       if (API.isServerKnownUnreachable) return;
       final provider = GlobalState.dataProvider;
       final generation = provider.cacheGeneration;
       final structureSeq = provider.beginEquipmentStructureWindow();
-      if (!closed) isRefreshing.value = true;
+      if (!closed && !disposed) isRefreshing.value = true;
       try {
         final result = await API().getEquipmentComponents(widget.machine.uuid);
         if (result.found && result.rawJson != null) {
@@ -471,7 +451,7 @@ class _ResultControlsState extends State<ResultControls> {
             generation: generation,
             requestSeq: structureSeq,
           );
-          if (!closed) {
+          if (!closed && !disposed) {
             final freshCached =
                 provider.cachedEquipmentComponents(widget.machine.uuid);
             final freshList = freshCached ?? result.components;
@@ -490,26 +470,28 @@ class _ResultControlsState extends State<ResultControls> {
         // оставляем уже показанный кэш.
       } finally {
         provider.endEquipmentStructureWindow(structureSeq);
-        if (!closed) isRefreshing.value = false;
+        if (!closed && !disposed) isRefreshing.value = false;
       }
     }
 
     final hasTasks = widget.equipmentDetailController.selectedTasks.isNotEmpty;
-    var disposed = false;
     void disposeNotifiers() {
       if (disposed) return;
+      closed = true;
       disposed = true;
+      controller.valueNotifier.removeListener(syncSelectedUuid);
       loadState.dispose();
       isRefreshing.dispose();
+      selectedUuid.dispose();
     }
 
     final choice = await showEquipmentComponentPicker(
       context,
       loadState: loadState,
       isRefreshing: isRefreshing,
-      selectedUuid: controller.value?.uuid,
+      selectedUuidListenable: selectedUuid,
       onOpenRefresh: () => unawaited(refreshInBackground()),
-      onRetry: () => unawaited(refreshInBackground()),
+      onRetry: () => unawaited(refreshInBackground(force: true)),
       resetOptionLabel:
           hasTasks ? InspectionComponentStrings.taskTarget : null,
       // Не освобождаем `loadState`/`isRefreshing` сразу после `await`:
@@ -521,7 +503,6 @@ class _ResultControlsState extends State<ResultControls> {
     closed = true;
     if (choice == null || !mounted) return;
     controller.value = choice.component;
-    _setActiveBranchFilter(choice.component);
   }
 
   // ── Фактический расход ЗИП ────────────────────────────────────────────
@@ -960,9 +941,37 @@ class _ResultControlsState extends State<ResultControls> {
           ],
 
           // ── Фото и комментарий недоступны при выборе 2+ задач ──
+          // Исключение — проблема «Другое»: ей обязательно описание, поэтому
+          // поле комментария показываем (в задачи оно всё равно не попадёт,
+          // см. `taskComment = tasksLocked ? '' : trimmedDesc`), а фото
+          // остаются заблокированными.
           if (fieldsLocked) ...[
             const SizedBox(height: AppConstants.spacingMD),
-            _LockedFieldsHint(),
+            _LockedFieldsHint(allowProblemDescription: showPriority),
+            if (showPriority) ...[
+              const SizedBox(height: AppConstants.spacingMD),
+              const _SectionLabel('Описание проблемы'),
+              TextFormField(
+                minLines: 3,
+                maxLines: 6,
+                maxLength: problemDescriptionLimit,
+                maxLengthEnforcement: MaxLengthEnforcement.enforced,
+                inputFormatters: const [
+                  Utf16LengthLimitingFormatter(problemDescriptionLimit),
+                ],
+                controller: widget.descController,
+                decoration: InputDecoration(
+                  hintText: 'Опишите обнаруженную проблему',
+                  hintStyle: tt.bodyMedium?.copyWith(
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                  ),
+                  alignLabelWithHint: true,
+                  errorText: widget.highlightDescError
+                      ? (widget.descErrorText ?? 'Укажите комментарий')
+                      : null,
+                ),
+              ),
+            ],
           ] else ...[
             // ── Комментарий ──────────────────────────────────────
             const SizedBox(height: AppConstants.spacingMD),
@@ -1229,6 +1238,10 @@ class _ReworkCard extends StatelessWidget {
 }
 
 class _LockedFieldsHint extends StatelessWidget {
+  final bool allowProblemDescription;
+
+  const _LockedFieldsHint({this.allowProblemDescription = false});
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -1246,8 +1259,11 @@ class _LockedFieldsHint extends StatelessWidget {
         child: SizedBox(
           width: double.infinity,
           child: Text(
-            'Фото и комментарий недоступны при выборе нескольких задач. '
-            'Оставьте только одну задачу, чтобы их заполнить.',
+            allowProblemDescription
+                ? 'Фото недоступны при выборе нескольких задач. Комментарий '
+                    'ниже будет отправлен только в заявку по проблеме.'
+                : 'Фото и комментарий недоступны при выборе нескольких задач. '
+                    'Оставьте только одну задачу, чтобы их заполнить.',
             style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
           ),
         ),
@@ -1402,7 +1418,9 @@ class _ActionRow extends StatelessWidget {
                 const SizedBox(width: 12),
                 if (value != null && titleWidth != null) ...[
                   SizedBox(
-                    width: titleWidth,
+                    width: MediaQuery.textScalerOf(context)
+                        .scale(titleWidth!)
+                        .clamp(titleWidth!, 144.0),
                     child: Text(
                       title,
                       maxLines: 1,

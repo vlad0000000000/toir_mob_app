@@ -21,6 +21,7 @@ import '../utils/company_time.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/app_svg_icon.dart';
 import '../widgets/component_path_text.dart';
+import '../widgets/spare_part_consumption.dart';
 import 'repair_delete_dialog.dart';
 import 'repair_error_messages.dart';
 import 'repair_status_pill.dart';
@@ -51,29 +52,70 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
   bool _deleting = false;
   bool _copied = false;
   Timer? _copiedTimer;
+  String? _activeDraftLocalId;
+  String? _activeUpdateRepairUuid;
+
+  @override
+  void initState() {
+    super.initState();
+    _activeDraftLocalId = widget.draft?.localId;
+    _activeUpdateRepairUuid = widget.update?.repairUuid;
+    final dp = GlobalState.dataProvider;
+    dp.repairsRevision.addListener(_onStoreChanged);
+    dp.sparePartsRevision.addListener(_onStoreChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant RepairConflictScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.draft?.localId != widget.draft?.localId ||
+        oldWidget.update?.repairUuid != widget.update?.repairUuid) {
+      _activeDraftLocalId = widget.draft?.localId;
+      _activeUpdateRepairUuid = widget.update?.repairUuid;
+    }
+  }
 
   @override
   void dispose() {
+    final dp = GlobalState.dataProvider;
+    dp.repairsRevision.removeListener(_onStoreChanged);
+    dp.sparePartsRevision.removeListener(_onStoreChanged);
     _copiedTimer?.cancel();
     super.dispose();
   }
 
+  void _onStoreChanged() {
+    if (mounted) setState(() {});
+  }
+
   PendingRepair? get _currentDraft {
-    final initial = widget.draft;
-    if (initial == null) return null;
-    return GlobalState.dataProvider.pendingRepairBox.get(initial.localId) ??
-        initial;
+    final localId = _activeDraftLocalId;
+    if (localId == null) return null;
+    final stored = GlobalState.dataProvider.pendingRepairBox.get(localId);
+    if (stored != null) return stored;
+    if (widget.draft?.localId == localId) return widget.draft;
+    return null;
   }
 
   PendingRepairUpdate? get _currentUpdate {
-    final initial = widget.update;
-    if (initial == null) return null;
-    return GlobalState.dataProvider.pendingUpdateFor(initial.repairUuid) ??
-        initial;
+    final repairUuid = _activeUpdateRepairUuid;
+    if (repairUuid == null) return null;
+    final stored = GlobalState.dataProvider.pendingUpdateFor(repairUuid);
+    if (stored != null) return stored;
+    if (widget.update?.repairUuid == repairUuid) return widget.update;
+    return null;
+  }
+
+  void _popIfPossible() {
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   Repair? _cachedRepair(String? uuid) {
     if (uuid == null || uuid.isEmpty) return null;
+    final boxed = GlobalState.dataProvider.repairBox.get(uuid);
+    if (boxed != null) return boxed;
     for (final repair in GlobalState.dataProvider.repairs) {
       if (repair.uuid == uuid) return repair;
     }
@@ -123,7 +165,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     _copiedTimer = Timer(const Duration(seconds: 2), () {
       if (mounted) setState(() => _copied = false);
     });
-    _showSnack(ScanConflictStrings.copied);
+    _showSnack(RejectedQueueStrings.repairCopiedSnack);
   }
 
   void _showPhotoFile(String path) {
@@ -166,6 +208,9 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
       return const ConflictValueText(ScanConflictStrings.noConsumption);
     }
     final dp = GlobalState.dataProvider;
+    final reserved = highlightShortages
+        ? dp.queuedSparePartReservations()
+        : const <String, double>{};
     return Padding(
       padding: const EdgeInsets.only(top: 2),
       child: Column(
@@ -180,9 +225,14 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
                   : part?.unitLabel;
               String? shortageHint;
               if (highlightShortages && part != null) {
-                if (line.quantity > part.quantity) {
+                final queued = reserved[line.sparePartUuid] ?? 0;
+                final rawEffective =
+                    roundConsumptionQuantity(part.quantity - queued);
+                final effectiveAvailable =
+                    rawEffective < 0 ? 0.0 : rawEffective;
+                if (line.quantity > effectiveAvailable) {
                   shortageHint = RejectedQueueStrings.repairStockAvailable(
-                    _withUnit(part.quantity, unit),
+                    _withUnit(effectiveAvailable, unit),
                   );
                 }
               }
@@ -249,14 +299,21 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     return cached == null || cached.isOpen;
   }
 
-  RepairConflictKind _effectiveDraftKind(PendingRepair draft) {
-    final stored = draft.kind;
-    if (stored != RepairConflictKind.other) return stored;
-    if (draft.lastError == repairDraftNormUnavailableMessage ||
-        isNormUnavailableError(draft.lastError ?? '')) {
-      return RepairConflictKind.normUnavailable;
+  RepairConflictKind _effectiveDraftKind(PendingRepair draft) =>
+      resolveDraftConflictKind(
+        draft,
+        blockingRepair: isEquipmentBusyMessage(draft.lastError)
+            ? _cachedRepair(draft.conflictRepairUuid)
+            : null,
+        currentUserUuid: GlobalState.authUser?.uuid,
+      );
+
+  RepairConflictKind _effectiveUpdateKind(PendingRepairUpdate update) {
+    if (update.kind == RepairConflictKind.other &&
+        isPermanentRepairReason(update.lastError)) {
+      return RepairConflictKind.permanent;
     }
-    return stored;
+    return update.kind;
   }
 
   ({String title, String body}) _draftReasonCopy(PendingRepair draft) {
@@ -393,6 +450,43 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     }
   }
 
+  void _handleDraftReplacement(PendingRepair? replacement) {
+    final dp = GlobalState.dataProvider;
+    if (dp.authExpired.value || !GlobalState.isAuthorized) {
+      _popIfPossible();
+      return;
+    }
+    if (replacement == null) {
+      _popIfPossible();
+      return;
+    }
+    final stored = dp.pendingRepairBox.get(replacement.localId);
+    if (stored == null) {
+      _showSnack(RejectedQueueStrings.repairDraftSentSuccess);
+      _popIfPossible();
+      return;
+    }
+    if (stored.isRejected) {
+      setState(() {
+        _activeDraftLocalId = stored.localId;
+        _activeUpdateRepairUuid = null;
+      });
+      _showSnack(
+        (stored.lastError ?? '').isNotEmpty
+            ? stored.lastError!
+            : ProblemReportStrings.retryFailed,
+        isError: true,
+      );
+      return;
+    }
+    _showSnack(
+      (stored.serverUuid ?? '').isNotEmpty
+          ? RejectedQueueStrings.repairDraftCreatedPhotosQueued
+          : RejectedQueueStrings.repairDraftDeferredOffline,
+    );
+    _popIfPossible();
+  }
+
   Future<void> _recreateDraftWithoutComponent(PendingRepair draft) async {
     if (_busy) return;
     setState(() {
@@ -401,9 +495,10 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     });
     try {
       API.retryConnectionNow();
-      await GlobalState.dataProvider.recreateDraftWithoutComponent(draft);
+      final replacement = await GlobalState.dataProvider
+          .recreateDraftWithoutComponent(draft);
       if (!mounted) return;
-      Navigator.of(context).pop();
+      _handleDraftReplacement(replacement);
     } catch (_) {
       if (mounted) _showSnack(ProblemReportStrings.retryFailed, isError: true);
     } finally {
@@ -424,9 +519,10 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     });
     try {
       API.retryConnectionNow();
-      await GlobalState.dataProvider.recreateDraftWithoutNorm(draft);
+      final replacement =
+          await GlobalState.dataProvider.recreateDraftWithoutNorm(draft);
       if (!mounted) return;
-      Navigator.of(context).pop();
+      _handleDraftReplacement(replacement);
     } catch (_) {
       if (mounted) _showSnack(ProblemReportStrings.retryFailed, isError: true);
     } finally {
@@ -452,7 +548,46 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
       API.retryConnectionNow();
       await GlobalState.dataProvider.transferDraftToRepair(draft, target);
       if (!mounted) return;
-      Navigator.of(context).pop();
+      final dp = GlobalState.dataProvider;
+      if (dp.authExpired.value || !GlobalState.isAuthorized) {
+        _popIfPossible();
+        return;
+      }
+      final remainingDraft = dp.pendingRepairBox.get(draft.localId);
+      if (remainingDraft != null) {
+        if (!remainingDraft.isRejected) {
+          _popIfPossible();
+        } else {
+          _showSnack(
+            (remainingDraft.lastError ?? '').isNotEmpty
+                ? remainingDraft.lastError!
+                : ProblemReportStrings.retryFailed,
+            isError: true,
+          );
+        }
+        return;
+      }
+      final left = dp.pendingUpdateFor(target.uuid);
+      if (left == null) {
+        _showSnack(RejectedQueueStrings.repairTransferredSent(target.id));
+        _popIfPossible();
+        return;
+      }
+      if (!left.isRejected) {
+        _showSnack(RejectedQueueStrings.repairTransferredQueued(target.id));
+        _popIfPossible();
+        return;
+      }
+      setState(() {
+        _activeDraftLocalId = null;
+        _activeUpdateRepairUuid = target.uuid;
+      });
+      _showSnack(
+        (left.lastError ?? '').isNotEmpty
+            ? left.lastError!
+            : ProblemReportStrings.retryFailed,
+        isError: true,
+      );
     } catch (_) {
       if (mounted) _showSnack(ProblemReportStrings.retryFailed, isError: true);
     } finally {
@@ -495,7 +630,10 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
           _busy = false;
           _deleting = false;
         });
-        _showSnack(ScanConflictStrings.deleteFailed, isError: true);
+        _showSnack(
+          RejectedQueueStrings.repairDeleteDraftFailed,
+          isError: true,
+        );
       }
     }
   }
@@ -629,7 +767,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
                 '${RejectedQueueStrings.repairDraftDatePrefix} ${_formatDateTime(draft.createdAt)}',
             rows: rows,
             copyLabel: RejectedQueueStrings.repairCopyData,
-            copiedLabel: ScanConflictStrings.copied,
+            copiedLabel: ScanConflictStrings.dataCopied,
             copied: _copied,
             onCopy: () => _copyText(_draftCopyText(draft)),
           ),
@@ -724,7 +862,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     PendingRepairUpdate update, {
     String? serverStatus,
   }) {
-    final kind = update.kind;
+    final kind = _effectiveUpdateKind(update);
     final lastError = (update.lastError ?? '').trim();
     final hasEditablePhotoErrors = _hasEditableUpdatePhotoErrors(
       update,
@@ -789,6 +927,31 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     );
   }
 
+  void _handleUpdateOutcome(String repairUuid) {
+    final dp = GlobalState.dataProvider;
+    if (dp.authExpired.value || !GlobalState.isAuthorized) {
+      _popIfPossible();
+      return;
+    }
+    final left = dp.pendingUpdateFor(repairUuid);
+    if (left == null) {
+      _showSnack(RejectedQueueStrings.repairUpdateSentSuccess);
+      _popIfPossible();
+      return;
+    }
+    if (!left.isRejected) {
+      _showSnack(RejectedQueueStrings.repairUpdateDeferredOffline);
+      _popIfPossible();
+      return;
+    }
+    _showSnack(
+      (left.lastError ?? '').isNotEmpty
+          ? left.lastError!
+          : ProblemReportStrings.retryFailed,
+      isError: true,
+    );
+  }
+
   Future<void> _sendUpdateOverServer(PendingRepairUpdate update) async {
     if (_busy) return;
     setState(() {
@@ -800,19 +963,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
       await GlobalState.dataProvider
           .resendRepairUpdateOverServer(update.repairUuid);
       if (!mounted) return;
-      final left =
-          GlobalState.dataProvider.pendingUpdateFor(update.repairUuid);
-      if (left == null || !left.isRejected) {
-        _showSnack(ScanConflictStrings.sentSuccess);
-        Navigator.of(context).pop();
-        return;
-      }
-      _showSnack(
-        (left.lastError ?? '').isNotEmpty
-            ? left.lastError!
-            : ProblemReportStrings.retryFailed,
-        isError: true,
-      );
+      _handleUpdateOutcome(update.repairUuid);
     } catch (_) {
       if (mounted) _showSnack(ProblemReportStrings.retryFailed, isError: true);
     } finally {
@@ -836,19 +987,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
       await GlobalState.dataProvider
           .retryPendingRepairUpdate(update.repairUuid);
       if (!mounted) return;
-      final left =
-          GlobalState.dataProvider.pendingUpdateFor(update.repairUuid);
-      if (left == null || !left.isRejected) {
-        _showSnack(ScanConflictStrings.sentSuccess);
-        Navigator.of(context).pop();
-        return;
-      }
-      _showSnack(
-        (left.lastError ?? '').isNotEmpty
-            ? left.lastError!
-            : ProblemReportStrings.retryFailed,
-        isError: true,
-      );
+      _handleUpdateOutcome(update.repairUuid);
     } catch (_) {
       if (mounted) _showSnack(ProblemReportStrings.retryFailed, isError: true);
     } finally {
@@ -925,7 +1064,10 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
           _busy = false;
           _deleting = false;
         });
-        _showSnack(ScanConflictStrings.deleteFailed, isError: true);
+        _showSnack(
+          RejectedQueueStrings.repairDiscardUpdateFailed,
+          isError: true,
+        );
       }
     }
   }
@@ -954,7 +1096,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
       update,
       serverStatus: snapshot.status,
     );
-    final kind = update.kind;
+    final kind = _effectiveUpdateKind(update);
     final isShortage = _isShortageText(update.lastError);
     final showServerCard = kind == RepairConflictKind.changedOnServer ||
         snapshot.status != null ||
@@ -1071,7 +1213,7 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
                 '${RejectedQueueStrings.repairEditDatePrefix} ${_formatDateTime(update.createdAt)}',
             rows: yourRows,
             copyLabel: RejectedQueueStrings.repairCopyData,
-            copiedLabel: ScanConflictStrings.copied,
+            copiedLabel: ScanConflictStrings.dataCopied,
             copied: _copied,
             onCopy: () => _copyText(_updateCopyText(update)),
           ),

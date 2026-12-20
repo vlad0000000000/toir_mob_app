@@ -1030,11 +1030,14 @@ class UsageQueueStrings {
 
   static const String retry = 'Повторить';
   static const String sentSuccess = 'Показание отправлено';
+  static const String copiedSnack = 'Данные показания скопированы в буфер';
   static const String deferredOffline =
       'Нет связи с сервером — показание сохранено в очереди и отправится '
       'автоматически';
   static const String retryFailed =
       'Не удалось повторить отправку. Попробуйте ещё раз.';
+  static const String deleteFailed =
+      'Не удалось удалить показание. Попробуйте ещё раз.';
   static const String linkedInspectionNote =
       'Связан с ожидающим осмотром («только наработка»)';
   static const String delete = 'Удалить';
@@ -1421,6 +1424,8 @@ class ProblemReportStrings {
       'автоматически';
   static const String retryFailed =
       'Не удалось повторить отправку. Попробуйте ещё раз.';
+  static const String deleteFailed =
+      'Не удалось удалить заявку. Попробуйте ещё раз.';
   static const String delete = 'Удалить';
   static const String deleteTitle = 'Удалить заявку?';
 
@@ -2131,4 +2136,23 @@ class RejectedQueueStrings {
   static const String repairPhotoUploaded = 'Загружено';
   static const String repairPhotoFailed = 'Не загружено';
   static String repairStockAvailable(String amount) => 'На складе $amount';
+  static const String repairUpdateSentSuccess = 'Правка ремонта отправлена';
+  static const String repairUpdateDeferredOffline =
+      'Нет связи с сервером — правка сохранена в очереди и отправится '
+      'автоматически';
+  static const String repairDraftSentSuccess = 'Ремонт отправлен';
+  static const String repairDraftDeferredOffline =
+      'Нет связи с сервером — ремонт сохранён в очереди и отправится '
+      'автоматически';
+  static const String repairDraftCreatedPhotosQueued =
+      'Ремонт создан — фото отправятся при появлении связи';
+  static String repairTransferredSent(int repairId) =>
+      'Данные перенесены в ремонт №$repairId и отправлены';
+  static String repairTransferredQueued(int repairId) =>
+      'Данные перенесены в ремонт №$repairId и отправятся при появлении связи';
+  static const String repairCopiedSnack = 'Данные ремонта скопированы в буфер';
+  static const String repairDeleteDraftFailed =
+      'Не удалось удалить черновик. Попробуйте ещё раз.';
+  static const String repairDiscardUpdateFailed =
+      'Не удалось отменить правку. Попробуйте ещё раз.';
 }

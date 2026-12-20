@@ -199,9 +199,13 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
   }
 
   Future<void> _syncRepairs() async {
-    await GlobalState.dataProvider.syncMyRepairs();
-    if (!mounted) return;
-    setState(() => _isSyncing = false);
+    try {
+      await GlobalState.dataProvider.syncMyRepairs();
+    } catch (_) {
+      // Сбой фоновой синхронизации: оставляем кэш, индикатор всё равно снимаем.
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
+    }
   }
 
   Future<void> _refresh() async {

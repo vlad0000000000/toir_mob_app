@@ -301,8 +301,9 @@ class _EquipmentComponentPickerSheetState
   String _query = '';
   late Listenable _busyListenable;
 
-  String? get _currentSelectedUuid =>
-      widget.selectedUuidListenable?.value ?? widget.selectedUuid;
+  String? get _currentSelectedUuid => widget.selectedUuidListenable != null
+      ? widget.selectedUuidListenable!.value
+      : widget.selectedUuid;
 
   Listenable _buildBusyListenable() => Listenable.merge([
         widget.loadState,
@@ -392,99 +393,109 @@ class _EquipmentComponentPickerSheetState
     final cs = Theme.of(context).colorScheme;
     final query = _query.trim();
 
-    return SizedBox(
-      height: MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor,
-      child: Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppConstants.spacingMD,
-              ),
-              child: TextField(
-                controller: _searchController,
-                textInputAction: TextInputAction.search,
-                onChanged: (value) => setState(() => _query = value),
-                decoration: InputDecoration(
-                  hintText: RepairStrings.componentSearchHint,
-                  prefixIcon: const Icon(Icons.search_rounded),
-                  suffixIcon: _query.isEmpty
-                      ? null
-                      : IconButton(
-                          icon: const Icon(Icons.close_rounded),
-                          tooltip: RepairStrings.clearSearch,
-                          onPressed: () {
-                            _searchController.clear();
-                            setState(() => _query = '');
-                          },
-                        ),
-                ),
-              ),
-            ),
-            const SizedBox(height: AppConstants.spacingSM),
-            ListenableBuilder(
-              listenable: _busyListenable,
-              builder: (context, _) {
-                final busy = widget.loadState.value.isLoading ||
-                    (widget.isRefreshing?.value ?? false);
-                return busy
-                    ? const LinearProgressIndicator(minHeight: 2)
-                    : const SizedBox.shrink();
-              },
-            ),
-            Expanded(
-              child: ValueListenableBuilder<EquipmentComponentsLoadState>(
-                valueListenable: widget.loadState,
-                builder: (context, load, _) {
-                  final allTree =
-                      load.status == EquipmentComponentsLoadStatus.ready
-                          ? buildEquipmentComponentTree(load.components)
-                          : const <EquipmentComponentNode>[];
-                  final visibleTree = query.isEmpty
-                      ? allTree
-                      : filterEquipmentComponentTree(allTree, query);
-                  final rows = _flatten(
-                    visibleTree,
-                    // Корневые компоненты стоят на глубине 1 — под пунктом
-                    // «Всё оборудование», чтобы направляющая шла от его куба.
-                    depth: 1,
-                    expandAll: query.isNotEmpty,
-                  );
-
-                  return ListView(
-                    padding: const EdgeInsets.fromLTRB(
-                      AppConstants.spacingMD,
-                      AppConstants.spacingXS,
-                      AppConstants.spacingMD,
-                      AppConstants.spacingXL,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final fallbackHeight =
+            MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor;
+        final sheetHeight = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : fallbackHeight;
+        final rawKeyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+        final maxBottomInset = (sheetHeight - 160.0).clamp(0.0, sheetHeight);
+        final bottomInset = rawKeyboardInset.clamp(0.0, maxBottomInset);
+        return SizedBox(
+          height: sheetHeight,
+          child: Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppConstants.spacingMD,
+                  ),
+                  child: TextField(
+                    controller: _searchController,
+                    textInputAction: TextInputAction.search,
+                    onChanged: (value) => setState(() => _query = value),
+                    decoration: InputDecoration(
+                      hintText: RepairStrings.componentSearchHint,
+                      prefixIcon: const Icon(Icons.search_rounded),
+                      suffixIcon: _query.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.close_rounded),
+                              tooltip: RepairStrings.clearSearch,
+                              onPressed: () {
+                                _searchController.clear();
+                                setState(() => _query = '');
+                              },
+                            ),
                     ),
-                    children: [
-                      _WholeEquipmentRow(
-                        label: widget.resetOptionLabel ??
-                            RepairStrings.componentAllEquipmentOption,
-                        selected: _currentSelectedUuid == null,
-                        onTap: () => _pick(null),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        child: Divider(
-                          height: 1,
-                          thickness: 1,
-                          color: cs.outlineVariant,
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+                ListenableBuilder(
+                  listenable: _busyListenable,
+                  builder: (context, _) {
+                    final busy = widget.loadState.value.isLoading ||
+                        (widget.isRefreshing?.value ?? false);
+                    return busy
+                        ? const LinearProgressIndicator(minHeight: 2)
+                        : const SizedBox.shrink();
+                  },
+                ),
+                Expanded(
+                  child: ValueListenableBuilder<EquipmentComponentsLoadState>(
+                    valueListenable: widget.loadState,
+                    builder: (context, load, _) {
+                      final allTree =
+                          load.status == EquipmentComponentsLoadStatus.ready
+                              ? buildEquipmentComponentTree(load.components)
+                              : const <EquipmentComponentNode>[];
+                      final visibleTree = query.isEmpty
+                          ? allTree
+                          : filterEquipmentComponentTree(allTree, query);
+                      final rows = _flatten(
+                        visibleTree,
+                        // Корневые компоненты стоят на глубине 1 — под пунктом
+                        // «Всё оборудование», чтобы направляющая шла от его куба.
+                        depth: 1,
+                        expandAll: query.isNotEmpty,
+                      );
+
+                      return ListView(
+                        padding: const EdgeInsets.fromLTRB(
+                          AppConstants.spacingMD,
+                          AppConstants.spacingXS,
+                          AppConstants.spacingMD,
+                          AppConstants.spacingXL,
                         ),
-                      ),
-                      ..._buildBody(context, load, rows),
-                    ],
-                  );
-                },
-              ),
+                        children: [
+                          _WholeEquipmentRow(
+                            label: widget.resetOptionLabel ??
+                                RepairStrings.componentAllEquipmentOption,
+                            selected: _currentSelectedUuid == null,
+                            onTap: () => _pick(null),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Divider(
+                              height: 1,
+                              thickness: 1,
+                              color: cs.outlineVariant,
+                            ),
+                          ),
+                          ..._buildBody(context, load, rows),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 

@@ -84,10 +84,6 @@ class _QRResultScreenState extends State<QRResultScreen>
   /// Компонент осмотра на весь пакет (бэкенд `c5d685d`). `null` — всё
   /// оборудование или цель задачи без уточнения.
   final componentController = AnyController<EquipmentComponentItem>();
-
-  /// Фильтр ветки списка задач в модальном выборе по QR (спецификация 1.1).
-  /// Отделён от [componentController]: смена ветки не меняет место результата.
-  final branchFilterController = AnyController<EquipmentComponentItem>();
   final equipmentController = EquipmentDetailController();
   final usageController = AnyController<List<UsageUpdate>>();
   final usageCommitter = UsageDraftCommitter();
@@ -575,7 +571,7 @@ class _QRResultScreenState extends State<QRResultScreen>
                 task.uuid == consumptionTask?.uuid ? consumptionsPayload : null,
             consumptionNames:
                 task.uuid == consumptionTask?.uuid ? consumptionNames : null,
-            periodicTaskUuid: task.periodicTask!.uuid,
+            periodicTaskUuid: task.periodicTask?.uuid ?? '',
             eventId: Scan.newEventId(),
             usageUpdates: carriesUsage ? maintenanceUsage : null));
         hasTasks = true;
@@ -824,15 +820,28 @@ class _QRResultScreenState extends State<QRResultScreen>
     // `component == null`), сами задачи закрываются по своей цели на сервере,
     // а привязанная к пакету проблема/прямой осмотр наследует общий компонент
     // этих задач.
+    final cachedComponents =
+        provider.cachedEquipmentComponents(widget.machine.uuid);
+    final activeComponentUuids = cachedComponents == null
+        ? null
+        : {
+            for (final item in activeEquipmentComponents(cachedComponents))
+              item.uuid,
+          };
     final inheritedTaskComponent = component == null
-        ? commonTaskComponent([
-            for (final task in equipmentController.selectedTasks)
-              (
-                targetUuid: task.targetComponentUuid,
-                issuedUuid: task.issuedTargetComponentUuid,
-                path: task.nodeLabel,
-              ),
-          ])
+        ? commonTaskComponent(
+            [
+              for (final task in equipmentController.selectedTasks)
+                (
+                  targetUuid: task.targetComponentUuid,
+                  issuedUuid: task.issuedTargetComponentUuid,
+                  path: task.nodeLabel,
+                  issuedPath: task.effectiveIssuedTargetPath
+                      ?.join(kComponentPathSeparator),
+                ),
+            ],
+            activeComponentUuids: activeComponentUuids,
+          )
         : null;
     for (var scan in scans) {
       if ((scan.eventId ?? '').trim().isEmpty) {
@@ -918,6 +927,7 @@ class _QRResultScreenState extends State<QRResultScreen>
         }
       }
     }
+    await _clearCameraDraft();
     if (!mounted) return;
     // Осмотр отправлен — закрываем карточку и возвращаемся туда, откуда её
     // открыли: к камере или в список осмотров. Запасной адрес нужен, если
@@ -979,7 +989,6 @@ class _QRResultScreenState extends State<QRResultScreen>
               priorityController: priorityController,
               problemController: problemController,
               componentController: componentController,
-              branchFilterController: branchFilterController,
               equipmentDetailController: equipmentController,
               usageController: usageController,
               consumptionController: consumptionController,
@@ -1057,6 +1066,7 @@ class _QRResultScreenState extends State<QRResultScreen>
             }
           }
         }
+        await _clearCameraDraft();
         if (!mounted) return;
         GoRouter.of(context).backOr(
           GoRouter.of(context).location == '/qr_result_problems'
@@ -1313,7 +1323,6 @@ class _QRResultScreenState extends State<QRResultScreen>
       usageScans,
       onlyIfMissing: false,
     );
-    await _clearCameraDraft();
   }
 
   void _clearValidationHighlights() {
@@ -1694,9 +1703,12 @@ class _QRResultScreenState extends State<QRResultScreen>
     imageData1Controller.dispose();
     imageData2Controller.dispose();
     imageData3Controller.dispose();
+    priorityController.dispose();
+    problemController.dispose();
+    componentController.dispose();
     equipmentController.dispose();
+    usageController.dispose();
     consumptionController.dispose();
-    branchFilterController.dispose();
     super.dispose();
   }
 }

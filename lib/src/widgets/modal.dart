@@ -14,30 +14,40 @@ class Modal extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final maxHeight =
         MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor;
-    if (expand) {
-      return SizedBox(
-        height: maxHeight,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const AppBottomSheetHandle(),
-            Expanded(child: child),
-          ],
+    final content = expand
+        ? SizedBox(
+            height: maxHeight,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const AppBottomSheetHandle(),
+                Expanded(child: child),
+              ],
+            ),
+          )
+        : ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const AppBottomSheetHandle(),
+                Flexible(child: child),
+              ],
+            ),
+          );
+    return Material(
+      color: cs.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(kAppBottomSheetTopRadius),
         ),
-      );
-    }
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: maxHeight),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const AppBottomSheetHandle(),
-          Flexible(child: child),
-        ],
       ),
+      clipBehavior: Clip.antiAlias,
+      child: content,
     );
   }
 }

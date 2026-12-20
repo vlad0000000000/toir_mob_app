@@ -219,7 +219,7 @@ class _UsageConflictScreenState extends State<UsageConflictScreen> {
     _copiedTimer = Timer(const Duration(seconds: 2), () {
       if (mounted) setState(() => _copied = false);
     });
-    _showSnack(ScanConflictStrings.copied);
+    _showSnack(UsageQueueStrings.copiedSnack);
   }
 
   Future<void> _retry() async {
@@ -304,7 +304,7 @@ class _UsageConflictScreenState extends State<UsageConflictScreen> {
           _busy = false;
           _deleting = false;
         });
-        _showSnack(ScanConflictStrings.deleteFailed, isError: true);
+        _showSnack(UsageQueueStrings.deleteFailed, isError: true);
       }
     }
   }
@@ -390,7 +390,7 @@ class _UsageConflictScreenState extends State<UsageConflictScreen> {
             headerSubtitle: headerSub,
             rows: rows,
             copyLabel: RejectedQueueStrings.usageCopyData,
-            copiedLabel: ScanConflictStrings.copied,
+            copiedLabel: ScanConflictStrings.dataCopied,
             copied: _copied,
             onCopy: () => _copyData(
               usage,

@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import '../../src/model/component_target.dart';
 import '../../src/model/inventory_record.dart';
 import '../../src/model/task.dart';
 import '../../src/tasks/tasks.dart';
@@ -10,15 +9,11 @@ import 'controller_listener_mixin.dart';
 class SelectTaskButton extends StatefulWidget {
   final EquipmentDetailController equipmentDetailController;
   final InventoryRecord machine;
-  final EquipmentComponentItem? initialBranch;
-  final ValueChanged<EquipmentComponentItem?>? onBranchChanged;
 
   SelectTaskButton({
     required this.machine,
     super.key,
     required this.equipmentDetailController,
-    this.initialBranch,
-    this.onBranchChanged,
   });
 
   @override
@@ -27,17 +22,13 @@ class SelectTaskButton extends StatefulWidget {
   static showModal(
     context,
     machine,
-    equipmentDetailController, {
-    EquipmentComponentItem? initialBranch,
-    ValueChanged<EquipmentComponentItem?>? onBranchChanged,
-  }) {
+    equipmentDetailController,
+  ) {
     showAppModalSheet(
       context,
       child: EquipmentDetailScreen(
         isModal: true,
         controller: equipmentDetailController,
-        initialBranch: initialBranch,
-        onBranchChanged: onBranchChanged,
         onTaskTap: (Task task) {
           Navigator.pop(context);
         },
@@ -71,8 +62,6 @@ class _SelectImageButton extends State<SelectTaskButton>
           context,
           widget.machine,
           widget.equipmentDetailController,
-          initialBranch: widget.initialBranch,
-          onBranchChanged: widget.onBranchChanged,
         );
       },
     ));

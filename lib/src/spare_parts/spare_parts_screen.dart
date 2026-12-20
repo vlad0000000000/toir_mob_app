@@ -89,12 +89,18 @@ class _SparePartsScreenState extends State<SparePartsScreen> {
   void _onCatalogChanged() => _recompute();
 
   Future<void> _syncCatalog() async {
-    await GlobalState.dataProvider.syncSpareParts();
-    if (!mounted) return;
-    setState(() {
-      _isSyncing = false;
-      _visible = _filterNow();
-    });
+    try {
+      await GlobalState.dataProvider.syncSpareParts();
+    } catch (_) {
+      // Сбой фоновой синхронизации: оставляем кэш, индикатор всё равно снимаем.
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSyncing = false;
+          _visible = _filterNow();
+        });
+      }
+    }
   }
 
   int get _activeFilterCount => _filter.activeCount;

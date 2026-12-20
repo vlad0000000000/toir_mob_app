@@ -2303,7 +2303,13 @@ extension DataProviderOutbox on DataProvider {
     // перечитываем сильный `X-Edit-ETag`: при совпадении снимка отправляем,
     // иначе обновляем конфликт для повторного подтверждения обходчика.
     if (etag == null || !isStrongEditEtag(etag) || state == null) {
-      final fresh = await api.getRepairEditState(repairUuid);
+      final RepairEditBase? fresh;
+      try {
+        fresh = await api.getRepairEditState(repairUuid);
+      } on AuthExpiredException {
+        _authExpiredFlag.raise(requestSession: session);
+        return;
+      }
       if (session != _accessSession || isStaleCacheGeneration(generation)) {
         return;
       }
@@ -3722,6 +3728,21 @@ extension DataProviderOutbox on DataProvider {
         if (switched()) {
           await periodicTaskPendingBox.put(task.key(), current);
           await stringBox.put(timestampKey, now.toString());
+          continue;
+        }
+        // Заявку удалили, пока шёл запрос: возвращать её в бокс нельзя.
+        if (!periodicTaskPendingBox.containsKey(task.key())) {
+          await stringBox.delete(timestampKey);
+          continue;
+        }
+        if (e is AuthExpiredException) {
+          // Токен протух. Заявка не виновата: возвращаем в основной бокс
+          // (сохранив serverUuid, если задача уже создана) без пометки отказа —
+          // после повторного входа уйдёт сама.
+          await periodicTaskBox.put(task.key(), current);
+          await periodicTaskPendingBox.delete(task.key());
+          await stringBox.delete(timestampKey);
+          _authExpiredFlag.raise(requestSession: session);
           continue;
         }
         // Отказ по компоненту (бэкенд `c5d685d`): 409 здесь не повтор по ключу,

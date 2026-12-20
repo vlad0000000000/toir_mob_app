@@ -365,14 +365,23 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
     _loadUnfinished();
   }
 
+  bool _isDisposed = false;
+  int _openComponentSheets = 0;
+
+  void _disposeComponentNotifiersIfDone() {
+    if (!_isDisposed || _openComponentSheets > 0) return;
+    _selectedComponentUuid.dispose();
+    _componentsLoad.dispose();
+    _componentsRefreshing.dispose();
+  }
+
   @override
   void dispose() {
     GlobalState.dataProvider.inventoryRevision
         .removeListener(_onInventoryChanged);
     _startPassed?.cancel();
-    _selectedComponentUuid.dispose();
-    _componentsLoad.dispose();
-    _componentsRefreshing.dispose();
+    _isDisposed = true;
+    _disposeComponentNotifiersIfDone();
     _commentController.dispose();
     super.dispose();
   }
@@ -458,23 +467,36 @@ class _CreateRepairScreenState extends State<CreateRepairScreen>
   }
 
   Future<void> _pickComponent() async {
+    _openComponentSheets++;
+    var sheetDisposed = false;
+    void onSheetDisposed() {
+      if (sheetDisposed) return;
+      sheetDisposed = true;
+      _openComponentSheets--;
+      _disposeComponentNotifiersIfDone();
+    }
+
     final picked = await showEquipmentComponentPicker(
       context,
       loadState: _componentsLoad,
       isRefreshing: _componentsRefreshing,
       selectedUuidListenable: _selectedComponentUuid,
       onOpenRefresh: () {
-        if (_componentsRefreshing.value) return;
+        if (!mounted || _isDisposed || _componentsRefreshing.value) return;
         unawaited(_loadComponents(
           userRetry: _componentsLoad.value.status ==
               EquipmentComponentsLoadStatus.error,
           showUnavailableSnack: false,
         ));
       },
-      onRetry: () => _loadComponents(
-        userRetry: true,
-        showUnavailableSnack: false,
-      ),
+      onRetry: () {
+        if (!mounted || _isDisposed) return;
+        unawaited(_loadComponents(
+          userRetry: true,
+          showUnavailableSnack: false,
+        ));
+      },
+      onDisposed: onSheetDisposed,
     );
     if (picked == null || !mounted) return;
     setState(() => _setComponent(picked.component));
@@ -1155,61 +1177,70 @@ class _NormPickerSheetState extends State<_NormPickerSheet> {
     final tt = Theme.of(context).textTheme;
     final norms = _norms;
 
-    return SizedBox(
-      height: MediaQuery.of(context).size.height * 0.7,
-      child: Column(
-        children: [
-          Expanded(
-            child: norms == null
-                ? const Column(
-                    children: [
-                      LinearProgressIndicator(minHeight: 2),
-                      Expanded(child: SizedBox.shrink()),
-                    ],
-                  )
-                : ListView(
-                    padding: const EdgeInsets.fromLTRB(
-                      AppConstants.spacingMD,
-                      0,
-                      AppConstants.spacingMD,
-                      AppConstants.spacingXL,
-                    ),
-                    children: [
-                      _NormTile(
-                        title: RepairStrings.normNotSet,
-                        selected: widget.selectedUuid == null,
-                        onTap: () =>
-                            Navigator.of(context).pop(const _NormChoice(null)),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final fallbackHeight =
+            MediaQuery.sizeOf(context).height * kAppBottomSheetMaxHeightFactor;
+        final sheetHeight = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : fallbackHeight;
+        return SizedBox(
+          height: sheetHeight,
+          child: Column(
+            children: [
+              Expanded(
+                child: norms == null
+                    ? const Column(
+                        children: [
+                          LinearProgressIndicator(minHeight: 2),
+                          Expanded(child: SizedBox.shrink()),
+                        ],
+                      )
+                    : ListView(
+                        padding: const EdgeInsets.fromLTRB(
+                          AppConstants.spacingMD,
+                          0,
+                          AppConstants.spacingMD,
+                          AppConstants.spacingXL,
+                        ),
+                        children: [
+                          _NormTile(
+                            title: RepairStrings.normNotSet,
+                            selected: widget.selectedUuid == null,
+                            onTap: () => Navigator.of(context)
+                                .pop(const _NormChoice(null)),
+                          ),
+                          if (norms.isEmpty) ...[
+                            const SizedBox(height: AppConstants.spacingLG),
+                            Text(
+                              _failed
+                                  ? RepairStrings.normLoadFailed
+                                  : RepairStrings.normsEmpty,
+                              style: tt.bodyMedium
+                                  ?.copyWith(color: cs.onSurfaceVariant),
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                          for (final norm in norms) ...[
+                            const SizedBox(height: AppConstants.spacingSM),
+                            _NormTile(
+                              title: norm.name,
+                              // Состав нормы прямо в строке: он и есть главный
+                              // критерий выбора, прятать его в подсказку на
+                              // телефоне бессмысленно — наведения нет.
+                              items: norm.items,
+                              selected: widget.selectedUuid == norm.uuid,
+                              onTap: () =>
+                                  Navigator.of(context).pop(_NormChoice(norm)),
+                            ),
+                          ],
+                        ],
                       ),
-                      if (norms.isEmpty) ...[
-                        const SizedBox(height: AppConstants.spacingLG),
-                        Text(
-                          _failed
-                              ? RepairStrings.normLoadFailed
-                              : RepairStrings.normsEmpty,
-                          style: tt.bodyMedium
-                              ?.copyWith(color: cs.onSurfaceVariant),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                      for (final norm in norms) ...[
-                        const SizedBox(height: AppConstants.spacingSM),
-                        _NormTile(
-                          title: norm.name,
-                          // Состав нормы прямо в строке: он и есть главный
-                          // критерий выбора, прятать его в подсказку на
-                          // телефоне бессмысленно — наведения нет.
-                          items: norm.items,
-                          selected: widget.selectedUuid == norm.uuid,
-                          onTap: () =>
-                              Navigator.of(context).pop(_NormChoice(norm)),
-                        ),
-                      ],
-                    ],
-                  ),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

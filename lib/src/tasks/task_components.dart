@@ -489,15 +489,15 @@ class TaskPeriodAccordionCard extends StatelessWidget {
         nested ? taskNestedCardBorderColor(context) : cs.outlineVariant;
     final stripeColor = periodColorFor(checklist.period) ?? fallbackPeriodColor;
 
-    return Container(
-      margin: margin,
-      decoration: BoxDecoration(
+    return Padding(
+      padding: margin ?? EdgeInsets.zero,
+      child: Material(
         color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(radius),
-        border: Border.all(color: borderColor, width: 0.5),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(radius - 0.5),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: BorderSide(color: borderColor, width: 0.5),
+        ),
         child: Stack(
           children: [
             Positioned(
@@ -805,15 +805,15 @@ class TaskNodeAccordionCard extends StatelessWidget {
         node.label.isEmpty ? TaskFilterStrings.componentUnnamed : node.label;
     final subnodes = _flattenSubnodes(node.children);
 
-    return Container(
-      margin: margin,
-      decoration: BoxDecoration(
+    return Padding(
+      padding: margin ?? EdgeInsets.zero,
+      child: Material(
         color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-        border: Border.all(color: cs.outlineVariant, width: 0.5),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(AppConstants.radiusLG - 0.5),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+          side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
