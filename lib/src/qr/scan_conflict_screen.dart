@@ -22,6 +22,7 @@ import '../utils/photo_validation.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/app_svg_icon.dart';
 import '../widgets/component_path_text.dart';
+import '../widgets/photo_viewer_sheet.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'conflict_detail_widgets.dart';
@@ -634,27 +635,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     if (Navigator.of(context).canPop()) Navigator.of(context).pop();
   }
 
-  /// Снимок во весь экран, с увеличением, — как предпросмотр на экране
-  /// результата скана. Закрывается тапом мимо.
-  void _showPhoto(Uint8List bytes) {
-    showDialog<void>(
-      context: context,
-      barrierColor: Colors.black87,
-      builder: (_) => Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.all(AppConstants.spacingMD),
-        child: InteractiveViewer(
-          child: Image.memory(
-            bytes,
-            fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => const Icon(
-              Icons.broken_image_outlined,
-              color: Colors.white70,
-              size: 48,
-            ),
-          ),
-        ),
-      ),
+  /// Нижняя карточка просмотра снимков (как в разделе «Задачи»): свайп,
+  /// зум, лента миниатюр и кнопка «Закрыть».
+  void _showPhoto(int initialIndex) {
+    showMemoryPhotoViewerSheet(
+      context,
+      photos: _photos,
+      initialIndex: initialIndex,
     );
   }
 
@@ -1310,8 +1297,9 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                 spacing: 12,
                 runSpacing: 12,
                 children: [
-                  for (final bytes in _photos)
+                  for (var i = 0; i < _photos.length; i++)
                     () {
+                      final bytes = _photos[i];
                       final isFailed = _isPhotoRefused &&
                           (hasInvalid
                               ? validatePhotoBytes(bytes) != null
@@ -1324,7 +1312,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                         statusLabel: isFailed
                             ? RejectedQueueStrings.repairPhotoFailed
                             : null,
-                        onTap: () => _showPhoto(bytes),
+                        onTap: () => _showPhoto(i),
                         image: Image.memory(
                           bytes,
                           fit: BoxFit.cover,

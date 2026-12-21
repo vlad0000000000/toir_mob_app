@@ -15,6 +15,7 @@ import '../model/periodic_task_request.dart';
 import '../repairs/repair_delete_dialog.dart';
 import '../utils/company_time.dart';
 import '../widgets/component_path_text.dart';
+import '../widgets/photo_viewer_sheet.dart';
 import 'conflict_detail_widgets.dart';
 import 'scan_error_messages.dart';
 
@@ -304,35 +305,11 @@ class _ProblemReportConflictScreenState
     }
   }
 
-  void _showPhoto(Uint8List bytes) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.black,
-        insetPadding: const EdgeInsets.all(AppConstants.spacingMD),
-        child: Stack(
-          alignment: Alignment.topRight,
-          children: [
-            InteractiveViewer(
-              child: Image.memory(
-                bytes,
-                fit: BoxFit.contain,
-                errorBuilder: (_, __, ___) => const Center(
-                  child: Icon(
-                    Icons.broken_image_outlined,
-                    color: Colors.white54,
-                    size: 48,
-                  ),
-                ),
-              ),
-            ),
-            IconButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              icon: const Icon(Icons.close_rounded, color: Colors.white),
-            ),
-          ],
-        ),
-      ),
+  void _showPhoto(List<Uint8List> photos, int initialIndex) {
+    showMemoryPhotoViewerSheet(
+      context,
+      photos: photos,
+      initialIndex: initialIndex,
     );
   }
 
@@ -394,14 +371,14 @@ class _ProblemReportConflictScreenState
               spacing: 12,
               runSpacing: 12,
               children: [
-                for (final bytes in photos)
+                for (var i = 0; i < photos.length; i++)
                   ConflictPhotoStatusTile(
                     hasError: photosOnlyFailure,
                     statusLabel: photosOnlyFailure
                         ? RejectedQueueStrings.repairPhotoFailed
                         : null,
                     image: Image.memory(
-                      bytes,
+                      photos[i],
                       fit: BoxFit.cover,
                       cacheWidth: 222,
                       gaplessPlayback: true,
@@ -415,7 +392,7 @@ class _ProblemReportConflictScreenState
                         ),
                       ),
                     ),
-                    onTap: () => _showPhoto(bytes),
+                    onTap: () => _showPhoto(photos, i),
                   ),
               ],
             ),

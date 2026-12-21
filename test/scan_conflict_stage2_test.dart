@@ -289,4 +289,47 @@ void main() {
       expect(find.text(ScanConflictStrings.retryEdited), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'тап по фото на ScanConflictScreen открывает нижнюю карточку просмотра как в «Задачах»',
+    (tester) async {
+      tester.view.physicalSize = const Size(420, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const pngB64 =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      final scan = Scan(
+        equipmentUuid: 'eq-1',
+        equipmentName: 'Конвейер КЛ-800',
+        taskUuid: 'task-photo-sheet',
+        taskTitle: 'Осмотр с фото',
+        resultStatus: 'done',
+        comment: 'Проверено',
+        files: const [pngB64, pngB64],
+        lastError: ScanQueueStrings.errorTakenByOther,
+        ownerUuid: testOwner,
+        ownerServer: testServer,
+      );
+      await pumpConflict(tester, scan);
+
+      await tester.tap(find.byType(Image).first);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('photo_viewer_sheet')), findsOneWidget);
+      expect(find.byType(Dialog), findsNothing);
+      expect(find.text(TaskCardStrings.photoViewerTitle), findsOneWidget);
+      expect(find.text('1 / 2'), findsOneWidget);
+      expect(find.byKey(const ValueKey('photo_viewer_thumb_1')), findsOneWidget);
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('photo_viewer_thumb_1')));
+      await tester.pumpAndSettle();
+      expect(find.text('2 / 2'), findsOneWidget);
+
+      await tester.tap(find.text(TaskCardStrings.close));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('photo_viewer_sheet')), findsNothing);
+    },
+  );
 }

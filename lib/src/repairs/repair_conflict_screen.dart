@@ -21,6 +21,7 @@ import '../utils/company_time.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/app_svg_icon.dart';
 import '../widgets/component_path_text.dart';
+import '../widgets/photo_viewer_sheet.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'repair_delete_dialog.dart';
 import 'repair_error_messages.dart';
@@ -168,35 +169,11 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
     _showSnack(RejectedQueueStrings.repairCopiedSnack);
   }
 
-  void _showPhotoFile(String path) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.black,
-        insetPadding: const EdgeInsets.all(AppConstants.spacingMD),
-        child: Stack(
-          alignment: Alignment.topRight,
-          children: [
-            InteractiveViewer(
-              child: Image.file(
-                File(path),
-                fit: BoxFit.contain,
-                errorBuilder: (_, __, ___) => const Center(
-                  child: Icon(
-                    Icons.broken_image_outlined,
-                    color: Colors.white54,
-                    size: 48,
-                  ),
-                ),
-              ),
-            ),
-            IconButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              icon: const Icon(Icons.close_rounded, color: Colors.white),
-            ),
-          ],
-        ),
-      ),
+  void _showPhotoFiles(List<String> photoPaths, int initialIndex) {
+    showFilePhotoViewerSheet(
+      context,
+      paths: photoPaths,
+      initialIndex: initialIndex,
     );
   }
 
@@ -261,17 +238,17 @@ class _RepairConflictScreenState extends State<RepairConflictScreen> {
         spacing: 12,
         runSpacing: 12,
         children: [
-          for (final path in photoPaths)
+          for (var i = 0; i < photoPaths.length; i++)
             ConflictPhotoStatusTile(
-              hasError: photoErrors.containsKey(path),
+              hasError: photoErrors.containsKey(photoPaths[i]),
               statusLabel: !showStatus
                   ? null
-                  : (photoErrors.containsKey(path)
+                  : (photoErrors.containsKey(photoPaths[i])
                       ? RejectedQueueStrings.repairPhotoFailed
                       : RejectedQueueStrings.repairPhotoUploaded),
-              onTap: () => _showPhotoFile(path),
+              onTap: () => _showPhotoFiles(photoPaths, i),
               image: Image.file(
-                File(path),
+                File(photoPaths[i]),
                 fit: BoxFit.cover,
                 errorBuilder: (_, __, ___) => Container(
                   color: Theme.of(context).colorScheme.surfaceContainerHigh,
