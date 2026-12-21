@@ -764,7 +764,9 @@ class NotificationsService {
     _repairSyncDebounce?.cancel();
     _repairSyncDebounce = Timer(const Duration(seconds: 1), () async {
       try {
-        await GlobalState.dataProvider.syncMyRepairs();
+        // По событию изменения ремонта перечитываем активный список целиком
+        // (с 1-секундной склейкой серии событий, M3).
+        await GlobalState.dataProvider.syncMyRepairs(forceFull: true);
       } catch (e) {
         debugPrint('Failed to sync repairs on SSE signal: $e');
       }

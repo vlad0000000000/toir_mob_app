@@ -1,31 +1,9 @@
 part of 'api.dart';
 
-/// Одна страница списка ремонтов — вместе с удалёнными, если проход
-/// инкрементальный.
-class RepairsPage {
-  final List<Repair> items;
-
-  /// Ремонты, которых на сервере больше нет. Сервер ведёт для них отдельную
-  /// таблицу; без этого списка удалённый ремонт остался бы в кэше навсегда.
-  final List<String> deletedUuids;
-
-  /// Момент, до которого сервер посчитал изменения, — граница следующего окна.
-  final DateTime? syncUntil;
-
-  /// Окно выдано до смены доступа — нужен полный проход. См.
-  /// [SyncPage.resyncRequired].
-  final bool resyncRequired;
-
-  final String? resyncReason;
-
-  const RepairsPage({
-    required this.items,
-    this.deletedUuids = const [],
-    this.syncUntil,
-    this.resyncRequired = false,
-    this.resyncReason,
-  });
-}
+/// Одна страница списка ремонтов — общая структура [SyncPage] с поддержкой
+/// курсорной пагинации (`pagination=cursor`, бэкенд `188aa07`, M3) и отката на
+/// `skip` для старого сервера.
+typedef RepairsPage = SyncPage<Repair>;
 
 /// Заголовок правки ремонта исполнителем (бэкенд `8a88247`): с ним ремонт не
 /// в статусе «Открыт» отвечает 409 `repair_not_open` со статусом
@@ -93,33 +71,38 @@ extension RepairApi on API {
   /// ремонт должен приехать в `items` со своим новым статусом, чтобы клиент
   /// убрал его из кэша активных. С фильтром он бы просто не пришёл и остался
   /// в кэше открытым навсегда.
-  Future<RepairsPage> getRepairsPage({
+  Future<SyncPage<Repair>> getRepairsPage({
     List<String>? statuses,
     int limit = 100,
     int offset = 0,
     DateTime? updatedSince,
     DateTime? syncUntil,
     String? equipmentUuid,
+    bool cursorMode = false,
+    String? cursor,
   }) async {
     _guardOffline();
     if (API.jwtToken == null) {
       throw Exception('Not authenticated');
     }
 
-    // Статусы уходят повторяющимся параметром (`?status=open&status=...`),
-    // поэтому собираем через Uri, а не интерполяцией строки.
+    // Статусы уходят повторяющимся параметром (`?status=scheduled&status=open&status=under_review`),
+    // и их порядок обязан совпадать на каждой странице с `cursor` (бэкенд
+    // `188aa07`, `mobile_sync_page.py:108`, `preserve_filter_order=True`).
     final uri = Uri.parse('${API.baseUrl}/v1/repairs/').replace(
       queryParameters: <String, dynamic>{
-        'limit': '$limit',
-        'skip': '$offset',
+        ...syncPageParams(
+          limit: limit,
+          offset: offset,
+          updatedSince: updatedSince,
+          syncUntil: syncUntil,
+          cursorMode: cursorMode,
+          cursor: cursor,
+        ),
         if (statuses != null && statuses.isNotEmpty) 'status': statuses,
         // Ремонты одного оборудования — для блока «Незакрытые ремонты по
         // оборудованию» (`repair_unfinished.dart`).
         if (equipmentUuid != null) 'equipment_uuid': equipmentUuid,
-        if (updatedSince != null)
-          'updated_since': updatedSince.toUtc().toIso8601String(),
-        if (syncUntil != null)
-          'sync_until': syncUntil.toUtc().toIso8601String(),
       },
     );
 
@@ -133,45 +116,78 @@ extension RepairApi on API {
     if (response.statusCode == 409) {
       throw SyncBusyException(retryAfter: parseRetryAfter(response.headers));
     }
+    if (response.statusCode == 422 && cursor != null) {
+      throw const SyncCursorRejected();
+    }
     if (response.statusCode != 200 && response.statusCode != 201) {
       // 422 на инкрементальном запросе (без фильтра статусов) означает, что
       // сервер отклонил окно `updated_since` — нужен откат на полный проход.
       // При запросе со списком статусов 422 остаётся `ServerFailureException`,
       // чтобы `_loadActiveRepairsWithCursor` мог откатиться без `scheduled`.
       if ((statuses == null || statuses.isEmpty) &&
-          isSyncWindowRejected(response.statusCode,
-              updatedSince: updatedSince)) {
+          isSyncWindowRejected(
+            response.statusCode,
+            updatedSince: updatedSince,
+            cursor: cursor,
+          )) {
         throw const SyncWindowRejected();
       }
       _throwServerError(response, 'Failed to load repairs');
     }
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
-    final decoded = jsonDecode(utf8Decoder.convert(response.bodyBytes));
+    return parseSyncPage(
+      jsonDecode(utf8Decoder.convert(response.bodyBytes)),
+      Repair.fromJson,
+      'Failed to load repairs',
+    );
+  }
 
-    // Форму ответа определяем по самому ответу: сервер, не знающий про
-    // инкрементальный режим, на незнакомый параметр отдаст обычный список.
-    if (decoded is List) {
-      return RepairsPage(
-        items: [for (final json in decoded) Repair.fromJson(json)],
+  /// Сверка активных серверных UUID ремонтов (`POST /v1/repairs/reconcile`,
+  /// бэкенд `188aa07`, M3).
+  ///
+  /// Возвращает список `removed_uuids` — ремонты, выбывшие из активного
+  /// списка обходчика (переназначенные, закрытые, удалённые).
+  /// Возвращает `null`, если старый сервер не знает этот эндпоинт (`404`/`405`)
+  /// — вызывающий должен выполнить полную загрузку через `GET`.
+  Future<List<String>?> reconcileRepairs(List<String> knownUuids) async {
+    _guardOffline();
+    if (API.jwtToken == null) {
+      throw Exception('Not authenticated');
+    }
+    final response = await _client
+        .post(
+          Uri.parse('${API.baseUrl}/v1/repairs/reconcile'),
+          headers: {
+            'Authorization': 'Bearer ${API.jwtToken}',
+            'Content-Type': 'application/json',
+            'accept': 'application/json',
+          },
+          body: jsonEncode({'known_uuids': knownUuids}),
+        )
+        .timeout(API._readTimeout);
+
+    if (response.statusCode == 404 || response.statusCode == 405) {
+      return null;
+    }
+    if (response.statusCode == 409) {
+      throw SyncBusyException(retryAfter: parseRetryAfter(response.headers));
+    }
+    if (response.statusCode != 200) {
+      _throwServerError(
+        response,
+        'Failed to reconcile repairs: ${response.statusCode}',
       );
     }
-    if (decoded is! Map<String, dynamic>) {
-      throw Exception('Failed to load repairs: unexpected payload');
+    const utf8Decoder = Utf8Decoder(allowMalformed: true);
+    final decoded = jsonDecode(utf8Decoder.convert(response.bodyBytes));
+    if (decoded is! Map<String, dynamic> ||
+        decoded['removed_uuids'] is! List) {
+      throw const FormatException('Unexpected reconcile response payload');
     }
-    return RepairsPage(
-      items: [
-        for (final json in (decoded['items'] as List<dynamic>? ?? const []))
-          Repair.fromJson(json),
-      ],
-      deletedUuids: [
-        for (final item in (decoded['deleted'] as List<dynamic>? ?? const []))
-          if (item is Map<String, dynamic> && item['uuid'] is String)
-            item['uuid'] as String,
-      ],
-      syncUntil: DateTime.tryParse(decoded['sync_until']?.toString() ?? ''),
-      resyncRequired: parseResyncRequired(decoded),
-      resyncReason: parseResyncReason(decoded),
-    );
+    return [
+      for (final item in decoded['removed_uuids'] as List<dynamic>)
+        if (item is String && item.trim().isNotEmpty) item.trim(),
+    ];
   }
 
   /// Незакрытые ремонты оборудования — подсказка по всем службам,

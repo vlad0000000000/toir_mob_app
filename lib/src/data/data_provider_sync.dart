@@ -708,7 +708,7 @@ extension DataProviderSync on DataProvider {
   /// завис бы в кэше. Полный проход на каждом холодном старте ограничивает
   /// такое расхождение одним сеансом. Ремонтов у обходчика единицы, так что
   /// цена этой страховки — один запрос при запуске.
-  Future<void> syncMyRepairs() async {
+  Future<void> syncMyRepairs({bool forceFull = false}) async {
     final generation = cacheGeneration;
     // Номер начала прохода — как у точечного запроса
     // ([DataProvider.beginRepairRequest]): о ремонте прав тот ответ, чей
@@ -716,7 +716,7 @@ extension DataProviderSync on DataProvider {
     // на полный.
     final from = beginRepairRequest();
     final cursor = _repairsCursor;
-    if (cursor != null && repairBox.isNotEmpty) {
+    if (!forceFull && cursor != null && repairBox.isNotEmpty) {
       return _syncMyRepairsIncremental(cursor, generation, from);
     }
     return _syncMyRepairsFull(generation, from);
@@ -822,49 +822,40 @@ extension DataProviderSync on DataProvider {
   Future<(List<Repair>, DateTime?)> _loadRepairsWithCursor(
     List<String> statuses,
   ) async {
-    final since = DateTime.utc(1970);
-    final first = await api.getRepairsPage(
-      statuses: statuses,
-      limit: 100,
-      offset: 0,
-      updatedSince: since,
+    final window = await loadSyncWindow<Repair>(
+      ({
+        int limit = 100,
+        int offset = 0,
+        DateTime? updatedSince,
+        DateTime? syncUntil,
+        bool cursorMode = false,
+        String? cursor,
+      }) =>
+          api.getRepairsPage(
+        statuses: statuses,
+        limit: limit,
+        offset: offset,
+        updatedSince: updatedSince,
+        syncUntil: syncUntil,
+        cursorMode: cursorMode,
+        cursor: cursor,
+      ),
+      since: DateTime.utc(1970),
+      fullPass: true,
+      guard: _guardPagingLimit,
+      onAccessChanged: syncAccessProfile,
     );
-    if (first.resyncRequired) {
-      if (first.resyncReason == null ||
-          first.resyncReason == 'access_changed') {
-        await syncAccessProfile();
-      }
-      throw SyncAccessChanged(reason: first.resyncReason);
-    }
-    final all = <Repair>[...first.items];
-    if (first.items.length == 100) {
-      for (var offset = 100;; offset += 100) {
-        final page = await api.getRepairsPage(
-          statuses: statuses,
-          limit: 100,
-          offset: offset,
-          updatedSince: since,
-          syncUntil: first.syncUntil,
-        );
-        // Доступ сменился посреди прохода — неполный список не годится,
-        // см. [SyncAccessChanged]. Кэш остаётся прежним до следующего прохода.
-        if (page.resyncRequired) throw const SyncAccessChanged();
-        all.addAll(page.items);
-        if (page.items.length < 100) break;
-        _guardPagingLimit(offset);
-      }
-    }
-    return (all, first.syncUntil);
+    return (window.items, window.syncUntil);
   }
 
-  /// Догружает ремонты, изменившиеся с момента [cursor].
+  /// Догружает ремонты, изменившиеся с момента [cursor], через [loadSyncWindow],
+  /// а затем сверяет активные серверные UUID через `POST /v1/repairs/reconcile`
+  /// (M3), чтобы переназначенные или выбывшие из доступа ремонты исчезали без
+  /// перезапуска.
   ///
   /// **Без фильтра по статусу** — намеренно. Закрытый ремонт должен приехать
   /// в `items` со своим новым статусом, чтобы уйти из кэша активных; с
   /// фильтром он бы просто не пришёл и остался в кэше открытым.
-  ///
-  /// Черновики, чей ремонт сервер уже принял, не трогаем: их удерживает та же
-  /// проверка, что и в полном проходе.
   Future<void> _syncMyRepairsIncremental(
     DateTime cursor,
     int generation,
@@ -872,33 +863,36 @@ extension DataProviderSync on DataProvider {
   ) async {
     _isLoading = true;
     try {
-      final changed = <Repair>[];
-      final deleted = <String>{};
-      DateTime? until;
-
-      for (var offset = 0;; offset += 100) {
-        final page = await api.getRepairsPage(
-          limit: 100,
+      final window = await loadSyncWindow<Repair>(
+        ({
+          int limit = 100,
+          int offset = 0,
+          DateTime? updatedSince,
+          DateTime? syncUntil,
+          bool cursorMode = false,
+          String? cursor,
+        }) =>
+            api.getRepairsPage(
+          limit: limit,
           offset: offset,
-          updatedSince: cursor,
-          syncUntil: until,
-        );
-        // Сервер не понял режим — откатываемся на полный проход, иначе
-        // приняли бы «все ремонты подряд» за список изменений. Так же —
-        // когда курсор выдан до смены доступа (`resync_required`).
-        if (page.syncUntil == null || page.resyncRequired) {
-          // Курсор чужого прохода не трогаем: после смены аккаунта он уже
-          // принадлежит новому обходчику. Запись полного прохода отбросит
-          // его фиксация.
-          if (!isStaleCacheGeneration(generation)) _repairsCursor = null;
-          return _syncMyRepairsFull(generation, from);
-        }
-        until ??= page.syncUntil;
-        changed.addAll(page.items);
-        deleted.addAll(page.deletedUuids);
-        if (page.items.length < 100) break;
-        _guardPagingLimit(offset);
+          updatedSince: updatedSince,
+          syncUntil: syncUntil,
+          cursorMode: cursorMode,
+          cursor: cursor,
+        ),
+        since: cursor,
+        fullPass: false,
+        guard: _guardPagingLimit,
+        onAccessChanged: syncAccessProfile,
+      );
+      if (window.syncUntil == null) {
+        if (!isStaleCacheGeneration(generation)) _repairsCursor = null;
+        return _syncMyRepairsFull(generation, from);
       }
+
+      final changed = window.items;
+      final deleted = window.deleted;
+      final until = window.syncUntil;
 
       await _commit(generation, 'Ремонты', () async {
         for (final repair in changed) {
@@ -907,18 +901,12 @@ extension DataProviderSync on DataProvider {
           // применяем всегда: это слово сервера, что ремонта больше нет.
           if (_isRepairNewerThan(repair.uuid, from)) continue;
           _repairSeqOf[repair.uuid] = from;
-          // Незакрытые — с запланированными: раньше здесь стоял `isActive`, и
-          // запланированный, приехав из окна, тут же выбрасывался из кэша.
           if (repair.isUnfinished) {
-            // Как и в полном проходе: подробности берём из кэша, их в списке
-            // нет.
             await repairBox.put(
               repair.uuid,
               repair.withDetailsFrom(repairBox.get(repair.uuid)),
             );
           } else {
-            // Ремонт закрыли: в кэше незакрытых ему больше не место. Закрытые
-            // приложение не кэширует вовсе — их отдаёт отдельный эндпоинт.
             await repairBox.delete(repair.uuid);
           }
         }
@@ -929,11 +917,13 @@ extension DataProviderSync on DataProvider {
 
         _repairs = repairBox.values.toList();
         _refreshActiveRepairsCount();
-        // Отметку двигаем последней: оборванный проход повторит то же окно,
-        // а повтор безвреден — записи кладутся по ключу.
         _repairsCursor = until;
         repairsSyncFailed = false;
       });
+
+      // Между полными проходами сверяем серверные UUID активных ремонтов
+      // через POST /v1/repairs/reconcile (не трогая черновики и границу).
+      await _reconcileActiveRepairs(generation, from);
     } on SyncWindowRejected {
       if (!isStaleCacheGeneration(generation)) _repairsCursor = null;
       return _syncMyRepairsFull(generation, from);
@@ -943,6 +933,85 @@ extension DataProviderSync on DataProvider {
     } finally {
       _isLoading = false;
     }
+  }
+
+  /// Сверка активных серверных UUID через `POST /v1/repairs/reconcile` (M3).
+  ///
+  /// - Отправляет только серверные UUID из `repairBox` (локальные черновики
+  ///   лежат в `pendingRepairBox` и сюда не попадают) пачками до 100 штук.
+  /// - Проверяет, что каждый UUID в `removed_uuids` реально был в своём пакете.
+  /// - Применяет удаления атомарно (all-or-nothing) только после успеха всех
+  ///   пакетов, при совпадении аккаунта (`generation`), версии прав и
+  ///   `_isRepairNewerThan`. Границу `_repairsCursor`, черновики и фото не
+  ///   меняет.
+  /// - На `404` или `405` (старый API) выполняет полный проход через `GET`.
+  Future<void> _reconcileActiveRepairs(int generation, int from) async {
+    if (isStaleCacheGeneration(generation)) return;
+    final profile = accessProfile.value;
+    if (profile != null &&
+        profile.hasBusinessAccess &&
+        !profile.permissions.contains(Perm.repairView)) {
+      return;
+    }
+    final knownUuids = [
+      for (final key in repairBox.keys)
+        if (key is String && key.trim().isNotEmpty) key.trim(),
+    ];
+    if (knownUuids.isEmpty) return;
+
+    final accessVersionBefore = profile?.accessVersion;
+    final allRemoved = <String>{};
+    const batchSize = 100;
+
+    try {
+      for (var i = 0; i < knownUuids.length; i += batchSize) {
+        if (isStaleCacheGeneration(generation)) return;
+        final end = (i + batchSize > knownUuids.length)
+            ? knownUuids.length
+            : i + batchSize;
+        final batch = knownUuids.sublist(i, end);
+        final removed = await api.reconcileRepairs(batch);
+        if (removed == null) {
+          // Старый сервер ответил 404 или 405 на /v1/repairs/reconcile —
+          // откатываемся на полную загрузку через GET (M3).
+          await _syncMyRepairsFull(generation, beginRepairRequest());
+          return;
+        }
+        final batchSet = batch.toSet();
+        if (removed.any((uuid) => !batchSet.contains(uuid))) {
+          _syncLog.warning(
+            'reconcileRepairs вернул UUID вне отправленного пакета — ответ отброшен',
+          );
+          return;
+        }
+        allRemoved.addAll(removed);
+      }
+    } catch (e) {
+      // Ошибка любого пакета отменяет применение удалений из всех пакетов:
+      // прежний кэш и `_repairsCursor` остаются нетронутыми.
+      _syncLog.warning('Failed to reconcile repairs: $e');
+      return;
+    }
+
+    if (allRemoved.isEmpty) return;
+    await _commit(generation, 'Сверка ремонтов', () async {
+      if (accessProfile.value?.accessVersion != accessVersionBefore) {
+        return;
+      }
+      var changed = false;
+      for (final uuid in allRemoved) {
+        if (_isRepairNewerThan(uuid, from)) continue;
+        if (repairBox.containsKey(uuid)) {
+          await repairBox.delete(uuid);
+          _repairSeqOf[uuid] = from;
+          changed = true;
+        }
+      }
+      if (changed) {
+        _repairs = repairBox.values.toList();
+        _refreshActiveRepairsCount();
+      }
+    });
   }
 
   /// Перечитывает профиль доступа текущего обходчика (`GET /v1/user/me`).

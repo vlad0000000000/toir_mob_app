@@ -36,6 +36,10 @@ String repairErrorMessage(Object error) {
   if (error is ServerFailureException && error.isIdempotencyConflict) {
     return repairKeyConflictMessage;
   }
+  if (error is ServerFailureException &&
+      error.errorCode == 'repair_photo_batch_changed') {
+    return 'Состав фотографий изменился. Проверьте, какие снимки нужно добавить.';
+  }
   // Отказы привязки ремонта к компоненту структуры (бэкенд `f4ed865`):
   // сервер отдаёт объект `{"detail": {"code": "inactive_component", ...}}`
   // без русского `message`.
