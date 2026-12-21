@@ -363,6 +363,7 @@ class DataProvider {
     _sparePartsSyncKey,
     _legacySparePartsSyncKey,
     _sparePartsWriteKey,
+    _sparePartsFullSyncKey,
     _normsWriteKey,
     _equipmentCursorKey,
     _equipmentWriteKey,
@@ -4486,6 +4487,7 @@ class DataProvider {
   static const String _equipmentFullSyncKey = 'equipment_full_sync_at';
   static const String _typicalProblemsFullSyncKey =
       'typical_problems_full_sync_at';
+  static const String _sparePartsFullSyncKey = 'spare_parts_full_sync_at';
 
   /// Пора ли перечитать справочник целиком. Само правило — в
   /// [isFullResyncDue], здесь только чтение отметки.
@@ -4533,6 +4535,15 @@ class DataProvider {
 
   Future<void> markTypicalProblemsFullResyncDone() =>
       _markFullResyncDone(_typicalProblemsFullSyncKey);
+
+  /// Полная сверка ЗИП раз в [fullResyncInterval] (3 дня, M3). Срок
+  /// сдвигается только после успешного полного прохода; ошибки и дельты его
+  /// не переносят.
+  bool get isSparePartsFullResyncDue =>
+      _isFullResyncDue(_sparePartsFullSyncKey);
+
+  Future<void> markSparePartsFullResyncDone() =>
+      _markFullResyncDone(_sparePartsFullSyncKey);
 
   DateTime? getEquipmentCursor() => _readCursor(_equipmentCursorKey);
 

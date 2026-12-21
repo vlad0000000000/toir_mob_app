@@ -517,7 +517,8 @@ extension DataProviderSync on DataProvider {
       final cursor = getSparePartsCursor();
       final ok = (cursor != null &&
               sparePartBox.isNotEmpty &&
-              !isSparePartsWriteIncomplete)
+              !isSparePartsWriteIncomplete &&
+              !isSparePartsFullResyncDue)
           ? await _syncSparePartsIncremental(cursor, generation, from)
           : await _syncSparePartsFull(generation, from);
       if (!isStaleCacheGeneration(generation)) {
@@ -551,44 +552,16 @@ extension DataProviderSync on DataProvider {
   /// после обновления приложения обязательно полный — он и перекладывает
   /// каталог на новые ключи.
   Future<bool> _syncSparePartsFull(int generation, int from) async {
-    // Запрашиваем окно «с начала времён», а не просто список: так тем же
-    // запросом приходит серверная граница `sync_until`, от которой потом
-    // считается инкрементальный проход. Без неё каталог качался бы целиком
-    // всегда — отметку было бы неоткуда взять.
-    //
-    // Если сервер инкрементальный режим не понимает, он отдаст обычный
-    // список, границы не будет, и клиент останется на полных проходах.
-    final since = DateTime.utc(1970);
-    final first =
-        await api.getSparePartsPage(limit: 100, offset: 0, updatedSince: since);
-    if (first.resyncRequired) {
-      if (first.resyncReason == null ||
-          first.resyncReason == 'access_changed') {
-        await syncAccessProfile();
-      }
-      throw SyncAccessChanged(reason: first.resyncReason);
-    }
-    final all = <SparePart>[...first.items];
-    if (first.items.length == 100) {
-      for (var offset = 100;; offset += 100) {
-        final page = await api.getSparePartsPage(
-          limit: 100,
-          offset: offset,
-          updatedSince: since,
-          syncUntil: first.syncUntil,
-        );
-        // Доступ к ЗИП сменился посреди прохода — неполный каталог не
-        // записываем, см. [SyncAccessChanged].
-        if (page.resyncRequired) throw const SyncAccessChanged();
-        all.addAll(page.items);
-        if (page.items.length < 100) break;
-        _guardPagingLimit(offset);
-      }
-    }
-    // Смена аккаунта в ходе прохода: каталог принадлежит прошлому обходчику.
-    // Курсор ЗИП — тот самый случай, ради которого заведена отметка аккаунта:
-    // переживи он смену, позиции чужой компании остались бы в справочнике
-    // навсегда (см. `_accountScopeKey`). Поэтому всё — одной фиксацией.
+    // Окно «с начала времён» через [loadSyncWindow]: курсорная пагинация с
+    // автоматическим откатом на `skip` для старого сервера (M3).
+    final window = await loadSyncWindow(
+      api.getSparePartsPage,
+      since: DateTime.utc(1970),
+      fullPass: true,
+      guard: _guardPagingLimit,
+      onAccessChanged: syncAccessProfile,
+    );
+    final all = window.items;
     return _commit(generation, 'ЗИП', () async {
       // Сначала дописываем актуальные позиции, затем удаляем устаревшие —
       // без предварительного clear(), чтобы прерванный процесс не оставил
@@ -620,7 +593,8 @@ extension DataProviderSync on DataProvider {
         }
       }
       await markSparePartsWriteFinished();
-      await _saveSparePartsCursor(first.syncUntil);
+      await _saveSparePartsCursor(window.syncUntil);
+      await markSparePartsFullResyncDone();
       await saveSparePartsSyncDate();
       // Полный проход, начатый ПОСЛЕ постановки позиций на сверку, уже
       // принёс актуальные остатки с сервера — снимаем их с ожидания.
@@ -645,12 +619,7 @@ extension DataProviderSync on DataProvider {
     });
   }
 
-  /// Догружает только изменившееся с момента [cursor].
-  ///
-  /// Ради этого и затевалось: каталог рассчитан на десятки тысяч позиций, а
-  /// полная перезапись шла на каждый проход — и раз в минуту фоновым циклом.
-  /// Здесь запросов ровно столько, сколько страниц изменений, и почти всегда
-  /// это одна пустая страница.
+  /// Догружает только изменившееся с момента [cursor] через [loadSyncWindow].
   ///
   /// Отметку двигаем последней: если проход оборвётся, следующий повторит то
   /// же окно. Повтор безвреден — записи кладутся по ключу, а удаление уже
@@ -660,39 +629,31 @@ extension DataProviderSync on DataProvider {
     int generation,
     int from,
   ) async {
-    final changed = <SparePart>[];
-    final deleted = <String>{};
-    DateTime? until;
-
-    for (var offset = 0;; offset += 100) {
-      final SparePartsPage page;
-      try {
-        page = await api.getSparePartsPage(
-          limit: 100,
-          offset: offset,
-          updatedSince: cursor.subtract(DataProvider.syncOverlap),
-          syncUntil: until,
-        );
-      } on SyncWindowRejected {
-        // Курсор из будущего или часы сервера сдвинулись назад — сбрасываем
-        // дельту и перекачиваем каталог ЗИП целиком.
-        _syncLog.warning(
-          'Инкрементальное окно ЗИП отклонено (422) — выполняем полный проход',
-        );
-        return _syncSparePartsFull(generation, from);
-      }
-      // Сервер не понял инкрементальный режим — откатываемся на полный
-      // проход, чтобы не принять «всё подряд» за список изменений. Так же —
-      // когда курсор выдан до смены доступа к ЗИП (`resync_required`).
-      if (page.syncUntil == null || page.resyncRequired) {
-        return _syncSparePartsFull(generation, from);
-      }
-      until ??= page.syncUntil;
-      changed.addAll(page.items);
-      deleted.addAll(page.deletedUuids);
-      if (page.items.length < 100) break;
-      _guardPagingLimit(offset);
+    final SyncWindow<SparePart> window;
+    try {
+      window = await loadSyncWindow(
+        api.getSparePartsPage,
+        since: cursor.subtract(DataProvider.syncOverlap),
+        fullPass: false,
+        guard: _guardPagingLimit,
+        onAccessChanged: syncAccessProfile,
+      );
+    } on SyncWindowRejected {
+      // Курсор из будущего или часы сервера сдвинулись назад — сбрасываем
+      // дельту и перекачиваем каталог ЗИП целиком.
+      _syncLog.warning(
+        'Инкрементальное окно ЗИП отклонено (422) — выполняем полный проход',
+      );
+      return _syncSparePartsFull(generation, from);
     }
+    // Сервер не понял инкрементальный режим либо запросил `resync_required` —
+    // откатываемся на полный проход.
+    if (window.syncUntil == null) {
+      return _syncSparePartsFull(generation, from);
+    }
+    final changed = window.items;
+    final deleted = window.deleted;
+    final until = window.syncUntil;
 
     return _commit(generation, 'ЗИП', () async {
       final toPut = <String, SparePart>{

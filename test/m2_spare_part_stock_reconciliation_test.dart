@@ -272,11 +272,13 @@ void main() {
         await req.response.close();
       };
 
-      // Ставим сохранённый курсор, чтобы следующий syncSpareParts пошёл инкрементально.
+      // Ставим сохранённый курсор и свежую дату полной сверки, чтобы следующий
+      // syncSpareParts пошёл инкрементально.
       await dataProvider.accountStateBox.put(
         'spare_parts_cursor',
         '2026-12-21T10:00:00Z',
       );
+      await dataProvider.markSparePartsFullResyncDone();
 
       // Холодный старт: recoverPendingScans помечает скан неопределённым.
       await dataProvider.recoverPendingScans();
