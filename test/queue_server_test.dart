@@ -926,10 +926,14 @@ void main() {
           } else if (body.contains('evt-legacy-1')) {
             sentEventIds.add('evt-legacy-1');
           }
+          final responseUuid = req.method == 'PATCH' &&
+                  req.uri.path.contains('/fault_inspections/')
+              ? req.uri.pathSegments.last
+              : 'srv-1';
           req.response
             ..statusCode = 200
             ..headers.contentType = ContentType.json
-            ..write(jsonEncode({'uuid': 'srv-1', 'status': 'closed'}));
+            ..write(jsonEncode({'uuid': responseUuid, 'status': 'closed'}));
           await req.response.close();
         });
         final liveUrl = 'http://127.0.0.1:${server.port}';

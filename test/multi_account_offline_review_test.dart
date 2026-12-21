@@ -223,7 +223,9 @@ class _TestServer {
       if (method == 'PATCH' || method == 'POST') {
         await req.drain<void>();
         submittedScans.add((owner: owner, path: path));
-        await _sendJson(req, 200, {'uuid': 'saved-ok'});
+        final responseUuid =
+            method == 'PATCH' ? req.uri.pathSegments.last : 'saved-ok';
+        await _sendJson(req, 200, {'uuid': responseUuid});
         return;
       }
       if (req.uri.queryParameters['status'] == 'scheduled') {

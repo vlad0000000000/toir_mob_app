@@ -104,7 +104,7 @@ void main() {
           req.response
             ..statusCode = 200
             ..headers.contentType = ContentType.json
-            ..write(jsonEncode({'uuid': 'insp-1'}));
+            ..write(jsonEncode({'uuid': req.uri.pathSegments.last}));
           await req.response.close();
         });
 
@@ -168,7 +168,7 @@ void main() {
           req.response
             ..statusCode = 200
             ..headers.contentType = ContentType.json
-            ..write(jsonEncode({'uuid': 'ok'}));
+            ..write(jsonEncode({'uuid': req.uri.pathSegments.last}));
           await req.response.close();
         });
 

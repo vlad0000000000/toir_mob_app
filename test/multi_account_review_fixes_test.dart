@@ -431,6 +431,7 @@ void main() {
       'spare_parts_cursor',
       '2026-12-09T12:41:36.828363Z',
     );
+    await provider.markSparePartsFullResyncDone();
 
     final ok = await provider.syncSpareParts();
     expect(ok, isTrue);

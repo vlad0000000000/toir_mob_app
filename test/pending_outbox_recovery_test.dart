@@ -155,7 +155,10 @@ void main() {
         req.response
           ..statusCode = 200
           ..headers.contentType = ContentType.json
-          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+          ..write(jsonEncode({
+            'uuid': req.method == 'PATCH' ? req.uri.pathSegments.last : 'srv-ok',
+            'status': 'closed',
+          }));
         await req.response.close();
       });
 
@@ -195,7 +198,10 @@ void main() {
         req.response
           ..statusCode = 200
           ..headers.contentType = ContentType.json
-          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+          ..write(jsonEncode({
+            'uuid': req.method == 'PATCH' ? req.uri.pathSegments.last : 'srv-ok',
+            'status': 'closed',
+          }));
         await req.response.close();
       });
 
@@ -374,7 +380,10 @@ void main() {
         req.response
           ..statusCode = 200
           ..headers.contentType = ContentType.json
-          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+          ..write(jsonEncode({
+            'uuid': req.method == 'PATCH' ? req.uri.pathSegments.last : 'srv-ok',
+            'status': 'closed',
+          }));
         await req.response.close();
       });
       final hooked = _HookedStrings(provider.stringBox);
@@ -439,7 +448,10 @@ void main() {
         req.response
           ..statusCode = 200
           ..headers.contentType = ContentType.json
-          ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+          ..write(jsonEncode({
+            'uuid': req.method == 'PATCH' ? req.uri.pathSegments.last : 'srv-ok',
+            'status': 'closed',
+          }));
         await req.response.close();
       });
       final scan = _scan(taskUuid: 'task-reset-requeue');
@@ -622,7 +634,10 @@ void main() {
         } else {
           req.response
             ..statusCode = 200
-            ..write(jsonEncode({'uuid': 'srv-ok', 'status': 'closed'}));
+            ..write(jsonEncode({
+            'uuid': req.method == 'PATCH' ? req.uri.pathSegments.last : 'srv-ok',
+            'status': 'closed',
+          }));
         }
         await req.response.close();
       });
@@ -668,7 +683,11 @@ void main() {
         } else {
           req.response
             ..statusCode = 200
-            ..write(jsonEncode({'uuid': 'srv-rework', 'status': 'closed'}));
+            ..write(jsonEncode({
+              'uuid':
+                  req.method == 'PATCH' ? req.uri.pathSegments.last : 'srv-rework',
+              'status': 'closed',
+            }));
         }
         await req.response.close();
       });
