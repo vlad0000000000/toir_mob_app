@@ -397,6 +397,7 @@ class DataProvider {
     // запуске дешевле сортировки в `build` экрана.
     _spareParts = sparePartBox.values.toList()..sort(SparePart.compareByName);
     _rebuildSparePartIndex();
+    _loadPendingStockRefreshUuids();
     // Отметки «задачу закрыл этот обходчик» — свои у каждой учётки (ревью
     // 01.12.2026): общая отметка А прятала бы задачу, которую администратор
     // тем временем переназначил на Б.
@@ -816,9 +817,11 @@ class DataProvider {
     // сразу; её поздний конец индикатор нового прохода не тронет.
     _manualSync.forget();
     manualSyncRunning.value = false;
-    // Отметки событий оборудования и записей ремонтов — прошлого аккаунта.
+    // Отметки событий оборудования, записей ремонтов и ЗИП — прошлого аккаунта.
     _equipmentEventSeqOf.clear();
     _repairSeqOf.clear();
+    _sparePartSeqOf.clear();
+    _pendingStockMarkedSeq.clear();
     _draftSwap.clearCompletedDrafts();
   }
 
@@ -2266,6 +2269,9 @@ class DataProvider {
     _sessionEquipmentComponentsLoaded = false;
     _structureSeqOf.clear();
     _equipmentEventSeqOf.clear();
+    _sparePartSeqOf.clear();
+    _pendingStockMarkedSeq.clear();
+    stockVerificationPendingUuids.value = const {};
     _fullResyncBases.clear();
     _memoryOnlyBases.clear();
     _sessionEtags.clear();
@@ -2345,6 +2351,224 @@ class DataProvider {
   /// изменение [_spareParts], и отдельный вызов на каждой стороне забыть
   /// нельзя.
   final ValueNotifier<int> sparePartsRevision = ValueNotifier<int>(0);
+
+  /// Ключ персистентного списка UUID позиций ЗИП, чьи остатки ожидают
+  /// серверной сверки после неопределённого исхода / повтора осмотра (M2).
+  static const String _pendingStockRefreshKey = 'pending_stock_refresh_uuids';
+
+  /// UUID позиций ЗИП, для которых UI показывает «Остаток уточняется» до
+  /// подтверждённого ответа `GET /v1/company/spare_parts/{uuid}` или полного
+  /// прохода каталога, начатого позже постановки на сверку.
+  final ValueNotifier<Set<String>> stockVerificationPendingUuids =
+      ValueNotifier<Set<String>>(const {});
+
+  bool isSparePartStockPendingVerification(String uuid) =>
+      stockVerificationPendingUuids.value.contains(uuid);
+
+  /// Счётчик начала запросов, чьи ответы ложатся в кэш ЗИП (полный проход,
+  /// дельта, точечное чтение `getSparePart`).
+  int _sparePartRequestSeq = 0;
+
+  int beginSparePartsRequest() => ++_sparePartRequestSeq;
+
+  /// Позиция ЗИП → номер запроса, чьи данные о ней сейчас в кэше (M2):
+  /// защищает от запоздалой записи старой страницы каталога поверх свежего
+  /// ответа `getSparePart`.
+  final Map<String, int> _sparePartSeqOf = {};
+
+  bool _isSparePartNewerThan(String uuid, int seq) =>
+      (_sparePartSeqOf[uuid] ?? 0) > seq;
+
+  /// Счётчик завершённых коммитов `syncSpareParts`: если вырос за время
+  /// полёта `sendScan`, локальное вычитание запрещено (каталог уже мог
+  /// принести списанный сервером остаток).
+  int _sparePartsSyncSeq = 0;
+
+  /// Сколько проходов `syncSpareParts` идёт прямо сейчас.
+  int _sparePartsSyncInFlight = 0;
+
+  /// Момент (`_sparePartRequestSeq`), когда позиция встала в очередь сверки:
+  /// полный проход каталога, начатый позже, автоматически её закрывает.
+  final Map<String, int> _pendingStockMarkedSeq = {};
+
+  Future<void>? _stockRefreshInFlight;
+  bool _stockRefreshAgain = false;
+
+  static String _scanUncertainKey(String scanKey) => 'scan_uncertain_$scanKey';
+
+  /// Осмотр возвращался из `scanPendingBox` (потеря ответа / таймаут /
+  /// перезапуск): сервер уже мог применить его списание, поэтому повторно
+  /// вычитать остаток локально нельзя (M2).
+  bool isScanOutcomeUncertain(String scanKey) =>
+      stringBox.get(_scanUncertainKey(scanKey)) != null;
+
+  Future<void> markScanOutcomeUncertain(String scanKey) =>
+      stringBox.put(_scanUncertainKey(scanKey), '1');
+
+  Future<void> clearScanOutcomeUncertain(String scanKey) =>
+      stringBox.delete(_scanUncertainKey(scanKey));
+
+  void _loadPendingStockRefreshUuids() {
+    final raw = accountStateBox.get(_pendingStockRefreshKey);
+    if (raw == null || raw.isEmpty) {
+      stockVerificationPendingUuids.value = const {};
+      return;
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final set = <String>{
+          for (final item in decoded)
+            if (item is String && item.trim().isNotEmpty) item.trim(),
+        };
+        stockVerificationPendingUuids.value = Set.unmodifiable(set);
+        return;
+      }
+    } catch (e) {
+      _dataLog.warning('Не удалось прочитать очередь сверки ЗИП: $e');
+    }
+    stockVerificationPendingUuids.value = const {};
+  }
+
+  Future<void> _persistPendingStockRefreshUuids(Set<String> uuids) async {
+    final normalized = Set<String>.unmodifiable(uuids);
+    if (normalized.isEmpty) {
+      await accountStateBox.delete(_pendingStockRefreshKey);
+    } else {
+      await accountStateBox.put(
+        _pendingStockRefreshKey,
+        jsonEncode(normalized.toList()..sort()),
+      );
+    }
+    stockVerificationPendingUuids.value = normalized;
+  }
+
+  /// Ставит позиции [uuids] в персистентную очередь серверной сверки (M2).
+  Future<void> markSparePartStocksPendingVerification(
+    Iterable<String> uuids, {
+    required int generation,
+  }) async {
+    final cleaned = <String>{
+      for (final uuid in uuids)
+        if (uuid.trim().isNotEmpty) uuid.trim(),
+    };
+    if (cleaned.isEmpty) return;
+    final markSeq = beginSparePartsRequest();
+    await _commit(generation, 'Очередь сверки ЗИП', () async {
+      final next = {...stockVerificationPendingUuids.value, ...cleaned};
+      for (final uuid in cleaned) {
+        _pendingStockMarkedSeq[uuid] = markSeq;
+      }
+      await _persistPendingStockRefreshUuids(next);
+    });
+  }
+
+  /// Записывает свежую серверную позицию ЗИП в кэш под защитой [requestSeq]
+  /// и снимает её с ожидания сверки (M2).
+  Future<void> applyFreshSparePart(
+    SparePart part, {
+    required int generation,
+    int? requestSeq,
+  }) async {
+    final seq = requestSeq ?? beginSparePartsRequest();
+    await _commit(generation, 'Остаток ЗИП', () async {
+      if (!_isSparePartNewerThan(part.uuid, seq)) {
+        await sparePartBox.put(part.uuid, part);
+        _sparePartSeqOf[part.uuid] = seq;
+        final all = sparePartBox.values.toList()..sort(SparePart.compareByName);
+        _spareParts = all;
+        _rebuildSparePartIndex();
+      }
+      if (stockVerificationPendingUuids.value.contains(part.uuid) &&
+          (_pendingStockMarkedSeq[part.uuid] ?? 0) <= seq) {
+        final next = {...stockVerificationPendingUuids.value}
+          ..remove(part.uuid);
+        _pendingStockMarkedSeq.remove(part.uuid);
+        await _persistPendingStockRefreshUuids(next);
+      }
+    });
+  }
+
+  /// Перечитывает с сервера позиции из [stockVerificationPendingUuids] через
+  /// `GET /v1/company/spare_parts/{uuid}` (M2).
+  ///
+  /// Никогда не бросает исключений наружу и не возвращает подтверждённый
+  /// осмотр в очередь: при сбое сети UUID остаются в `accountStateBox` и
+  /// перечитываются после восстановления связи или на следующем `syncSpareParts`.
+  Future<void> refreshPendingSparePartStocks({int? generation}) {
+    final gen = generation ?? cacheGeneration;
+    if (isStaleCacheGeneration(gen)) return Future.value();
+    if (stockVerificationPendingUuids.value.isEmpty) return Future.value();
+    final running = _stockRefreshInFlight;
+    if (running != null) {
+      _stockRefreshAgain = true;
+      return running;
+    }
+    final future = _runRefreshPendingSparePartStocks(gen);
+    _stockRefreshInFlight = future;
+    return future;
+  }
+
+  Future<void> _runRefreshPendingSparePartStocks(int gen) async {
+    try {
+      do {
+        _stockRefreshAgain = false;
+        final pending = stockVerificationPendingUuids.value.toList();
+        for (final uuid in pending) {
+          if (isStaleCacheGeneration(gen)) return;
+          if (!GlobalState.isAuthorized || API.isServerKnownUnreachable) {
+            return;
+          }
+          final session = _accessSession;
+          final reqSeq = beginSparePartsRequest();
+          try {
+            final fresh = await api.getSparePart(uuid);
+            await applyFreshSparePart(
+              fresh,
+              generation: gen,
+              requestSeq: reqSeq,
+            );
+          } on AuthExpiredException {
+            _authExpiredFlag.raise(requestSession: session);
+            return;
+          } on AccessDeniedException {
+            // Нет права на просмотр ЗИП — не долбим сервер до смены доступа.
+            return;
+          } on ServerFailureException catch (e) {
+            if (e.statusCode == 404) {
+              await _commit(gen, 'Удалённый ЗИП', () async {
+                if (!_isSparePartNewerThan(uuid, reqSeq)) {
+                  await sparePartBox.delete(uuid);
+                  _sparePartSeqOf[uuid] = reqSeq;
+                  final all = sparePartBox.values.toList()
+                    ..sort(SparePart.compareByName);
+                  _spareParts = all;
+                  _rebuildSparePartIndex();
+                }
+                if (stockVerificationPendingUuids.value.contains(uuid) &&
+                    (_pendingStockMarkedSeq[uuid] ?? 0) <= reqSeq) {
+                  final next = {...stockVerificationPendingUuids.value}
+                    ..remove(uuid);
+                  _pendingStockMarkedSeq.remove(uuid);
+                  await _persistPendingStockRefreshUuids(next);
+                }
+              });
+              continue;
+            }
+            _dataLog.warning('Сбой сверки остатка ЗИП $uuid: $e');
+            return;
+          } catch (e) {
+            _dataLog.warning('Сверка остатка ЗИП $uuid отложена: $e');
+            return;
+          }
+        }
+      } while (_stockRefreshAgain &&
+          !isStaleCacheGeneration(gen) &&
+          stockVerificationPendingUuids.value.isNotEmpty);
+    } finally {
+      _stockRefreshInFlight = null;
+    }
+  }
 
   /// Ревизия кэша ремонтов — по той же причине и с той же механикой.
   ///

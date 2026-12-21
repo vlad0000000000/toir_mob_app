@@ -2678,12 +2678,16 @@ extension DataProviderOutbox on DataProvider {
           continue;
         }
 
+        final sparePartsSeqBeforeSend = _sparePartsSyncSeq;
+        final wasUncertain = isScanOutcomeUncertain(scan.key());
+
         // Пытаемся отправить
         if (await api.sendScan(queued)) {
           // Успешно - удаляем из всех хранилищ
           _scanFailureState.remove(flightKey);
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
+          await clearScanOutcomeUncertain(scan.key());
           final deliveredEventId = queued.eventId;
           if (deliveredEventId != null && deliveredEventId.isNotEmpty) {
             await _markLinkedProblemReportsDelivered(deliveredEventId);
@@ -2694,17 +2698,26 @@ extension DataProviderOutbox on DataProvider {
           if (scan.taskUuid != null) {
             await _dropLegacyMaintenanceMarks([scan.taskUuid!]);
           }
-          // Сервер списал ЗИП — уменьшаем локальные остатки, не дожидаясь
-          // синхронизации каталога: до неё целую минуту предупреждение о
-          // нехватке считалось бы по числу, которого на складе уже нет.
-          // Кроме доработки: там сервер списывает или возвращает только
-          // разницу с прежним расходом, и вычесть весь расход было бы
-          // ошибкой — остатки поправит синхронизация каталога.
-          //
-          // И только если аккаунт не сменился, пока шёл запрос: иначе
-          // списание A вычлось бы из каталога B — это уже другой кэш.
-          if (!scan.isRework && !switched()) {
-            await applyLocalStockWriteOff(scan.actualConsumptions);
+          // Локальное списание безопасно только на первичной доставке, пока
+          // каталог ЗИП не обновлялся и не идёт параллельно (M2). При реплее
+          // после неопределённого исхода или параллельной синхронизации
+          // каталога повторно вычитать нельзя — перечитываем остатки с
+          // сервера через `GET /v1/company/spare_parts/{uuid}`.
+          final writtenOffUuids =
+              parseConsumptionWriteOff(queued.actualConsumptions).keys.toSet();
+          if (!queued.isRework && !switched() && writtenOffUuids.isNotEmpty) {
+            final safeForOptimisticWriteOff = !wasUncertain &&
+                _sparePartsSyncSeq == sparePartsSeqBeforeSend &&
+                _sparePartsSyncInFlight == 0;
+            if (safeForOptimisticWriteOff) {
+              await applyLocalStockWriteOff(queued.actualConsumptions);
+            } else {
+              await markSparePartStocksPendingVerification(
+                writtenOffUuids,
+                generation: generation,
+              );
+              unawaited(refreshPendingSparePartStocks(generation: generation));
+            }
           }
         } else {
           if (_recordEscalatableOutboxFailure(_scanFailureState, flightKey)) {
@@ -2752,6 +2765,7 @@ extension DataProviderOutbox on DataProvider {
           // обходчик увидел бы ошибку по благополучно закрытой задаче.
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
+          await clearScanOutcomeUncertain(scan.key());
           // 410 значит, что осмотр уже удалили на сервере: повтор прекращаем,
           // но не помечаем связанную заявку как «осмотр доступен на сервере».
           final deliveredEventId = sent.eventId;
@@ -2766,11 +2780,17 @@ extension DataProviderOutbox on DataProvider {
           if (scan.taskUuid != null) {
             await _dropLegacyMaintenanceMarks([scan.taskUuid!]);
           }
-          // Наш прошлый запрос дошёл — значит списание сервер выполнил, а мы
-          // об этом не узнали. Остатки уменьшаем так же, как при успехе — и с
-          // той же проверкой смены аккаунта.
-          if (!scan.isRework && !switched()) {
-            await applyLocalStockWriteOff(scan.actualConsumptions);
+          // Повтор после уже доставленного осмотра: каталог мог уже получить
+          // списанный остаток, поэтому повторно вычитать локально нельзя (M2).
+          // Перечитываем затронутые позиции напрямую с сервера.
+          final writtenOffUuids =
+              parseConsumptionWriteOff(sent.actualConsumptions).keys.toSet();
+          if (!sent.isRework && !switched() && writtenOffUuids.isNotEmpty) {
+            await markSparePartStocksPendingVerification(
+              writtenOffUuids,
+              generation: generation,
+            );
+            unawaited(refreshPendingSparePartStocks(generation: generation));
           }
           continue;
         }
@@ -3175,6 +3195,10 @@ extension DataProviderOutbox on DataProvider {
           // Сохраняем ключ события, если он успел записаться в pending-копию.
           await scanBox.put(key, existing.withEventId(pending.eventId!));
         }
+        // Запись была в полёте с неопределённым исходом (обрыв, таймаут или
+        // перезапуск): при следующем успехе локальное списание ЗИП запрещено,
+        // остатки нужно перечитать с сервера (M2).
+        await markScanOutcomeUncertain(key);
         await scanPendingBox.delete(key);
         await stringBox.delete(timestampKey);
       });

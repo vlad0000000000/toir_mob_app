@@ -503,6 +503,8 @@ extension DataProviderSync on DataProvider {
 
   Future<bool> _syncSparePartsImpl(int generation) async {
     _isLoading = true;
+    _sparePartsSyncInFlight++;
+    final from = beginSparePartsRequest();
 
     try {
       // Инкрементально — только когда есть от чего отсчитывать и каталог в
@@ -512,10 +514,17 @@ extension DataProviderSync on DataProvider {
       final ok = (cursor != null &&
               sparePartBox.isNotEmpty &&
               !isSparePartsWriteIncomplete)
-          ? await _syncSparePartsIncremental(cursor, generation)
-          : await _syncSparePartsFull(generation);
+          ? await _syncSparePartsIncremental(cursor, generation, from)
+          : await _syncSparePartsFull(generation, from);
       if (!isStaleCacheGeneration(generation)) {
         sparePartsSyncFailed = !ok;
+      }
+      // Даже если инкрементальная дельта пустая, дренируем очередь сверки
+      // остатков ЗИП после неопределённого исхода / повтора осмотра (M2).
+      if (ok &&
+          !isStaleCacheGeneration(generation) &&
+          stockVerificationPendingUuids.value.isNotEmpty) {
+        await refreshPendingSparePartStocks(generation: generation);
       }
       return ok;
     } catch (e) {
@@ -525,6 +534,7 @@ extension DataProviderSync on DataProvider {
       _syncLog.warning('Failed sync spare parts: $e');
       return false;
     } finally {
+      _sparePartsSyncInFlight--;
       _isLoading = false;
     }
   }
@@ -536,7 +546,7 @@ extension DataProviderSync on DataProvider {
   /// точечно. Прежде ключи были автоинкрементными, поэтому первый проход
   /// после обновления приложения обязательно полный — он и перекладывает
   /// каталог на новые ключи.
-  Future<bool> _syncSparePartsFull(int generation) async {
+  Future<bool> _syncSparePartsFull(int generation, int from) async {
     // Запрашиваем окно «с начала времён», а не просто список: так тем же
     // запросом приходит серверная граница `sync_until`, от которой потом
     // считается инкрементальный проход. Без неё каталог качался бы целиком
@@ -568,28 +578,59 @@ extension DataProviderSync on DataProvider {
     // Курсор ЗИП — тот самый случай, ради которого заведена отметка аккаунта:
     // переживи он смену, позиции чужой компании остались бы в справочнике
     // навсегда (см. `_accountScopeKey`). Поэтому всё — одной фиксацией.
-    all.sort(SparePart.compareByName);
     return _commit(generation, 'ЗИП', () async {
-      _spareParts = all;
-      _rebuildSparePartIndex();
       // Сначала дописываем актуальные позиции, затем удаляем устаревшие —
       // без предварительного clear(), чтобы прерванный процесс не оставил
       // учётку с пустым каталогом ЗИП офлайн.
+      // Позиции, уже обновлённые более свежим точечным `getSparePart`
+      // (`_isSparePartNewerThan`), не перетираем устаревшей страницей (M2).
       await markSparePartsWriteStarted();
-      final freshByUuid = {for (final part in all) part.uuid: part};
+      final incomingUuids = {for (final part in all) part.uuid};
+      final toPut = <String, SparePart>{
+        for (final part in all)
+          if (!_isSparePartNewerThan(part.uuid, from)) part.uuid: part,
+      };
       final staleKeys = [
         for (final key in sparePartBox.keys)
-          if (!freshByUuid.containsKey(key)) key,
+          if (!incomingUuids.contains(key) &&
+              !(key is String && _isSparePartNewerThan(key, from)))
+            key,
       ];
-      if (freshByUuid.isNotEmpty) {
-        await sparePartBox.putAll(freshByUuid);
+      if (toPut.isNotEmpty) {
+        await sparePartBox.putAll(toPut);
+        for (final uuid in toPut.keys) {
+          _sparePartSeqOf[uuid] = from;
+        }
       }
       if (staleKeys.isNotEmpty) {
         await sparePartBox.deleteAll(staleKeys);
+        for (final key in staleKeys) {
+          if (key is String) _sparePartSeqOf[key] = from;
+        }
       }
       await markSparePartsWriteFinished();
       await _saveSparePartsCursor(first.syncUntil);
       await saveSparePartsSyncDate();
+      // Полный проход, начатый ПОСЛЕ постановки позиций на сверку, уже
+      // принёс актуальные остатки с сервера — снимаем их с ожидания.
+      if (stockVerificationPendingUuids.value.isNotEmpty) {
+        final remaining = <String>{
+          for (final uuid in stockVerificationPendingUuids.value)
+            if ((_pendingStockMarkedSeq[uuid] ?? 0) > from) uuid,
+        };
+        if (remaining.length != stockVerificationPendingUuids.value.length) {
+          for (final uuid in stockVerificationPendingUuids.value) {
+            if (!remaining.contains(uuid)) {
+              _pendingStockMarkedSeq.remove(uuid);
+            }
+          }
+          await _persistPendingStockRefreshUuids(remaining);
+        }
+      }
+      _sparePartsSyncSeq++;
+      final sorted = sparePartBox.values.toList()..sort(SparePart.compareByName);
+      _spareParts = sorted;
+      _rebuildSparePartIndex();
     });
   }
 
@@ -606,6 +647,7 @@ extension DataProviderSync on DataProvider {
   Future<bool> _syncSparePartsIncremental(
     DateTime cursor,
     int generation,
+    int from,
   ) async {
     final changed = <SparePart>[];
     final deleted = <String>{};
@@ -626,13 +668,13 @@ extension DataProviderSync on DataProvider {
         _syncLog.warning(
           'Инкрементальное окно ЗИП отклонено (422) — выполняем полный проход',
         );
-        return _syncSparePartsFull(generation);
+        return _syncSparePartsFull(generation, from);
       }
       // Сервер не понял инкрементальный режим — откатываемся на полный
       // проход, чтобы не принять «всё подряд» за список изменений. Так же —
       // когда курсор выдан до смены доступа к ЗИП (`resync_required`).
       if (page.syncUntil == null || page.resyncRequired) {
-        return _syncSparePartsFull(generation);
+        return _syncSparePartsFull(generation, from);
       }
       until ??= page.syncUntil;
       changed.addAll(page.items);
@@ -642,14 +684,30 @@ extension DataProviderSync on DataProvider {
     }
 
     return _commit(generation, 'ЗИП', () async {
-      if (changed.isNotEmpty) {
-        await sparePartBox
-            .putAll({for (final part in changed) part.uuid: part});
+      final toPut = <String, SparePart>{
+        for (final part in changed)
+          if (!_isSparePartNewerThan(part.uuid, from)) part.uuid: part,
+      };
+      if (toPut.isNotEmpty) {
+        await sparePartBox.putAll(toPut);
+        for (final uuid in toPut.keys) {
+          _sparePartSeqOf[uuid] = from;
+        }
       }
-      if (deleted.isNotEmpty) await sparePartBox.deleteAll(deleted);
+      final toDelete = [
+        for (final uuid in deleted)
+          if (!_isSparePartNewerThan(uuid, from)) uuid,
+      ];
+      if (toDelete.isNotEmpty) {
+        await sparePartBox.deleteAll(toDelete);
+        for (final uuid in toDelete) {
+          _sparePartSeqOf[uuid] = from;
+        }
+      }
       // Порядок на диске после точечных правок уже не отсортирован —
       // сортируем список в памяти. На старте приложения это делает
       // конструктор.
+      _sparePartsSyncSeq++;
       final all = sparePartBox.values.toList()..sort(SparePart.compareByName);
       _spareParts = all;
       _rebuildSparePartIndex();

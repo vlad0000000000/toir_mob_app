@@ -785,6 +785,7 @@ class SparePartStrings {
   static String article(String code) => 'Арт. $code · ';
 
   static String inStock(String quantity) => 'На складе: $quantity';
+  static const String stockVerifying = 'Остаток уточняется';
 
   // Карточка позиции
   static const String cardTitle = 'Позиция ЗИП';

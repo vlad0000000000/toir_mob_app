@@ -73,11 +73,15 @@ class _SparePartsScreenState extends State<SparePartsScreen> {
     // числа с момента открытия, притом что подпись «Остатки на …» уверяла бы
     // в обратном.
     GlobalState.dataProvider.sparePartsRevision.addListener(_onCatalogChanged);
+    GlobalState.dataProvider.stockVerificationPendingUuids
+        .addListener(_onCatalogChanged);
   }
 
   @override
   void dispose() {
     GlobalState.dataProvider.sparePartsRevision
+        .removeListener(_onCatalogChanged);
+    GlobalState.dataProvider.stockVerificationPendingUuids
         .removeListener(_onCatalogChanged);
     _searchDebounce?.cancel();
     _searchController.dispose();
@@ -272,6 +276,10 @@ class _SparePartsScreenState extends State<SparePartsScreen> {
                         ),
                         itemBuilder: (context, index) => SparePartRow(
                           part: parts[index],
+                          stockVerifying: GlobalState.dataProvider
+                              .isSparePartStockPendingVerification(
+                            parts[index].uuid,
+                          ),
                           onTap: () => openSparePartCard(context, parts[index]),
                         ),
                       ),

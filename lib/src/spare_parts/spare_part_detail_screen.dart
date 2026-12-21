@@ -44,7 +44,27 @@ class _SparePartDetailScreenState extends State<SparePartDetailScreen> {
   void initState() {
     super.initState();
     _part = widget.initial ?? _fromCatalog();
+    GlobalState.dataProvider.sparePartsRevision.addListener(_onCatalogUpdated);
+    GlobalState.dataProvider.stockVerificationPendingUuids
+        .addListener(_onCatalogUpdated);
     _load();
+  }
+
+  @override
+  void dispose() {
+    GlobalState.dataProvider.sparePartsRevision
+        .removeListener(_onCatalogUpdated);
+    GlobalState.dataProvider.stockVerificationPendingUuids
+        .removeListener(_onCatalogUpdated);
+    super.dispose();
+  }
+
+  void _onCatalogUpdated() {
+    if (!mounted) return;
+    final fromCatalog = _fromCatalog();
+    setState(() {
+      if (fromCatalog != null) _part = fromCatalog;
+    });
   }
 
   SparePart? _fromCatalog() =>
@@ -60,8 +80,16 @@ class _SparePartDetailScreenState extends State<SparePartDetailScreen> {
       _isLoading = true;
       _error = null;
     });
+    final dp = GlobalState.dataProvider;
+    final generation = dp.cacheGeneration;
+    final reqSeq = dp.beginSparePartsRequest();
     try {
       final part = await API().getSparePart(widget.sparePartUuid);
+      await dp.applyFreshSparePart(
+        part,
+        generation: generation,
+        requestSeq: reqSeq,
+      );
       if (!mounted) return;
       setState(() {
         _part = part;
@@ -143,7 +171,11 @@ class _SparePartDetailScreenState extends State<SparePartDetailScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _StockBlock(part: part),
+                _StockBlock(
+                  part: part,
+                  stockVerifying: GlobalState.dataProvider
+                      .isSparePartStockPendingVerification(part.uuid),
+                ),
                 _DetailsCard(part: part),
               ],
             ),
@@ -208,8 +240,12 @@ class _StockPill extends StatelessWidget {
 /// Текущий остаток крупно, полоса запаса и подпись «минимум N · норма M».
 class _StockBlock extends StatelessWidget {
   final SparePart part;
+  final bool stockVerifying;
 
-  const _StockBlock({required this.part});
+  const _StockBlock({
+    required this.part,
+    this.stockVerifying = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -285,6 +321,16 @@ class _StockBlock extends StatelessWidget {
               ],
             ],
           ),
+          if (stockVerifying) ...[
+            const SizedBox(height: AppConstants.spacingXS),
+            Text(
+              SparePartStrings.stockVerifying,
+              style: tt.bodySmall?.copyWith(
+                color: cs.warning,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
           if (thresholds.isNotEmpty) ...[
             const SizedBox(height: AppConstants.spacingMD),
             ClipRRect(

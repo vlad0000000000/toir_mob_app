@@ -23,12 +23,16 @@ class SparePartRow extends StatelessWidget {
   /// Приглушить строку — позиция уже добавлена и выбрать её нельзя.
   final bool dimmed;
 
+  /// Остаток позиции ожидает серверной сверки после повторной отправки (M2).
+  final bool stockVerifying;
+
   const SparePartRow({
     super.key,
     required this.part,
     this.onTap,
     this.trailing,
     this.dimmed = false,
+    this.stockVerifying = false,
   });
 
   @override
@@ -101,13 +105,19 @@ class SparePartRow extends StatelessWidget {
                         children: [
                           if (code != null && code.isNotEmpty)
                             TextSpan(text: SparePartStrings.article(code)),
-                          TextSpan(
-                            text: SparePartStrings.inStock(stock) +
-                                '${unit.isEmpty ? '' : ' $unit'}',
-                            style: stockColor == null
-                                ? null
-                                : TextStyle(color: stockColor),
-                          ),
+                          if (stockVerifying)
+                            TextSpan(
+                              text: SparePartStrings.stockVerifying,
+                              style: TextStyle(color: cs.warning),
+                            )
+                          else
+                            TextSpan(
+                              text: SparePartStrings.inStock(stock) +
+                                  '${unit.isEmpty ? '' : ' $unit'}',
+                              style: stockColor == null
+                                  ? null
+                                  : TextStyle(color: stockColor),
+                            ),
                         ],
                       ),
                       maxLines: 2,

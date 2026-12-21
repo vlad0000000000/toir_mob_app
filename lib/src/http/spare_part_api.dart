@@ -139,9 +139,9 @@ extension SparePartApi on API {
       final decodedBytes = utf8Decoder.convert(response.bodyBytes);
       return SparePart.fromJson(jsonDecode(decodedBytes));
     }
-    throw Exception(_serverDetail(
+    _throwServerError(
       response,
       'Failed to load spare part: ${response.statusCode}',
-    ));
+    );
   }
 }
