@@ -143,13 +143,76 @@ extension NotificationsApi on API {
 
   Future<StreamedResponseHandle> openNotificationStream() async {
     _guardOffline();
-    if (API.jwtToken == null) {
+    final initialToken = API.jwtToken;
+    if (initialToken == null || initialToken.isEmpty) {
       throw Exception('Not authenticated');
     }
 
-    final request = http.Request('GET',
-        Uri.parse('${API.baseUrl}/v1/company/notifications/mobile/stream'));
-    request.headers['Authorization'] = 'Bearer ${API.jwtToken}';
+    if (API.isServerKnownUnreachable) {
+      throw const SocketException('Сервер не отвечает, попытка отложена');
+    }
+
+    final session = API.accessSession();
+    final first = await _sendNotificationStreamAttempt(initialToken);
+    if (first.response.statusCode == 200) {
+      API.onAuthResponse?.call(200, initialToken, session);
+      return first;
+    }
+
+    final firstStatus = first.response.statusCode;
+    if (firstStatus == 401) {
+      first.close();
+      final refresher = API.tokenRefresher;
+      if (refresher == null) {
+        API.onAuthResponse?.call(401, initialToken, session);
+        throw AuthExpiredException();
+      }
+      final outcome = await refresher.freshToken(
+        initialToken,
+        session: session,
+      );
+      switch (outcome) {
+        case RefreshUnavailable():
+          throw const RefreshUnavailableException();
+        case RefreshRejected():
+          API.onAuthResponse?.call(401, initialToken, session);
+          throw AuthExpiredException();
+        case RefreshSessionChanged():
+          throw AuthExpiredException();
+        case RefreshedToken(:final token):
+          final second = await _sendNotificationStreamAttempt(token);
+          if (second.response.statusCode == 200) {
+            API.onAuthResponse?.call(200, token, session);
+            return second;
+          }
+          final secondStatus = second.response.statusCode;
+          second.close();
+          if (secondStatus == 401) {
+            API.onAuthResponse?.call(401, token, session);
+            throw AuthExpiredException();
+          }
+          throw ServerFailureException(
+            secondStatus,
+            'Failed to open stream: $secondStatus',
+          );
+      }
+    }
+
+    first.close();
+    throw ServerFailureException(
+      firstStatus,
+      'Failed to open stream: $firstStatus',
+    );
+  }
+
+  Future<StreamedResponseHandle> _sendNotificationStreamAttempt(
+    String token,
+  ) async {
+    final request = http.Request(
+      'GET',
+      Uri.parse('${API.baseUrl}/v1/company/notifications/mobile/stream'),
+    );
+    request.headers['Authorization'] = 'Bearer $token';
     request.headers['Accept'] = 'text/event-stream';
     request.headers['Cache-Control'] = 'no-cache';
     // С заголовком установки поток шлёт сигналы `announcements_changed` и
@@ -160,23 +223,16 @@ extension NotificationsApi on API {
     // общий клиент ему не подходит — закрытие ручки убило бы и остальные
     // запросы. Но клиент берём тот же по настройкам: попытка соединения
     // сдаётся за три секунды, а не висит до таймаута.
-    if (API.isServerKnownUnreachable) {
-      throw const SocketException('Сервер не отвечает, попытка отложена');
-    }
     final client = _newIoClient();
     final http.StreamedResponse response;
     try {
-      response = await client.send(request);
+      response = await client.send(request).timeout(API._readTimeout);
     } catch (error) {
       if (isOfflineError(error)) API.markServerUnreachable();
       client.close();
       rethrow;
     }
     API.markServerReachable();
-    if (response.statusCode != 200) {
-      client.close();
-      throw Exception('Failed to open stream: ${response.statusCode}');
-    }
     return StreamedResponseHandle(client: client, response: response);
   }
 }

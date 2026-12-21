@@ -47,6 +47,53 @@ const Duration announcementRetryDelay = Duration(minutes: 1);
 bool isTransientAnnouncementStatus(int statusCode) =>
     statusCode >= 500 || statusCode == 408 || statusCode == 429;
 
+/// Паузы ожидания свежего токена от основного изолята после 401 в фоновом
+/// обработчике (M4). После исчерпания попыток сервис останавливается, чтобы
+/// исключить бесконечный шторм 401 на `/mobile/stream`.
+const List<Duration> backgroundUnauthorizedRetryDelays = [
+  Duration(seconds: 5),
+  Duration(seconds: 30),
+];
+
+/// Решение фонового обработчика при получении `401` (M4).
+enum Background401Action {
+  /// В storage пустой `sse_jwt` — пользователь вышел, останавливаем сервис.
+  stopLoggedOut,
+
+  /// В storage уже лежит новый токен (`!= currentJwt`) — переподключаемся с ним.
+  adoptFreshToken,
+
+  /// Просим основной изолят обновить токен и ждём следующую ограниченную попытку.
+  notifyMainAndRetry,
+
+  /// Лимит попыток на один и тот же отклонённый токен исчерпан — гасим канал
+  /// до следующего пробуждения приложения (`ensureRunning`).
+  stopExhausted,
+}
+
+/// Чистое правило реакции фонового изолята на `401` (M4) — выделено для
+/// прямого покрытия unit-тестами.
+({Background401Action action, Duration? retryDelay}) decideBackground401Action({
+  required String currentJwt,
+  required String? storedJwt,
+  required int consecutive401s,
+}) {
+  final fresh = (storedJwt ?? '').trim();
+  if (fresh.isEmpty) {
+    return (action: Background401Action.stopLoggedOut, retryDelay: null);
+  }
+  if (fresh != currentJwt.trim()) {
+    return (action: Background401Action.adoptFreshToken, retryDelay: null);
+  }
+  if (consecutive401s >= backgroundUnauthorizedRetryDelays.length) {
+    return (action: Background401Action.stopExhausted, retryDelay: null);
+  }
+  return (
+    action: Background401Action.notifyMainAndRetry,
+    retryDelay: backgroundUnauthorizedRetryDelays[consecutive401s],
+  );
+}
+
 /// Ключ UUID установки для изолята сервиса — рядом с адресом и токеном
 /// (`sse_base_url`, `sse_jwt`). Пусто — установка не зарегистрирована, поток
 /// идёт без заголовка, и сервер шлёт карточки 1.0.
@@ -143,6 +190,12 @@ class NotificationsTaskHandler extends TaskHandler {
   /// токеном.
   int _refusals = 0;
 
+  /// Отказов `401` подряд на одном и том же токене (M4).
+  int _unauthorizedAttempts = 0;
+  bool _handlingUnauthorized = false;
+
+  static const Duration _sseConnectTimeout = Duration(seconds: 20);
+
   String _baseUrl = '';
   String _jwt = '';
   String _installationId = '';
@@ -222,6 +275,7 @@ class NotificationsTaskHandler extends TaskHandler {
       if (needReconnect) {
         // Новый токен — прошлые отказы к нему не относятся.
         _refusals = 0;
+        _unauthorizedAttempts = 0;
         _reconnectTimer?.cancel();
         _disconnectSse();
         _connectSse();
@@ -332,19 +386,39 @@ class NotificationsTaskHandler extends TaskHandler {
     request.headers['Cache-Control'] = 'no-cache';
     request.headers.addAll(pushInstallationHeaders(_installationId));
 
-    client.send(request).then((response) {
+    client.send(request).timeout(_sseConnectTimeout).then((response) {
       if (_stopped) {
         client.close();
         return;
       }
+      if (response.statusCode == 401) {
+        client.close();
+        _client = null;
+        unawaited(_handleUnauthorized(source: 'sse'));
+        return;
+      }
+      if (response.statusCode == 403) {
+        debugPrint(
+          '[NotifTask] ${DateTime.now().toIso8601String()} SSE status=403 '
+          'reason=forbidden',
+        );
+        client.close();
+        _client = null;
+        unawaited(_handleForbidden());
+        return;
+      }
       if (response.statusCode != 200) {
-        debugPrint('[NotifTask] SSE bad status: ${response.statusCode}');
+        debugPrint(
+          '[NotifTask] ${DateTime.now().toIso8601String()} SSE '
+          'status=${response.statusCode} reason=server_refusal',
+        );
         client.close();
         _client = null;
         _scheduleReconnect(refused: true);
         return;
       }
       _refusals = 0;
+      _unauthorizedAttempts = 0;
       _lastSseActivity = DateTime.now();
       _ensureKeepalive();
       // Важное объявление, вышедшее, пока потока не было, — тоже пушем.
@@ -385,6 +459,86 @@ class NotificationsTaskHandler extends TaskHandler {
     } catch (_) {}
     _client = null;
     _sseParser.reset();
+  }
+
+  /// Обработка `401` на SSE или фоновом REST-запросе (M4).
+  ///
+  /// Логирует только время, источник, статус и действие — токены в лог не
+  /// попадают.
+  Future<void> _handleUnauthorized({required String source}) async {
+    if (_stopped || _handlingUnauthorized) return;
+    _handlingUnauthorized = true;
+    try {
+      _disconnectSse();
+      _reconnectTimer?.cancel();
+      final stored =
+          await FlutterForegroundTask.getData<String>(key: 'sse_jwt');
+      if (_stopped) return;
+      final decision = decideBackground401Action(
+        currentJwt: _jwt,
+        storedJwt: stored,
+        consecutive401s: _unauthorizedAttempts,
+      );
+      debugPrint(
+        '[NotifTask] ${DateTime.now().toIso8601String()} status=401 '
+        'source=$source attempt=$_unauthorizedAttempts action=${decision.action.name}',
+      );
+      switch (decision.action) {
+        case Background401Action.stopLoggedOut:
+          _stopped = true;
+          await FlutterForegroundTask.stopService();
+          return;
+        case Background401Action.adoptFreshToken:
+          _jwt = stored!.trim();
+          _refusals = 0;
+          _unauthorizedAttempts = 0;
+          _connectSse();
+          return;
+        case Background401Action.notifyMainAndRetry:
+          _unauthorizedAttempts++;
+          try {
+            FlutterForegroundTask.sendDataToMain({
+              'type': 'sse_unauthorized',
+              'jwt': _jwt,
+              'source': source,
+            });
+          } catch (_) {}
+          _reconnectTimer?.cancel();
+          _reconnectTimer = Timer(decision.retryDelay!, () {
+            if (_stopped) return;
+            _connectSse();
+          });
+          return;
+        case Background401Action.stopExhausted:
+          _stopped = true;
+          await FlutterForegroundTask.stopService();
+          return;
+      }
+    } finally {
+      _handlingUnauthorized = false;
+    }
+  }
+
+  /// Обработка `403`: уведомляем основной изолят для проверки доступа
+  /// компании, но если `sse_jwt` уже очищен при выходе — останавливаем канал.
+  Future<void> _handleForbidden() async {
+    if (_stopped) return;
+    final stored =
+        (await FlutterForegroundTask.getData<String>(key: 'sse_jwt') ?? '')
+            .trim();
+    if (_stopped) return;
+    if (stored.isEmpty) {
+      _stopped = true;
+      await FlutterForegroundTask.stopService();
+      return;
+    }
+    try {
+      FlutterForegroundTask.sendDataToMain({
+        'type': 'sse_forbidden',
+        'status': 403,
+      });
+    } catch (_) {}
+    _scheduleReconnect(refused: true);
   }
 
   /// [refused] — сервер ответил отказом: пауза растёт, см. [_refusalDelays].
@@ -553,6 +707,10 @@ class NotificationsTaskHandler extends TaskHandler {
           ...pushInstallationHeaders(_installationId),
         },
       ).timeout(const Duration(seconds: 10));
+      if (response.statusCode == 401) {
+        unawaited(_handleUnauthorized(source: 'notification_detail'));
+        return null;
+      }
       if (response.statusCode != 200) return null;
       const decoder = Utf8Decoder(allowMalformed: true);
       final body = jsonDecode(decoder.convert(response.bodyBytes))
@@ -614,6 +772,10 @@ class NotificationsTaskHandler extends TaskHandler {
       // повтором не лечатся.
       if (isTransientAnnouncementStatus(response.statusCode)) {
         _retryAnnouncementsLater();
+        return;
+      }
+      if (response.statusCode == 401) {
+        unawaited(_handleUnauthorized(source: 'announcements'));
         return;
       }
       if (response.statusCode != 200) return;

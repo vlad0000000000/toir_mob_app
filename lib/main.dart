@@ -564,7 +564,9 @@ Future<void> _bootstrapAndRun() async {
     exchange: dataProvider.api.refreshTokens,
     save: (pair) async {
       await dataProvider.saveRefreshedTokens(pair);
-      unawaited(PushNotificationsController.instance.ensureRunning());
+      // Доставляем свежий токен в фоновый сервис на лету, без `stop()/start()`
+      // (на Android 15 в фоне перезапуск гасил сервис, M4).
+      unawaited(PushNotificationsController.instance.updateToken(pair.access));
     },
   );
   // Каждая новая блокировка сессии — событие (счётчик), а не «залипающее»

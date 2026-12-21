@@ -37,6 +37,21 @@ bool pushServiceNeedsRestart({
     (savedJwt ?? '').trim() != currentJwt.trim() ||
     (savedInstallation ?? '').trim() != (currentInstallation ?? '').trim();
 
+/// Изменился только access-токен (адрес сервера и ID установки прежние):
+/// сервис можно обновить на лету через `sendDataToTask({'jwt': ...})`, не
+/// вызывая `stop()/start()`, что критично на Android 15 в фоне (M4).
+bool pushServiceOnlyJwtChanged({
+  required String? savedUrl,
+  required String? savedJwt,
+  required String currentUrl,
+  required String currentJwt,
+  String? savedInstallation,
+  String? currentInstallation,
+}) =>
+    (savedUrl ?? '').trim() == currentUrl.trim() &&
+    (savedInstallation ?? '').trim() == (currentInstallation ?? '').trim() &&
+    (savedJwt ?? '').trim() != currentJwt.trim();
+
 /// Показывать ли системный запрос разрешения на уведомления.
 ///
 /// Только по действию пользователя ([askPermission]: вход, переключатель и
@@ -329,6 +344,23 @@ class PushNotificationsController {
     return ok;
   }
 
+  /// Горячее обновление access-токена без остановки и перезапуска
+  /// foreground-сервиса (M4): на Android 15 `stop()/start()` в фоне гасит
+  /// сервис до возврата в `resumed`.
+  Future<void> updateToken(String newAccessToken) => _serialized(() async {
+        if (kIsWeb || !Platform.isAndroid) return;
+        final trimmed = newAccessToken.trim();
+        if (trimmed.isEmpty) return;
+        try {
+          await FlutterForegroundTask.saveData(key: 'sse_jwt', value: trimmed);
+          if (await FlutterForegroundTask.isRunningService) {
+            FlutterForegroundTask.sendDataToTask({'jwt': trimmed});
+          }
+        } catch (e) {
+          debugPrint('[Push] updateToken failed: $e');
+        }
+      });
+
   /// Проверяет, что foreground-сервис жив, и поднимает его при необходимости.
   /// Безопасно вызывать на каждом resume — если сервис работает,
   /// никаких действий не делается.
@@ -362,21 +394,44 @@ class PushNotificationsController {
       }
       // Работает — но с теми ли адресом и токеном: после обновления сборки
       // Android поднимает его сам, с данными прошлой ([pushServiceNeedsRestart]).
+      final savedUrl = await FlutterForegroundTask.getData<String>(
+        key: 'sse_base_url',
+      );
+      final savedJwt = await FlutterForegroundTask.getData<String>(
+        key: 'sse_jwt',
+      );
+      final savedInstallation = await FlutterForegroundTask.getData<String>(
+        key: pushInstallationKey,
+      );
+      final currentUrl = API.baseUrl;
+      final currentJwt = GlobalState.authUser?.JWTToken ?? '';
+      final currentInstallation = GlobalState.dataProvider.installationHeaderId;
+
+      if (pushServiceOnlyJwtChanged(
+        savedUrl: savedUrl,
+        savedJwt: savedJwt,
+        currentUrl: currentUrl,
+        currentJwt: currentJwt,
+        savedInstallation: savedInstallation,
+        currentInstallation: currentInstallation,
+      )) {
+        debugPrint('[Push] ensureRunning: hot-updating jwt without restart');
+        await updateToken(currentJwt);
+        _ensureWatchdog();
+        return;
+      }
+
       final stale = pushServiceNeedsRestart(
-        savedUrl: await FlutterForegroundTask.getData<String>(
-          key: 'sse_base_url',
-        ),
-        savedJwt: await FlutterForegroundTask.getData<String>(key: 'sse_jwt'),
-        currentUrl: API.baseUrl,
-        currentJwt: GlobalState.authUser?.JWTToken ?? '',
-        savedInstallation: await FlutterForegroundTask.getData<String>(
-          key: pushInstallationKey,
-        ),
-        currentInstallation: GlobalState.dataProvider.installationHeaderId,
+        savedUrl: savedUrl,
+        savedJwt: savedJwt,
+        currentUrl: currentUrl,
+        currentJwt: currentJwt,
+        savedInstallation: savedInstallation,
+        currentInstallation: currentInstallation,
       );
       if (stale) {
-        debugPrint('[Push] ensureRunning: stale url or token, restarting');
-        // Сначала гасим сервис со старыми адресом/токеном, а затем пробуем
+        debugPrint('[Push] ensureRunning: stale url or installation, restarting');
+        // Сначала гасим сервис со старыми адресом/установкой, а затем пробуем
         // поднять с актуальными: так при отложенном старте из-за фона
         // (`deferredStartPending == true`) stop() не сотрёт отложенный запуск.
         await stop();

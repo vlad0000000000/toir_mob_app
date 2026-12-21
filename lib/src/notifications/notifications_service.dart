@@ -12,6 +12,7 @@ import '../../global_state.dart';
 import '../data/data_provider.dart';
 import '../exceptions/app_exceptions.dart';
 import '../http/api.dart';
+import '../http/token_refresher.dart';
 import '../model/notification.dart';
 import '../model/notification_settings.dart';
 import '../utils/offline_error.dart';
@@ -144,9 +145,53 @@ class NotificationsService {
       if (GlobalState.isAuthorized) GlobalState.dataProvider.refreshAccess();
       refreshList();
     }
+    // Фоновый изолят получил 401 на SSE/REST: обновляем сессию строго
+    // централизованно в основном изоляте (M4), без параллельной ротации
+    // refresh_token.
+    if (data is Map && data['type'] == 'sse_unauthorized') {
+      final failedJwt = data['jwt'] is String ? data['jwt'] as String : '';
+      unawaited(_handleBackgroundUnauthorized(failedJwt));
+    }
+    // Фоновый изолят получил 403 — проверяем доступ компании, не разлогинивая
+    // пользователя вслепую.
+    if (data is Map && data['type'] == 'sse_forbidden') {
+      if (GlobalState.isAuthorized) {
+        unawaited(GlobalState.dataProvider.syncAccessProfile());
+      }
+    }
     // Тап по пушу (`type == 'push_tap'`) обрабатывается отдельной
     // подпиской в PushNotificationRouter — независимо от того, был ли
     // позван bootstrap.
+  }
+
+  Future<void> _handleBackgroundUnauthorized(String failedJwt) async {
+    if (!GlobalState.isAuthorized) {
+      await PushNotificationsController.instance.stop();
+      return;
+    }
+    final currentJwt = API.jwtToken ?? '';
+    final targetJwt = failedJwt.isNotEmpty ? failedJwt : currentJwt;
+    if (targetJwt.isEmpty) return;
+
+    final session = API.accessSession();
+    final refresher = API.tokenRefresher;
+    if (refresher == null) {
+      API.onAuthResponse?.call(401, targetJwt, session);
+      return;
+    }
+    final outcome = await refresher.freshToken(targetJwt, session: session);
+    switch (outcome) {
+      case RefreshedToken(:final token):
+        // Даже если токен уже обновился другим запросом до прихода сигнала,
+        // доставляем актуальное значение в фоновый изолят без рестарта.
+        await PushNotificationsController.instance.updateToken(token);
+      case RefreshRejected():
+        API.onAuthResponse?.call(401, targetJwt, session);
+        await PushNotificationsController.instance.stop();
+      case RefreshUnavailable():
+      case RefreshSessionChanged():
+        break;
+    }
   }
 
   Future<void> refreshList() async {
@@ -531,6 +576,7 @@ class NotificationsService {
   }
 
   void _connectStream() {
+    if (_disposed || !GlobalState.isAuthorized) return;
     if (_streamHandle != null) return;
     _api.openNotificationStream().then((handle) {
       if (_disposed) {
@@ -560,6 +606,17 @@ class NotificationsService {
       );
     }).catchError((Object e) {
       debugPrint('Failed to open SSE: $e');
+      // 401 после неудачного refresh или уже выполненный logout — не крутим
+      // бесконечный цикл переподключений (M4).
+      if (e is AuthExpiredException || !GlobalState.isAuthorized) {
+        _disconnectStream();
+        return;
+      }
+      if (e is ServerFailureException && e.statusCode == 403) {
+        unawaited(GlobalState.dataProvider.syncAccessProfile());
+        _scheduleReconnect(delay: const Duration(minutes: 2));
+        return;
+      }
       _scheduleReconnect();
     });
   }
@@ -714,15 +771,15 @@ class NotificationsService {
     });
   }
 
-  void _scheduleReconnect() {
+  void _scheduleReconnect({Duration delay = const Duration(seconds: 5)}) {
     _disconnectStream();
-    if (_disposed) return;
+    if (_disposed || !GlobalState.isAuthorized) return;
     if (!settings.value.realtimeEnabled ||
         !settings.value.notificationsEnabled) {
       return;
     }
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 5), () {
+    _reconnectTimer = Timer(delay, () {
       _connectStream();
     });
   }
