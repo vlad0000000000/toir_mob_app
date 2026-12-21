@@ -817,6 +817,11 @@ class _StepperButton extends StatelessWidget {
 /// Кнопка действия под списком расхода: значок и подпись строго в одну
 /// строку, подпись при нехватке места ужимается сама.
 class _ActionButton extends StatelessWidget {
+  /// Фиксированная ширина слота под иконку: при стеке кнопок друг под другом
+  /// (`below: true`) иконки разного визуального размера (`20` и `16`)
+  /// центрируются на одной вертикальной оси, а подписи начинаются с одной линии.
+  static const double _iconSlotWidth = 20;
+
   final IconData icon;
   final String? iconAsset;
   final double iconSize;
@@ -833,6 +838,7 @@ class _ActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final slotWidth = iconSize > _iconSlotWidth ? iconSize : _iconSlotWidth;
     return TextButton(
       onPressed: onPressed,
       style: TextButton.styleFrom(
@@ -847,10 +853,14 @@ class _ActionButton extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (iconAsset != null)
-            AppSvgIcon(iconAsset!, size: iconSize)
-          else
-            Icon(icon, size: iconSize),
+          SizedBox(
+            width: slotWidth,
+            child: Center(
+              child: iconAsset != null
+                  ? AppSvgIcon(iconAsset!, size: iconSize)
+                  : Icon(icon, size: iconSize),
+            ),
+          ),
           const SizedBox(width: 6),
           Flexible(
             // Перенос по словам вместо многоточия: подпись не влезает в

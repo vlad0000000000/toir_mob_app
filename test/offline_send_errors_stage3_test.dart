@@ -22,6 +22,7 @@ import 'package:qr_scan_industry/src/qr/scan_error_messages.dart';
 import 'package:qr_scan_industry/src/qr/usage_conflict_screen.dart';
 import 'package:qr_scan_industry/src/repairs/repair_conflict_screen.dart';
 import 'package:qr_scan_industry/src/repairs/repair_error_messages.dart';
+import 'package:qr_scan_industry/src/widgets/app_svg_icon.dart';
 import 'package:qr_scan_industry/src/widgets/spare_part_consumption.dart';
 import 'package:qr_scan_industry/strings.dart';
 
@@ -275,6 +276,52 @@ void main() {
         find.text(RepairCardStrings.shortageWithQueued('2 шт', '3 шт')),
         findsOneWidget,
       );
+    });
+
+    testWidgets(
+        'Кнопки «Добавить позицию» и «Уменьшить до остатка» выровнены по одной вертикальной оси и линии текста',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: SparePartConsumptionSection(
+                lines: const [],
+                editable: true,
+                hasNorm: false,
+                canFillFromNorm: false,
+                showStockWarnings: false,
+                onAdd: () {},
+                onFillFromNorm: () {},
+                onChangeQuantity: (_, __) {},
+                onSetQuantity: (_, __) {},
+                onRemove: (_) {},
+                secondaryAction: ConsumptionSecondaryAction(
+                  icon: Icons.south_rounded,
+                  iconAsset: AppSvgIcon.arrowDownFromLine,
+                  iconSize: 16,
+                  label: ScanConflictStrings.reduceToAvailable,
+                  below: true,
+                  onPressed: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final addIconCenter =
+          tester.getCenter(find.byIcon(Icons.add_rounded)).dx;
+      final reduceIconCenter = tester.getCenter(find.byType(AppSvgIcon)).dx;
+      final addLabelLeft =
+          tester.getTopLeft(find.text(RepairCardStrings.addPosition)).dx;
+      final reduceLabelLeft = tester
+          .getTopLeft(find.text(ScanConflictStrings.reduceToAvailable))
+          .dx;
+
+      expect(reduceIconCenter, addIconCenter);
+      expect(reduceLabelLeft, addLabelLeft);
     });
 
     testWidgets(
