@@ -378,23 +378,24 @@ class NotificationsTaskHandler extends TaskHandler {
 
     final client = http.Client();
     _client = client;
+    final requestJwt = _jwt;
 
     final request = http.Request(
         'GET', Uri.parse('$_baseUrl/v1/company/notifications/mobile/stream'));
-    request.headers['Authorization'] = 'Bearer $_jwt';
+    request.headers['Authorization'] = 'Bearer $requestJwt';
     request.headers['Accept'] = 'text/event-stream';
     request.headers['Cache-Control'] = 'no-cache';
     request.headers.addAll(pushInstallationHeaders(_installationId));
 
     client.send(request).timeout(_sseConnectTimeout).then((response) {
-      if (_stopped) {
+      if (_stopped || !identical(_client, client)) {
         client.close();
         return;
       }
       if (response.statusCode == 401) {
         client.close();
         _client = null;
-        unawaited(_handleUnauthorized(source: 'sse'));
+        unawaited(_handleUnauthorized(source: 'sse', failedJwt: requestJwt));
         return;
       }
       if (response.statusCode == 403) {
@@ -404,7 +405,7 @@ class NotificationsTaskHandler extends TaskHandler {
         );
         client.close();
         _client = null;
-        unawaited(_handleForbidden());
+        unawaited(_handleForbidden(failedJwt: requestJwt));
         return;
       }
       if (response.statusCode != 200) {
@@ -428,24 +429,28 @@ class NotificationsTaskHandler extends TaskHandler {
           .transform(const LineSplitter())
           .listen(
         (line) {
+          if (_stopped || !identical(_client, client)) return;
           _lastSseActivity = DateTime.now();
           _sseParser.handleLine(line, _dispatchEvent);
         },
         onError: (Object e) {
+          if (_stopped || !identical(_client, client)) return;
           debugPrint('[NotifTask] SSE error: $e');
           _scheduleReconnect();
         },
         onDone: () {
+          if (_stopped || !identical(_client, client)) return;
           debugPrint('[NotifTask] SSE done');
           _scheduleReconnect();
         },
         cancelOnError: true,
       );
     }).catchError((Object e) {
-      debugPrint('[NotifTask] SSE connect failed: $e');
       try {
         client.close();
       } catch (_) {}
+      if (_stopped || !identical(_client, client)) return;
+      debugPrint('[NotifTask] SSE connect failed: $e');
       _client = null;
       _scheduleReconnect();
     });
@@ -464,9 +469,15 @@ class NotificationsTaskHandler extends TaskHandler {
   /// Обработка `401` на SSE или фоновом REST-запросе (M4).
   ///
   /// Логирует только время, источник, статус и действие — токены в лог не
-  /// попадают.
-  Future<void> _handleUnauthorized({required String source}) async {
+  /// попадают. Сравнивает с [failedJwt], чтобы запоздалый `401` старого
+  /// запроса не перезаписал свежий токен, уже полученный через `onReceiveData`.
+  Future<void> _handleUnauthorized({
+    required String source,
+    String? failedJwt,
+  }) async {
     if (_stopped || _handlingUnauthorized) return;
+    final snapshotJwt = (failedJwt ?? _jwt).trim();
+    if (snapshotJwt != _jwt.trim()) return;
     _handlingUnauthorized = true;
     try {
       _disconnectSse();
@@ -474,8 +485,11 @@ class NotificationsTaskHandler extends TaskHandler {
       final stored =
           await FlutterForegroundTask.getData<String>(key: 'sse_jwt');
       if (_stopped) return;
+      // Пока читали хранилище, основной изолят уже прислал свежий токен через
+      // onReceiveData и переподключил поток — старый 401 больше не актуален.
+      if (_jwt.trim() != snapshotJwt) return;
       final decision = decideBackground401Action(
-        currentJwt: _jwt,
+        currentJwt: snapshotJwt,
         storedJwt: stored,
         consecutive401s: _unauthorizedAttempts,
       );
@@ -499,7 +513,7 @@ class NotificationsTaskHandler extends TaskHandler {
           try {
             FlutterForegroundTask.sendDataToMain({
               'type': 'sse_unauthorized',
-              'jwt': _jwt,
+              'jwt': snapshotJwt,
               'source': source,
             });
           } catch (_) {}
@@ -521,12 +535,14 @@ class NotificationsTaskHandler extends TaskHandler {
 
   /// Обработка `403`: уведомляем основной изолят для проверки доступа
   /// компании, но если `sse_jwt` уже очищен при выходе — останавливаем канал.
-  Future<void> _handleForbidden() async {
+  Future<void> _handleForbidden({String? failedJwt}) async {
     if (_stopped) return;
+    final snapshotJwt = (failedJwt ?? _jwt).trim();
+    if (snapshotJwt != _jwt.trim()) return;
     final stored =
         (await FlutterForegroundTask.getData<String>(key: 'sse_jwt') ?? '')
             .trim();
-    if (_stopped) return;
+    if (_stopped || _jwt.trim() != snapshotJwt) return;
     if (stored.isEmpty) {
       _stopped = true;
       await FlutterForegroundTask.stopService();
@@ -697,18 +713,24 @@ class NotificationsTaskHandler extends TaskHandler {
   /// Если бэк отдаст несколько свежих — берём нужное.
   Future<Map<String, dynamic>?> _fetchNotificationDetail(String? uuid) async {
     if (uuid == null || uuid.isEmpty) return null;
+    final requestJwt = _jwt;
     try {
       final response = await http.get(
         Uri.parse('$_baseUrl/v1/company/notifications/mobile?limit=20'),
         headers: {
-          'Authorization': 'Bearer $_jwt',
+          'Authorization': 'Bearer $requestJwt',
           'Accept': 'application/json',
           // Та же лента, что у приложения: с заголовком — без карточек 1.0.
           ...pushInstallationHeaders(_installationId),
         },
       ).timeout(const Duration(seconds: 10));
       if (response.statusCode == 401) {
-        unawaited(_handleUnauthorized(source: 'notification_detail'));
+        unawaited(
+          _handleUnauthorized(
+            source: 'notification_detail',
+            failedJwt: requestJwt,
+          ),
+        );
         return null;
       }
       if (response.statusCode != 200) return null;
@@ -756,12 +778,13 @@ class NotificationsTaskHandler extends TaskHandler {
     }
     _checkingAnnouncements = true;
     _announcementsCheckAgain = false;
+    final requestJwt = _jwt;
     try {
       final response = await http.get(
         Uri.parse('$_baseUrl/v1/system/announcements')
             .replace(queryParameters: {'surface': 'mobile'}),
         headers: {
-          'Authorization': 'Bearer $_jwt',
+          'Authorization': 'Bearer $requestJwt',
           'Accept': 'application/json',
           ...pushInstallationHeaders(_installationId),
         },
@@ -775,7 +798,12 @@ class NotificationsTaskHandler extends TaskHandler {
         return;
       }
       if (response.statusCode == 401) {
-        unawaited(_handleUnauthorized(source: 'announcements'));
+        unawaited(
+          _handleUnauthorized(
+            source: 'announcements',
+            failedJwt: requestJwt,
+          ),
+        );
         return;
       }
       if (response.statusCode != 200) return;

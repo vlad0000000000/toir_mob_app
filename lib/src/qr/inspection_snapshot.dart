@@ -166,18 +166,31 @@ class InspectionComparisonResult {
 
   /// `true` — фото совпали (оба пустые или совпали `content_sha256` как
   /// мультимножество), `false` — фото гарантированно отличаются, `null` —
-  /// количество совпадает, но сервер не прислал `content_sha256`, поэтому
-  /// нужна ручная проверка.
+  /// количество совпадает, но автоматически подтвердить совпадение нельзя
+  /// (сервер не прислал `content_sha256` или локальный кадр повреждён).
   final bool? photosMatches;
+
+  /// В локальном осмотре есть показания наработки (`Scan.usageUpdates`),
+  /// которые бэкенд отклоняет на закрытом осмотре (`409 inspection_result_conflict`)
+  /// и не возвращает в снимке `GET /fault_inspections/{uuid}`.
+  final bool hasUnverifiedUsageUpdates;
+
+  /// Часть локальных файлов в `Scan.files` не декодировалась из base64.
+  final bool hasUndecodableLocalPhotos;
 
   const InspectionComparisonResult({
     required this.commentMatches,
     required this.consumptionMatches,
     required this.photosMatches,
+    this.hasUnverifiedUsageUpdates = false,
+    this.hasUndecodableLocalPhotos = false,
   });
 
   bool get isExactMatch =>
-      commentMatches && consumptionMatches && photosMatches == true;
+      commentMatches &&
+      consumptionMatches &&
+      photosMatches == true &&
+      !hasUnverifiedUsageUpdates;
 
   bool get hasKnownDifference =>
       !commentMatches || !consumptionMatches || photosMatches == false;
@@ -205,8 +218,14 @@ InspectionComparisonResult compareLocalAndServerInspection({
   }
   final consumptionMatches = _mapsEqual(localCons, serverCons);
 
+  final rawFilesCount = scan.files?.length ?? 0;
+  final hasUndecodableLocalPhotos = rawFilesCount > localPhotos.length;
   final bool? photosMatches;
-  if (localPhotos.length != server.photos.length) {
+  if (hasUndecodableLocalPhotos) {
+    // Повреждённые локальные кадры не должны превращать список в «пустой»
+    // и давать ложное совпадение с сервером.
+    photosMatches = rawFilesCount != server.photos.length ? false : null;
+  } else if (localPhotos.length != server.photos.length) {
     photosMatches = false;
   } else if (localPhotos.isEmpty) {
     photosMatches = true;
@@ -236,11 +255,29 @@ InspectionComparisonResult compareLocalAndServerInspection({
     }
   }
 
+  final hasUnverifiedUsageUpdates = _hasLocalUsageUpdates(scan.usageUpdates);
+
   return InspectionComparisonResult(
     commentMatches: commentMatches,
     consumptionMatches: consumptionMatches,
     photosMatches: photosMatches,
+    hasUnverifiedUsageUpdates: hasUnverifiedUsageUpdates,
+    hasUndecodableLocalPhotos: hasUndecodableLocalPhotos,
   );
+}
+
+bool _hasLocalUsageUpdates(String? raw) {
+  if (raw == null) return false;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return false;
+  try {
+    final decoded = jsonDecode(trimmed);
+    if (decoded is List) return decoded.isNotEmpty;
+    if (decoded is Map) return decoded.isNotEmpty;
+    return false;
+  } catch (_) {
+    return true;
+  }
 }
 
 Map<String, double> _parseLocalConsumptions(String? raw) {

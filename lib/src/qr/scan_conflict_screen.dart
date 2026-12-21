@@ -187,7 +187,11 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       final pprLoaded = await dp.syncPpr();
       await dp.syncTasks(pprLoaded: pprLoaded);
       if (!mounted) return;
-      _showSnack(ScanConflictStrings.tasksRefreshed);
+      if (!pprLoaded || dp.tasksSyncFailed) {
+        _showSnack(ScanQueueStrings.errorNoConnection, isError: true);
+      } else {
+        _showSnack(ScanConflictStrings.tasksRefreshed);
+      }
     } catch (_) {
       if (!mounted) return;
       _showSnack(ScanQueueStrings.errorNoConnection, isError: true);
@@ -2123,7 +2127,14 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       if (comparison.photosMatches == false) {
         notes.add(ScanConflictStrings.compareDiffPhotos);
       } else if (comparison.photosMatches == null) {
-        notes.add(ScanConflictStrings.comparePhotosManualNote);
+        notes.add(
+          comparison.hasUndecodableLocalPhotos
+              ? ScanConflictStrings.comparePhotosCorruptedNote
+              : ScanConflictStrings.comparePhotosManualNote,
+        );
+      }
+      if (comparison.hasUnverifiedUsageUpdates) {
+        notes.add(ScanConflictStrings.compareUsageManualNote);
       }
     } else {
       bg = cs.surfaceContainerLow;
@@ -2131,7 +2142,14 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       icon = Icons.help_outline_rounded;
       title = ScanConflictStrings.compareManualBadge;
       if (comparison.photosMatches == null) {
-        notes.add(ScanConflictStrings.comparePhotosManualNote);
+        notes.add(
+          comparison.hasUndecodableLocalPhotos
+              ? ScanConflictStrings.comparePhotosCorruptedNote
+              : ScanConflictStrings.comparePhotosManualNote,
+        );
+      }
+      if (comparison.hasUnverifiedUsageUpdates) {
+        notes.add(ScanConflictStrings.compareUsageManualNote);
       }
     }
 

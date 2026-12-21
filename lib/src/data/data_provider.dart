@@ -1193,6 +1193,7 @@ class DataProvider {
     }
     for (final key in removedKeys) {
       await stringBox.delete('scan_pending_$key');
+      await clearScanOutcomeUncertain(key);
     }
     await _dropLegacyMaintenanceMarks(removedTaskUuids);
     await applyPendingMarkReleases();
@@ -1250,6 +1251,7 @@ class DataProvider {
         await scanPendingBox.delete(key);
       }
       await stringBox.delete('scan_pending_$key');
+      await clearScanOutcomeUncertain(key);
       await scanBox.delete(key);
       _scanFailureState.remove(key);
     }
@@ -2393,6 +2395,7 @@ class DataProvider {
   final Map<String, int> _pendingStockMarkedSeq = {};
 
   Future<void>? _stockRefreshInFlight;
+  int? _stockRefreshInFlightGen;
   bool _stockRefreshAgain = false;
 
   static String _scanUncertainKey(String scanKey) => 'scan_uncertain_$scanKey';
@@ -2501,74 +2504,78 @@ class DataProvider {
     if (isStaleCacheGeneration(gen)) return Future.value();
     if (stockVerificationPendingUuids.value.isEmpty) return Future.value();
     final running = _stockRefreshInFlight;
-    if (running != null) {
+    if (running != null && _stockRefreshInFlightGen == gen) {
       _stockRefreshAgain = true;
       return running;
     }
-    final future = _runRefreshPendingSparePartStocks(gen);
+    _stockRefreshAgain = false;
+    late final Future<void> future;
+    future = _runRefreshPendingSparePartStocks(gen).whenComplete(() {
+      if (identical(_stockRefreshInFlight, future)) {
+        _stockRefreshInFlight = null;
+        _stockRefreshInFlightGen = null;
+      }
+    });
     _stockRefreshInFlight = future;
+    _stockRefreshInFlightGen = gen;
     return future;
   }
 
   Future<void> _runRefreshPendingSparePartStocks(int gen) async {
-    try {
-      do {
-        _stockRefreshAgain = false;
-        final pending = stockVerificationPendingUuids.value.toList();
-        for (final uuid in pending) {
-          if (isStaleCacheGeneration(gen)) return;
-          if (!GlobalState.isAuthorized || API.isServerKnownUnreachable) {
-            return;
-          }
-          final session = _accessSession;
-          final reqSeq = beginSparePartsRequest();
-          try {
-            final fresh = await api.getSparePart(uuid);
-            await applyFreshSparePart(
-              fresh,
-              generation: gen,
-              requestSeq: reqSeq,
-            );
-          } on AuthExpiredException {
-            _authExpiredFlag.raise(requestSession: session);
-            return;
-          } on AccessDeniedException {
-            // Нет права на просмотр ЗИП — не долбим сервер до смены доступа.
-            return;
-          } on ServerFailureException catch (e) {
-            if (e.statusCode == 404) {
-              await _commit(gen, 'Удалённый ЗИП', () async {
-                if (!_isSparePartNewerThan(uuid, reqSeq)) {
-                  await sparePartBox.delete(uuid);
-                  _sparePartSeqOf[uuid] = reqSeq;
-                  final all = sparePartBox.values.toList()
-                    ..sort(SparePart.compareByName);
-                  _spareParts = all;
-                  _rebuildSparePartIndex();
-                }
-                if (stockVerificationPendingUuids.value.contains(uuid) &&
-                    (_pendingStockMarkedSeq[uuid] ?? 0) <= reqSeq) {
-                  final next = {...stockVerificationPendingUuids.value}
-                    ..remove(uuid);
-                  _pendingStockMarkedSeq.remove(uuid);
-                  await _persistPendingStockRefreshUuids(next);
-                }
-              });
-              continue;
-            }
-            _dataLog.warning('Сбой сверки остатка ЗИП $uuid: $e');
-            return;
-          } catch (e) {
-            _dataLog.warning('Сверка остатка ЗИП $uuid отложена: $e');
-            return;
-          }
+    do {
+      _stockRefreshAgain = false;
+      final pending = stockVerificationPendingUuids.value.toList();
+      for (final uuid in pending) {
+        if (isStaleCacheGeneration(gen)) return;
+        if (!GlobalState.isAuthorized || API.isServerKnownUnreachable) {
+          return;
         }
-      } while (_stockRefreshAgain &&
-          !isStaleCacheGeneration(gen) &&
-          stockVerificationPendingUuids.value.isNotEmpty);
-    } finally {
-      _stockRefreshInFlight = null;
-    }
+        final session = _accessSession;
+        final reqSeq = beginSparePartsRequest();
+        try {
+          final fresh = await api.getSparePart(uuid);
+          await applyFreshSparePart(
+            fresh,
+            generation: gen,
+            requestSeq: reqSeq,
+          );
+        } on AuthExpiredException {
+          _authExpiredFlag.raise(requestSession: session);
+          return;
+        } on AccessDeniedException {
+          // Нет права на просмотр ЗИП — не долбим сервер до смены доступа.
+          return;
+        } on ServerFailureException catch (e) {
+          if (e.statusCode == 404) {
+            await _commit(gen, 'Удалённый ЗИП', () async {
+              if (!_isSparePartNewerThan(uuid, reqSeq)) {
+                await sparePartBox.delete(uuid);
+                _sparePartSeqOf[uuid] = reqSeq;
+                final all = sparePartBox.values.toList()
+                  ..sort(SparePart.compareByName);
+                _spareParts = all;
+                _rebuildSparePartIndex();
+              }
+              if (stockVerificationPendingUuids.value.contains(uuid) &&
+                  (_pendingStockMarkedSeq[uuid] ?? 0) <= reqSeq) {
+                final next = {...stockVerificationPendingUuids.value}
+                  ..remove(uuid);
+                _pendingStockMarkedSeq.remove(uuid);
+                await _persistPendingStockRefreshUuids(next);
+              }
+            });
+            continue;
+          }
+          _dataLog.warning('Сбой сверки остатка ЗИП $uuid: $e');
+          return;
+        } catch (e) {
+          _dataLog.warning('Сверка остатка ЗИП $uuid отложена: $e');
+          return;
+        }
+      }
+    } while (_stockRefreshAgain &&
+        !isStaleCacheGeneration(gen) &&
+        stockVerificationPendingUuids.value.isNotEmpty);
   }
 
   /// Ревизия кэша ремонтов — по той же причине и с той же механикой.
@@ -3193,6 +3200,7 @@ class DataProvider {
           await scanPendingBox.delete(scanKey);
           await stringBox.delete('scan_pending_$scanKey');
         }
+        await clearScanOutcomeUncertain(scanKey);
         await scanBox.delete(scanKey);
         _scanFailureState.remove(scanKey);
       }

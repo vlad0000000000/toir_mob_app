@@ -256,5 +256,40 @@ void main() {
       expect(third.action, Background401Action.stopExhausted);
       expect(third.retryDelay, isNull);
     });
+
+    test('decidePushTokenUpdateAction поднимает остановленный сервис при живой сессии', () {
+      expect(
+        decidePushTokenUpdateAction(
+          isServiceRunning: true,
+          isAuthorized: true,
+          pushEnabled: true,
+        ),
+        PushTokenUpdateAction.sendToRunningTask,
+      );
+      expect(
+        decidePushTokenUpdateAction(
+          isServiceRunning: false,
+          isAuthorized: true,
+          pushEnabled: true,
+        ),
+        PushTokenUpdateAction.restartService,
+      );
+      expect(
+        decidePushTokenUpdateAction(
+          isServiceRunning: false,
+          isAuthorized: false,
+          pushEnabled: true,
+        ),
+        PushTokenUpdateAction.noop,
+      );
+      expect(
+        decidePushTokenUpdateAction(
+          isServiceRunning: true,
+          isAuthorized: true,
+          pushEnabled: false,
+        ),
+        PushTokenUpdateAction.noop,
+      );
+    });
   });
 }

@@ -333,5 +333,97 @@ void main() {
       expect(dataProvider.sparePartByUuid('sp-1')?.quantity, 8);
       expect(reservations['sp-1'], 3);
     });
+
+    test('refreshPendingSparePartStocks при смене аккаунта запускает сверку для нового аккаунта, не залипая на старом Future', () async {
+      final holdAccountA = Completer<void>();
+      final accountARequested = Completer<void>();
+      var accountBRequested = false;
+
+      handler = (req) async {
+        if (req.method == 'GET' && req.uri.path == '/v1/company/spare_parts/sp-1') {
+          if (!accountARequested.isCompleted) accountARequested.complete();
+          await holdAccountA.future;
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode(_sparePartJson('sp-1', 7)));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/v1/company/spare_parts/sp-b') {
+          accountBRequested = true;
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode(_sparePartJson('sp-b', 4)));
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      };
+
+      // Аккаунт A ставит sp-1 на сверку и запускает запрос (подвисает в сети).
+      await dataProvider.markSparePartStocksPendingVerification(
+        const ['sp-1'],
+        generation: dataProvider.cacheGeneration,
+      );
+      final refreshA = dataProvider.refreshPendingSparePartStocks();
+      await accountARequested.future;
+
+      // Переключаемся на аккаунт B, у которого в очереди сверки лежит sp-b.
+      await dataProvider.ensureAccountScope('u-2', username: 'walker2');
+      GlobalState.authUser = User(username: 'walker2', role: 'user')
+        ..uuid = 'u-2'
+        ..JWTToken = 'test-token-2';
+      await dataProvider.markSparePartStocksPendingVerification(
+        const ['sp-b'],
+        generation: dataProvider.cacheGeneration,
+      );
+
+      // Сверка аккаунта B должна пройти сразу, не дожидаясь и не пропадая из-за A.
+      await dataProvider.refreshPendingSparePartStocks();
+      expect(accountBRequested, isTrue);
+      expect(dataProvider.sparePartByUuid('sp-b')?.quantity, 4);
+      expect(dataProvider.isSparePartStockPendingVerification('sp-b'), isFalse);
+
+      // Завершаем зависший запрос аккаунта A — он не должен сломать кэш B.
+      holdAccountA.complete();
+      await refreshA;
+      expect(dataProvider.sparePartByUuid('sp-b')?.quantity, 4);
+      expect(dataProvider.sparePartByUuid('sp-1'), isNull);
+    });
+
+    test('deleteRejectedScan и deleteMyRejectedScans очищают scan_uncertain_* в stringBox', () async {
+      final scan1 = Scan(
+        equipmentUuid: 'eq-1',
+        taskUuid: 'task-del-1',
+        resultStatus: 'closed',
+        eventId: 'evt-del-1',
+        ownerUuid: 'u-1',
+        ownerServer: API.baseUrl,
+        lastError: 'inspection_result_conflict',
+      );
+      final scan2 = Scan(
+        equipmentUuid: 'eq-1',
+        taskUuid: 'task-del-2',
+        resultStatus: 'closed',
+        eventId: 'evt-del-2',
+        ownerUuid: 'u-1',
+        ownerServer: API.baseUrl,
+        lastError: 'inspection_result_conflict',
+      );
+      await dataProvider.scanBox.put(scan1.key(), scan1);
+      await dataProvider.scanBox.put(scan2.key(), scan2);
+      await dataProvider.markScanOutcomeUncertain(scan1.key());
+      await dataProvider.markScanOutcomeUncertain(scan2.key());
+
+      await dataProvider.deleteRejectedScan(scan1.key());
+      expect(dataProvider.isScanOutcomeUncertain(scan1.key()), isFalse);
+      expect(dataProvider.isScanOutcomeUncertain(scan2.key()), isTrue);
+
+      await dataProvider.deleteMyRejectedScans();
+      expect(dataProvider.isScanOutcomeUncertain(scan2.key()), isFalse);
+    });
   });
 }

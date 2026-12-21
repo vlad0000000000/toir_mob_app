@@ -3555,6 +3555,7 @@ extension DataProviderOutbox on DataProvider {
         await stringBox.delete('scan_pending_$key');
       }
       _scanFailureState.remove(key);
+      await clearScanOutcomeUncertain(key);
       await scanBox.delete(key);
       if (taskUuid.isNotEmpty) {
         // Общая отметка «ждать наработку» прошлой версии — только если по

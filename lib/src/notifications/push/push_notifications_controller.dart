@@ -52,6 +52,31 @@ bool pushServiceOnlyJwtChanged({
     (savedInstallation ?? '').trim() == (currentInstallation ?? '').trim() &&
     (savedJwt ?? '').trim() != currentJwt.trim();
 
+/// Действие [PushNotificationsController.updateToken] после сохранения
+/// обновлённого `sse_jwt` (M4).
+enum PushTokenUpdateAction {
+  /// Сервис уже запущен — доставляем новый токен на лету без `stop()/start()`.
+  sendToRunningTask,
+
+  /// Сервис остановлен (например, после `stopExhausted`), но пользователь
+  /// авторизован и пуши включены — пробуем поднять сервис заново.
+  restartService,
+
+  /// Пользователь не авторизован или пуши выключены — ничего не запускаем.
+  noop,
+}
+
+PushTokenUpdateAction decidePushTokenUpdateAction({
+  required bool isServiceRunning,
+  required bool isAuthorized,
+  required bool pushEnabled,
+}) {
+  if (!isAuthorized || !pushEnabled) return PushTokenUpdateAction.noop;
+  return isServiceRunning
+      ? PushTokenUpdateAction.sendToRunningTask
+      : PushTokenUpdateAction.restartService;
+}
+
 /// Показывать ли системный запрос разрешения на уведомления.
 ///
 /// Только по действию пользователя ([askPermission]: вход, переключатель и
@@ -346,15 +371,27 @@ class PushNotificationsController {
 
   /// Горячее обновление access-токена без остановки и перезапуска
   /// foreground-сервиса (M4): на Android 15 `stop()/start()` в фоне гасит
-  /// сервис до возврата в `resumed`.
+  /// сервис до возврата в `resumed`. Если сервис ранее остановился (например,
+  /// после `stopExhausted`), при живой сессии поднимаем его снова (в фоне
+  /// [_startCoordinator] безопасно отложит старт до `resumed`).
   Future<void> updateToken(String newAccessToken) => _serialized(() async {
         if (kIsWeb || !Platform.isAndroid) return;
         final trimmed = newAccessToken.trim();
         if (trimmed.isEmpty) return;
         try {
           await FlutterForegroundTask.saveData(key: 'sse_jwt', value: trimmed);
-          if (await FlutterForegroundTask.isRunningService) {
-            FlutterForegroundTask.sendDataToTask({'jwt': trimmed});
+          final running = await FlutterForegroundTask.isRunningService;
+          switch (decidePushTokenUpdateAction(
+            isServiceRunning: running,
+            isAuthorized: GlobalState.isAuthorized,
+            pushEnabled: Settings.pushEnabled,
+          )) {
+            case PushTokenUpdateAction.sendToRunningTask:
+              FlutterForegroundTask.sendDataToTask({'jwt': trimmed});
+            case PushTokenUpdateAction.restartService:
+              await _start(askPermission: false);
+            case PushTokenUpdateAction.noop:
+              break;
           }
         } catch (e) {
           debugPrint('[Push] updateToken failed: $e');

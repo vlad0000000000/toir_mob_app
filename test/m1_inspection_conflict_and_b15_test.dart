@@ -517,6 +517,92 @@ void main() {
       expect(repBody, contains('filename="repair_photo_0.png"'));
       expect(_containsSublist(capturedBodies.last, _samplePng), isTrue);
     });
+
+    test('compareLocalAndServerInspection не считает точным совпадением локальную наработку или битые фото', () {
+      const server = ServerInspectionSnapshot(
+        uuid: 'task-1',
+        resultStatus: 'closed',
+        comment: 'Всё проверено',
+        consumptions: [],
+        photos: [],
+      );
+
+      // 1. Есть показания наработки -> не isExactMatch даже при совпадении остальных полей.
+      final withUsage = compareLocalAndServerInspection(
+        scan: Scan(
+          equipmentUuid: 'eq-1',
+          taskUuid: 'task-1',
+          resultStatus: 'closed',
+          comment: 'Всё проверено',
+          usageUpdates: jsonEncode([
+            {'usage_unit_uuid': 'uu-1', 'value': 125.5},
+          ]),
+        ),
+        localPhotos: const [],
+        server: server,
+      );
+      expect(withUsage.hasUnverifiedUsageUpdates, isTrue);
+      expect(withUsage.isExactMatch, isFalse);
+      expect(withUsage.hasKnownDifference, isFalse);
+
+      // 2. Пустой JSON-массив наработки -> точное совпадение.
+      final emptyUsage = compareLocalAndServerInspection(
+        scan: Scan(
+          equipmentUuid: 'eq-1',
+          taskUuid: 'task-1',
+          resultStatus: 'closed',
+          comment: 'Всё проверено',
+          usageUpdates: '[]',
+        ),
+        localPhotos: const [],
+        server: server,
+      );
+      expect(emptyUsage.hasUnverifiedUsageUpdates, isFalse);
+      expect(emptyUsage.isExactMatch, isTrue);
+
+      // 3. Битое локальное фото против 0 фото на сервере -> photosMatches == false.
+      final corruptedVsEmpty = compareLocalAndServerInspection(
+        scan: Scan(
+          equipmentUuid: 'eq-1',
+          taskUuid: 'task-1',
+          resultStatus: 'closed',
+          comment: 'Всё проверено',
+          files: const ['!!!not-valid-base64!!!'],
+        ),
+        localPhotos: const [],
+        server: server,
+      );
+      expect(corruptedVsEmpty.hasUndecodableLocalPhotos, isTrue);
+      expect(corruptedVsEmpty.photosMatches, isFalse);
+      expect(corruptedVsEmpty.isExactMatch, isFalse);
+
+      // 4. Битое локальное фото против 1 фото на сервере -> ручная проверка (null).
+      final corruptedVsOne = compareLocalAndServerInspection(
+        scan: Scan(
+          equipmentUuid: 'eq-1',
+          taskUuid: 'task-1',
+          resultStatus: 'closed',
+          comment: 'Всё проверено',
+          files: const ['!!!not-valid-base64!!!'],
+        ),
+        localPhotos: const [],
+        server: const ServerInspectionSnapshot(
+          uuid: 'task-1',
+          resultStatus: 'closed',
+          comment: 'Всё проверено',
+          photos: [
+            ServerInspectionPhoto(
+              uuid: 'p-1',
+              url: 'https://cdn.test/1.jpg',
+              contentSha256: 'abc',
+            ),
+          ],
+        ),
+      );
+      expect(corruptedVsOne.hasUndecodableLocalPhotos, isTrue);
+      expect(corruptedVsOne.photosMatches, isNull);
+      expect(corruptedVsOne.isExactMatch, isFalse);
+    });
   });
 }
 

@@ -1206,6 +1206,10 @@ class ScanConflictStrings {
   static const String compareDiffPhotos = 'Фотографии отличаются';
   static const String comparePhotosManualNote =
       'Сервер не передал контрольную сумму фото — сверьте снимки вручную';
+  static const String comparePhotosCorruptedNote =
+      'Часть локальных фотографий повреждена — сверьте снимки вручную';
+  static const String compareUsageManualNote =
+      'В локальном осмотре есть показания наработки — они не сверяются с сервером автоматически';
   static const String deleteLocalCopy = 'Удалить локальную копию';
   static const String deleteLocalCopyTitle = 'Удалить локальную копию?';
   static const String resultConflictDeleteMatchBody =
