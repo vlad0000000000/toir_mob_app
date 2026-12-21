@@ -195,6 +195,7 @@ extension DataProviderSync on DataProvider {
           since: since,
           fullPass: fullPass,
           guard: _guardPagingLimit,
+          onAccessChanged: syncAccessProfile,
         );
         return (
           window: (
@@ -217,6 +218,7 @@ extension DataProviderSync on DataProvider {
       since: since,
       fullPass: fullPass,
       guard: _guardPagingLimit,
+      onAccessChanged: syncAccessProfile,
     );
     return (window: window, components: null);
   }
@@ -330,6 +332,7 @@ extension DataProviderSync on DataProvider {
       since: DateTime.utc(1970),
       fullPass: true,
       guard: _guardPagingLimit,
+      onAccessChanged: syncAccessProfile,
     );
     final all = window.items;
     await _commit(generation, 'Неисправности', () async {
@@ -363,6 +366,7 @@ extension DataProviderSync on DataProvider {
         since: cursor.subtract(DataProvider.syncOverlap),
         fullPass: false,
         guard: _guardPagingLimit,
+        onAccessChanged: syncAccessProfile,
       );
     } on SyncWindowRejected {
       _syncLog.warning(
@@ -557,6 +561,13 @@ extension DataProviderSync on DataProvider {
     final since = DateTime.utc(1970);
     final first =
         await api.getSparePartsPage(limit: 100, offset: 0, updatedSince: since);
+    if (first.resyncRequired) {
+      if (first.resyncReason == null ||
+          first.resyncReason == 'access_changed') {
+        await syncAccessProfile();
+      }
+      throw SyncAccessChanged(reason: first.resyncReason);
+    }
     final all = <SparePart>[...first.items];
     if (first.items.length == 100) {
       for (var offset = 100;; offset += 100) {
@@ -857,6 +868,13 @@ extension DataProviderSync on DataProvider {
       offset: 0,
       updatedSince: since,
     );
+    if (first.resyncRequired) {
+      if (first.resyncReason == null ||
+          first.resyncReason == 'access_changed') {
+        await syncAccessProfile();
+      }
+      throw SyncAccessChanged(reason: first.resyncReason);
+    }
     final all = <Repair>[...first.items];
     if (first.items.length == 100) {
       for (var offset = 100;; offset += 100) {

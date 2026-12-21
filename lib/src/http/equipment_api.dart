@@ -249,6 +249,9 @@ extension EquipmentApi on API {
       },
     ).timeout(API._readTimeout);
 
+    if (response.statusCode == 409) {
+      throw SyncBusyException(retryAfter: parseRetryAfter(response.headers));
+    }
     if (response.statusCode == 422 && cursor != null) {
       throw const SyncCursorRejected();
     }
@@ -319,6 +322,9 @@ extension EquipmentApi on API {
       },
     ).timeout(API._readTimeout);
 
+    if (response.statusCode == 409) {
+      throw SyncBusyException(retryAfter: parseRetryAfter(response.headers));
+    }
     if (response.statusCode == 422 && cursor != null) {
       throw const SyncCursorRejected();
     }

@@ -250,17 +250,29 @@ class _SparePartsScreenState extends State<SparePartsScreen> {
                     ? ListView(
                         physics: const AlwaysScrollableScrollPhysics(),
                         children: [
-                          EmptyState(
-                            icon: catalogIsEmpty
-                                ? Icons.inventory_2_outlined
-                                : Icons.search_off_rounded,
-                            title: catalogIsEmpty
-                                ? SparePartStrings.catalogEmptyTitle
-                                : SparePartStrings.nothingFound,
-                            hint: catalogIsEmpty
-                                ? SparePartStrings.catalogEmptyHint
-                                : SparePartStrings.refineHint,
-                          ),
+                          if (catalogIsEmpty &&
+                              GlobalState.dataProvider.sparePartsSyncFailed)
+                            EmptyState(
+                              icon: Icons.cloud_off_rounded,
+                              title: SparePartStrings.catalogSyncFailedTitle,
+                              hint: SparePartStrings.catalogSyncFailedHint,
+                              action: FilledButton(
+                                onPressed: _refresh,
+                                child: const Text(SparePartStrings.retry),
+                              ),
+                            )
+                          else
+                            EmptyState(
+                              icon: catalogIsEmpty
+                                  ? Icons.inventory_2_outlined
+                                  : Icons.search_off_rounded,
+                              title: catalogIsEmpty
+                                  ? SparePartStrings.catalogEmptyTitle
+                                  : SparePartStrings.nothingFound,
+                              hint: catalogIsEmpty
+                                  ? SparePartStrings.catalogEmptyHint
+                                  : SparePartStrings.refineHint,
+                            ),
                         ],
                       )
                     : ListView.separated(

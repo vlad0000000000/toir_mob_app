@@ -21,11 +21,14 @@ class SparePartsPage {
   /// [SyncPage.resyncRequired].
   final bool resyncRequired;
 
+  final String? resyncReason;
+
   const SparePartsPage({
     required this.items,
     this.deletedUuids = const [],
     this.syncUntil,
     this.resyncRequired = false,
+    this.resyncReason,
   });
 }
 
@@ -80,11 +83,17 @@ extension SparePartApi on API {
       },
     ).timeout(API._readTimeout);
 
+    if (response.statusCode == 409) {
+      throw SyncBusyException(retryAfter: parseRetryAfter(response.headers));
+    }
     if (isSyncWindowRejected(response.statusCode, updatedSince: updatedSince)) {
       throw const SyncWindowRejected();
     }
     if (response.statusCode != 200 && response.statusCode != 201) {
-      throw Exception('Failed to load spare parts: ${response.statusCode}');
+      _throwServerError(
+        response,
+        'Failed to load spare parts: ${response.statusCode}',
+      );
     }
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     final decoded = jsonDecode(utf8Decoder.convert(response.bodyBytes));
@@ -112,6 +121,7 @@ extension SparePartApi on API {
       ],
       syncUntil: DateTime.tryParse(decoded['sync_until']?.toString() ?? ''),
       resyncRequired: parseResyncRequired(decoded),
+      resyncReason: parseResyncReason(decoded),
     );
   }
 

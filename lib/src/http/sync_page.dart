@@ -33,10 +33,15 @@ class SyncPage<T> {
   final String? nextCursor;
 
   /// Сервер отказался отвечать по этому окну: курсор выдан **до** смены
-  /// доступа обходчика (`resync_required`, причина `access_changed`).
+  /// доступа обходчика (`resync_required`, причина `access_changed` или
+  /// `window_changed`).
   /// Изменения в окне посчитаны по старой области — что ушло из неё, сервер
   /// удалением не пришлёт. Нужен полный проход, курсор — заново.
   final bool resyncRequired;
+
+  /// Причина `resync_required` (`access_changed` / `window_changed`,
+  /// бэкенд `188aa07`). `null` — сервер причину не указал.
+  final String? resyncReason;
 
   const SyncPage({
     required this.items,
@@ -45,6 +50,7 @@ class SyncPage<T> {
     this.cursorMode = false,
     this.nextCursor,
     this.resyncRequired = false,
+    this.resyncReason,
   });
 }
 
@@ -52,6 +58,46 @@ class SyncPage<T> {
 /// всех трёх разборов страниц (справочники, каталог ЗИП, ремонты).
 bool parseResyncRequired(dynamic decoded) =>
     decoded is Map && decoded['resync_required'] == true;
+
+/// Причина `resync_required` (`access_changed` / `window_changed`).
+String? parseResyncReason(dynamic decoded) {
+  if (decoded is! Map) return null;
+  final raw = decoded['reason'];
+  if (raw is! String) return null;
+  final trimmed = raw.trim();
+  return trimmed.isEmpty ? null : trimmed;
+}
+
+/// Разбирает заголовок `Retry-After` (целое число секунд) с безопасным
+/// потолком 1..15 секунд (M3, `409 sync_busy` в бэкенде `188aa07`).
+Duration? parseRetryAfter(Map<String, String> headers) {
+  String? raw;
+  for (final entry in headers.entries) {
+    if (entry.key.toLowerCase() == 'retry-after') {
+      raw = entry.value.trim();
+      break;
+    }
+  }
+  if (raw == null || raw.isEmpty) return null;
+  final seconds = int.tryParse(raw);
+  if (seconds == null || seconds <= 0) return null;
+  final clamped = seconds.clamp(1, 15);
+  return Duration(seconds: clamped);
+}
+
+/// Сервер временно занят синхронизацией / обновлением области (`409
+/// sync_busy`, бэкенд `188aa07`): неполный проход отбрасывается, кэш и
+/// граница не меняются, повтор с той же границы после [retryAfter].
+class SyncBusyException implements Exception {
+  final Duration? retryAfter;
+
+  const SyncBusyException({this.retryAfter});
+
+  @override
+  String toString() => retryAfter == null
+      ? 'SyncBusyException'
+      : 'SyncBusyException(retryAfter: ${retryAfter!.inSeconds}s)';
+}
 
 /// Курсор отклонён сервером (422): подпись не сошлась, устарел, другие
 /// фильтры. Окно начинают заново от сохранённой границы.
@@ -90,10 +136,19 @@ bool isSyncWindowRejected(
 /// окна значило бы на полном проходе заменить весь кэш полученной частью.
 /// Прежний кэш остаётся, пока новый проход не пройдёт целиком.
 class SyncAccessChanged implements Exception {
-  const SyncAccessChanged();
+  /// Причина сброса окна (`access_changed` / `window_changed`, бэкенд
+  /// `188aa07`). `null` — старый сервер не указал причину (считаем сменой
+  /// доступа).
+  final String? reason;
+
+  const SyncAccessChanged({this.reason});
+
+  bool get isAccessChanged => reason == null || reason == 'access_changed';
+  bool get isWindowChanged => reason == 'window_changed';
 
   @override
-  String toString() => 'SyncAccessChanged';
+  String toString() =>
+      reason == null ? 'SyncAccessChanged' : 'SyncAccessChanged($reason)';
 }
 
 /// Метод API, отдающий страницу инкрементального справочника, — им
@@ -185,6 +240,7 @@ SyncPage<T> parseSyncPage<T>(
     cursorMode: decoded.containsKey('next_cursor'),
     nextCursor: decoded['next_cursor'] as String?,
     resyncRequired: parseResyncRequired(decoded),
+    resyncReason: parseResyncReason(decoded),
   );
 }
 

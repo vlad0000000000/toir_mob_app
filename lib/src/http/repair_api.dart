@@ -16,11 +16,14 @@ class RepairsPage {
   /// [SyncPage.resyncRequired].
   final bool resyncRequired;
 
+  final String? resyncReason;
+
   const RepairsPage({
     required this.items,
     this.deletedUuids = const [],
     this.syncUntil,
     this.resyncRequired = false,
+    this.resyncReason,
   });
 }
 
@@ -127,6 +130,9 @@ extension RepairApi on API {
       },
     ).timeout(API._readTimeout);
 
+    if (response.statusCode == 409) {
+      throw SyncBusyException(retryAfter: parseRetryAfter(response.headers));
+    }
     if (response.statusCode != 200 && response.statusCode != 201) {
       // 422 на инкрементальном запросе (без фильтра статусов) означает, что
       // сервер отклонил окно `updated_since` — нужен откат на полный проход.
@@ -164,6 +170,7 @@ extension RepairApi on API {
       ],
       syncUntil: DateTime.tryParse(decoded['sync_until']?.toString() ?? ''),
       resyncRequired: parseResyncRequired(decoded),
+      resyncReason: parseResyncReason(decoded),
     );
   }
 

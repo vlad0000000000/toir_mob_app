@@ -605,6 +605,18 @@ class _RepairsListScreenState extends State<RepairsListScreen> {
                               title: FilterStrings.nothingFound,
                               hint: RepairStrings.nothingFoundHint,
                             )
+                          else if (_closedError == null &&
+                              !onlyClosed &&
+                              GlobalState.dataProvider.repairsSyncFailed)
+                            EmptyState(
+                              icon: Icons.cloud_off_rounded,
+                              title: RepairStrings.listSyncFailedTitle,
+                              hint: RepairStrings.listSyncFailedHint,
+                              action: FilledButton(
+                                onPressed: _refresh,
+                                child: const Text(SparePartStrings.retry),
+                              ),
+                            )
                           else
                             EmptyState(
                               icon: _closedError != null

@@ -194,6 +194,9 @@ class RepairStrings {
   static const String listEmptyTitle = 'Ремонтов нет';
   static const String listEmptyHint =
       'Здесь появятся ремонты, за которые вы отвечаете.';
+  static const String listSyncFailedTitle = 'Не удалось загрузить ремонты';
+  static const String listSyncFailedHint =
+      'Сервер временно занят или недоступен. Потяните вниз или нажмите «Повторить».';
   static const String listEmptyClosedHint = 'Закрытых ремонтов пока не было.';
 
   // Поиск и фильтр списка
@@ -741,6 +744,10 @@ class SparePartStrings {
   static const String catalogEmptyTitle = 'Справочник ЗИП пуст';
   static const String catalogEmptyHint =
       'Справочник ещё не загружен. Потяните вниз, чтобы синхронизировать.';
+  static const String catalogSyncFailedTitle =
+      'Не удалось загрузить справочник ЗИП';
+  static const String catalogSyncFailedHint =
+      'Сервер временно занят или недоступен. Потяните вниз или нажмите «Повторить».';
   static const String nothingFound = 'Ничего не найдено';
   static const String refineHint = 'Измените запрос или сбросьте фильтры.';
 

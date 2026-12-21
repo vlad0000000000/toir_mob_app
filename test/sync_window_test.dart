@@ -153,4 +153,119 @@ void main() {
       throwsStateError,
     );
   });
-}
+
+    test('resync_required на 1-й странице полного прохода не отдаёт пустой список, а вызывает onAccessChanged и повторяет 1 раз', () async {
+      var accessRefreshes = 0;
+      var callNum = 0;
+      final fetch = server((_, __) {
+        callNum++;
+        if (callNum == 1) {
+          return const SyncPage(
+            items: [],
+            deletedUuids: [],
+            syncUntil: null,
+            cursorMode: true,
+            resyncRequired: true,
+            resyncReason: 'access_changed',
+          );
+        }
+        return SyncPage(
+          items: ['ok-1'],
+          syncUntil: until,
+          cursorMode: true,
+        );
+      });
+
+      final window = await loadSyncWindow(
+        fetch,
+        since: since,
+        fullPass: true,
+        guard: noGuard,
+        onAccessChanged: () async => accessRefreshes++,
+      );
+      expect(accessRefreshes, 1);
+      expect(window.items, ['ok-1']);
+      expect(window.syncUntil, until);
+    });
+
+    test('повторный resync_required=true (window_changed) на полном проходе бросает исключение и не очищает кэш', () async {
+      final fetch = server((_, __) => const SyncPage(
+            items: [],
+            deletedUuids: [],
+            syncUntil: null,
+            cursorMode: true,
+            resyncRequired: true,
+            resyncReason: 'window_changed',
+          ));
+
+      await expectLater(
+        loadSyncWindow(fetch, since: since, fullPass: true, guard: noGuard),
+        throwsA(
+          isA<SyncAccessChanged>()
+              .having((e) => e.isWindowChanged, 'window_changed', isTrue),
+        ),
+      );
+      expect(calls, hasLength(2));
+    });
+
+    test('409 SyncBusyException ждёт Retry-After и повторяет с той же границей since', () async {
+      final waited = <Duration>[];
+      final seenSince = <DateTime?>[];
+      var attempt = 0;
+
+      Future<SyncPage<String>> fetch({
+        int limit = 100,
+        int offset = 0,
+        DateTime? updatedSince,
+        DateTime? syncUntil,
+        bool cursorMode = false,
+        String? cursor,
+      }) async {
+        seenSince.add(updatedSince);
+        attempt++;
+        if (attempt <= 2) {
+          throw const SyncBusyException(retryAfter: Duration(seconds: 3));
+        }
+        return SyncPage(items: ['fresh'], syncUntil: until, cursorMode: true);
+      }
+
+      final window = await loadSyncWindow(
+        fetch,
+        since: since,
+        fullPass: false,
+        guard: noGuard,
+        waitForRetry: (d) async => waited.add(d),
+      );
+      expect(window.items, ['fresh']);
+      expect(waited, [const Duration(seconds: 3), const Duration(seconds: 3)]);
+      expect(seenSince, [since, since, since]);
+    });
+
+    test('предохранитель в offset-режиме учитывает deletedUuids', () async {
+      final fetch = server((offset, _) => SyncPage(
+            items: List.filled(100, 'i'),
+            deletedUuids: List.filled(50, 'd_$offset'),
+            syncUntil: until,
+          ));
+
+      await expectLater(
+        loadSyncWindow(
+          fetch,
+          since: since,
+          fullPass: false,
+          guard: (loaded) {
+            if (loaded > 120) throw StateError('guard-deleted');
+          },
+        ),
+        throwsStateError,
+      );
+    });
+
+    test('parseRetryAfter разбирает секунды и ограничивает диапазон 1..15', () {
+      expect(parseRetryAfter({'Retry-After': '4'}), const Duration(seconds: 4));
+      expect(parseRetryAfter({'retry-after': '99'}), const Duration(seconds: 15));
+      expect(parseRetryAfter({'retry-after': '0'}), isNull);
+      expect(parseRetryAfter({'retry-after': 'invalid'}), isNull);
+      expect(parseRetryAfter({}), isNull);
+    });
+  }

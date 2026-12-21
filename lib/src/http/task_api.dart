@@ -276,6 +276,9 @@ extension TaskApi on API {
       },
     ).timeout(API._readTimeout);
 
+    if (response.statusCode == 409) {
+      throw SyncBusyException(retryAfter: parseRetryAfter(response.headers));
+    }
     // Курсор отклонён — окно начнут заново (см. [getEquipmentPage]).
     if (response.statusCode == 422 && cursor != null) {
       throw const SyncCursorRejected();
@@ -288,8 +291,10 @@ extension TaskApi on API {
       throw const SyncWindowRejected();
     }
     if (response.statusCode != 200 && response.statusCode != 201) {
-      throw Exception(
-          'Failed to load typical problems: ${response.statusCode}');
+      _throwServerError(
+        response,
+        'Failed to load typical problems: ${response.statusCode}',
+      );
     }
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     return parseSyncPage(

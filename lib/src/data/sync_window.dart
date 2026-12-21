@@ -46,19 +46,42 @@ Future<SyncWindow<T>> loadSyncWindow<T>(
   required bool fullPass,
   required void Function(int loaded) guard,
   int pageSize = 100,
+  Future<void> Function()? onAccessChanged,
+  Future<void> Function(Duration)? waitForRetry,
+  int maxBusyRetries = 2,
 }) async {
-  for (var attempt = 0;; attempt++) {
+  var restartAttempts = 0;
+  var busyAttempts = 0;
+  final waiter = waitForRetry ?? Future<void>.delayed;
+  while (true) {
     try {
-      return await _loadOnce(fetch, since, fullPass, guard, pageSize);
+      return await _loadOnce(
+        fetch,
+        since,
+        fullPass,
+        guard,
+        pageSize,
+        onAccessChanged: onAccessChanged,
+      );
     } on SyncCursorRejected {
-      if (attempt >= 1) rethrow;
-    } on SyncAccessChanged {
-      // Окно — заново, один раз. Инкрементальный проход на первой же
-      // странице получит `resync_required` и вернёт пустую границу —
-      // вызывающий перейдёт на полный; полный начнётся с нуля уже при
-      // новом доступе. Сменился доступ и во второй раз — отдаём ошибку:
-      // вызывающий ничего не запишет, следующий проход попробует снова.
-      if (attempt >= 1) rethrow;
+      if (restartAttempts >= 1) rethrow;
+      restartAttempts++;
+    } on SyncAccessChanged catch (e) {
+      // При смене доступа (`access_changed`) сначала перечитываем профиль
+      // прав, затем повторяем окно 1 раз (M3). При `window_changed` просто
+      // перезапускаем окно 1 раз. Повторный отказ пробрасываем наружу, не
+      // записывая пустой кэш!
+      if (e.isAccessChanged && onAccessChanged != null) {
+        await onAccessChanged();
+      }
+      if (restartAttempts >= 1) rethrow;
+      restartAttempts++;
+    } on SyncBusyException catch (e) {
+      // Временный 409 sync_busy: ждём `Retry-After` (по умолчанию 1 с) и
+      // повторяем с той же границей `since` (без повторного сдвига курсора).
+      if (busyAttempts >= maxBusyRetries) rethrow;
+      busyAttempts++;
+      await waiter(e.retryAfter ?? const Duration(seconds: 1));
     }
   }
 }
@@ -68,23 +91,34 @@ Future<SyncWindow<T>> _loadOnce<T>(
   DateTime since,
   bool fullPass,
   void Function(int loaded) guard,
-  int pageSize,
-) async {
+  int pageSize, {
+  Future<void> Function()? onAccessChanged,
+}) async {
   final first = await fetch(
     limit: pageSize,
     offset: 0,
     updatedSince: since,
     cursorMode: true,
   );
-  // Курсор выдан до смены доступа обходчика — окно по старой области не
-  // годится. Пустая граница и есть сигнал вызывающему перейти на полный
-  // проход (тот же, что у сервера без инкрементального режима). Раньше это
-  // срабатывало лишь потому, что в таком ответе нет `sync_until`.
-  if (first.resyncRequired && !fullPass) {
-    return (items: <T>[], deleted: <String>{}, syncUntil: null);
+  // `resync_required=true` возможен на ЛЮБОЙ странице, включая первую страницу
+  // полной загрузки (бэкенд `188aa07`: `access_changed` / `window_changed`).
+  // На инкрементальном проходе возвращаем пустую границу (вызывающий уйдёт
+  // на полный), а на полном — бросаем [SyncAccessChanged], чтобы ни в коем
+  // случае не записать пустой ответ поверх кэша!
+  if (first.resyncRequired) {
+    if (!fullPass) {
+      if ((first.resyncReason == null ||
+              first.resyncReason == 'access_changed') &&
+          onAccessChanged != null) {
+        await onAccessChanged();
+      }
+      return (items: <T>[], deleted: <String>{}, syncUntil: null);
+    }
+    throw SyncAccessChanged(reason: first.resyncReason);
   }
   final items = <T>[...first.items];
   final deleted = <String>{...first.deletedUuids};
+  guard(items.length + deleted.length);
 
   if (first.cursorMode) {
     var next = first.nextCursor;
@@ -92,7 +126,9 @@ Future<SyncWindow<T>> _loadOnce<T>(
       final page = await fetch(limit: pageSize, cursorMode: true, cursor: next);
       // Доступ сменился посреди окна — дальше страниц не будет, а принять
       // обрыв за конец окна значило бы записать его часть. См. [SyncAccessChanged].
-      if (page.resyncRequired) throw const SyncAccessChanged();
+      if (page.resyncRequired) {
+        throw SyncAccessChanged(reason: page.resyncReason);
+      }
       items.addAll(page.items);
       deleted.addAll(page.deletedUuids);
       guard(items.length + deleted.length);
@@ -112,11 +148,14 @@ Future<SyncWindow<T>> _loadOnce<T>(
         updatedSince: since,
         syncUntil: first.syncUntil,
       );
-      if (page.resyncRequired) throw const SyncAccessChanged();
+      if (page.resyncRequired) {
+        throw SyncAccessChanged(reason: page.resyncReason);
+      }
       items.addAll(page.items);
       deleted.addAll(page.deletedUuids);
+      // Предохранитель учитывает и удаления, а не только `offset` (M3).
+      guard(items.length + deleted.length);
       if (page.items.length < pageSize) break;
-      guard(offset);
     }
   }
   return (items: items, deleted: deleted, syncUntil: first.syncUntil);
