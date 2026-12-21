@@ -256,6 +256,13 @@ bool isComponentRefusalCode(String? code) =>
 /// остаётся на телефоне для разбора.
 const String inspectionMissedCode = 'inspection_missed';
 
+/// 409 при закрытии осмотра, когда сервер уже имеет результат и не может
+/// подтвердить точное совпадение с отправленной записью (бэкенд `188aa07`):
+/// другая сдача, старая запись без хеша закрытия или `usage_updates` на
+/// закрытом осмотре. Автоповторы останавливаются, локальные данные и фото
+/// сохраняются для сверки с серверным результатом.
+const String inspectionResultConflictCode = 'inspection_result_conflict';
+
 /// Машинный код отказа из тела ответа: `code` наверху (так отвечают отказы
 /// доступа) или внутри объекта `detail` (бэкенд `81f644c`:
 /// `{"detail": {"code", "message"}}`). `null` — кода нет или тело не JSON.
@@ -309,6 +316,14 @@ class ServerFailureException implements Exception {
 
   /// Тот же `Idempotency-Key` уже ушёл с другим телом — окончательный отказ.
   bool get isIdempotencyConflict => errorCode == idempotencyKeyConflictCode;
+
+  /// Конфликт закрытия осмотра (`409 inspection_result_conflict`, бэкенд `188aa07`).
+  bool get isInspectionResultConflict =>
+      errorCode == inspectionResultConflictCode;
+
+  /// Устаревшая ревизия объекта (`412` / `stale_revision`).
+  bool get isStaleRevision =>
+      statusCode == 412 || errorCode == StaleRevisionException.code;
 
   @override
   String toString() => 'Exception: $message';

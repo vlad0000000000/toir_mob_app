@@ -11,11 +11,13 @@ import '../data/data_provider.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../exceptions/app_exceptions.dart';
+import '../http/api.dart';
 import '../model/scan.dart';
 import '../model/typical_problem.dart';
 import '../repairs/repair_delete_dialog.dart';
 import '../repairs/spare_part_picker_sheet.dart';
 import '../utils/company_time.dart';
+import '../utils/offline_error.dart';
 import '../utils/photo_validation.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/app_svg_icon.dart';
@@ -23,6 +25,7 @@ import '../widgets/component_path_text.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'conflict_detail_widgets.dart';
+import 'inspection_snapshot.dart';
 import 'scan_error_messages.dart';
 
 /// Экран разрешения конфликта при отправке осмотра.
@@ -51,8 +54,16 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     with HoldsSessionSignOut<ScanConflictScreen> {
   bool _isBusy = false;
   bool _isDeleting = false;
+  bool _isRefreshingTasks = false;
   bool _dataCopied = false;
   Timer? _copiedResetTimer;
+
+  /// Серверный снимок осмотра для ручной сверки при `409
+  /// inspection_result_conflict` (бэкенд `188aa07`, M1).
+  ServerInspectionSnapshot? _serverSnapshot;
+  InspectionComparisonResult? _serverComparison;
+  bool _serverSnapshotLoading = false;
+  String? _serverSnapshotError;
 
   /// Снимок состояния конфликта на время запроса: методы повтора сразу
   /// очищают `lastError`, `lastShortages`, `componentUuid` или `usageUpdates`
@@ -109,6 +120,80 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     // бы пустой список. Не ждём — экран рисуется по данным самого осмотра, а
     // каталог понадобится только если обходчик полезет добавлять строку.
     GlobalState.dataProvider.ensureSparePartsLoaded();
+    if (_isInspectionResultConflict && (_scan.taskUuid ?? '').isNotEmpty) {
+      unawaited(_loadServerSnapshot());
+    }
+  }
+
+  Future<void> _loadServerSnapshot() async {
+    final taskUuid = (_scan.taskUuid ?? '').trim();
+    if (taskUuid.isEmpty || _serverSnapshotLoading) return;
+    setState(() {
+      _serverSnapshotLoading = true;
+      _serverSnapshotError = null;
+    });
+    try {
+      final snapshot =
+          await GlobalState.dataProvider.api.getInspectionSnapshot(taskUuid);
+      if (!mounted) return;
+      if (snapshot == null) {
+        setState(() {
+          _serverSnapshot = null;
+          _serverComparison = null;
+          _serverSnapshotLoading = false;
+          _serverSnapshotError = ScanConflictStrings.serverResultNotFound;
+        });
+        return;
+      }
+      final comparison = compareLocalAndServerInspection(
+        scan: _scan,
+        localPhotos: _photos,
+        server: snapshot,
+      );
+      setState(() {
+        _serverSnapshot = snapshot;
+        _serverComparison = comparison;
+        _serverSnapshotLoading = false;
+        _serverSnapshotError = null;
+      });
+    } on AuthExpiredException {
+      if (!mounted) return;
+      setState(() {
+        _serverSnapshotLoading = false;
+        _serverSnapshotError = ScanQueueStrings.errorAuthExpired;
+      });
+    } on AccessDeniedException {
+      if (!mounted) return;
+      setState(() {
+        _serverSnapshotLoading = false;
+        _serverSnapshotError = ScanConflictStrings.serverResultNotFound;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _serverSnapshotLoading = false;
+        _serverSnapshotError = isOfflineError(error)
+            ? ScanConflictStrings.serverResultOffline
+            : ScanConflictStrings.serverResultUnavailable;
+      });
+    }
+  }
+
+  Future<void> _refreshTasks() async {
+    if (_isBusy || _isRefreshingTasks) return;
+    setState(() => _isRefreshingTasks = true);
+    try {
+      final dp = GlobalState.dataProvider;
+      final pprLoaded = await dp.syncPpr();
+      await dp.syncTasks(pprLoaded: pprLoaded);
+      if (!mounted) return;
+      _showSnack(ScanConflictStrings.tasksRefreshed);
+    } catch (_) {
+      if (!mounted) return;
+      _showSnack(ScanQueueStrings.errorNoConnection, isError: true);
+    } finally {
+      if (mounted) setState(() => _isRefreshingTasks = false);
+    }
   }
 
   @override
@@ -173,6 +258,14 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// Конфликт `Idempotency-Key` с другими данными. Окончательно.
   bool get _isKeyConflict => isKeyConflictReason(_effectiveError);
 
+  /// Конфликт результата закрытия (`409 inspection_result_conflict`, M1):
+  /// автоповторы остановлены, нужна сверка с сервером.
+  bool get _isInspectionResultConflict =>
+      isInspectionResultConflictReason(_effectiveError);
+
+  /// Устаревшая версия задачи (`412 stale_revision`, M1).
+  bool get _isStaleRevision => isStaleRevisionScanReason(_effectiveError);
+
   /// Фотография превышает серверный лимит 10 МБ (`File exceeds 10 MB`).
   bool get _isPhotoTooLarge => isPhotoTooLargeReason(_effectiveError);
 
@@ -213,6 +306,8 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _isMissed ||
       _isReworkOutdated ||
       _isKeyConflict ||
+      _isInspectionResultConflict ||
+      _isStaleRevision ||
       _isComponentRefusedFinal ||
       (_isPhotoRefused && !_canResendWithoutFiles) ||
       (_isMissingFault && !_canResendWithoutFault);
@@ -756,7 +851,21 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                                       ? ScanConflictStrings.reworkOutdatedHint
                                       : _isKeyConflict
                                           ? ScanConflictStrings.keyConflictHint
-                                          : _isComponentRefused
+                                          : _isInspectionResultConflict
+                                              ? (_serverComparison?.isExactMatch == true
+                                                  ? ScanConflictStrings
+                                                      .resultConflictMatchHint
+                                                  : _serverComparison
+                                                              ?.hasKnownDifference ==
+                                                          true
+                                                      ? ScanConflictStrings
+                                                          .resultConflictDiffHint
+                                                      : ScanConflictStrings
+                                                          .resultConflictHint)
+                                              : _isStaleRevision
+                                                  ? ScanConflictStrings
+                                                      .staleRevisionHint
+                                                  : _isComponentRefused
                                               ? InspectionComponentStrings
                                                   .refusedHint
                                               : _isComponentRefusedFinal
@@ -1053,20 +1162,28 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     if (_isBusy) return;
     // Тот же диалог, что у черновика ремонта: значок в красном квадрате,
     // заголовок, что пропадёт, плашка с необратимостью и две кнопки.
+    final isExactServerMatch =
+        _isInspectionResultConflict && _serverComparison?.isExactMatch == true;
     final confirmed = await confirmRepairDelete(
       context,
-      title: ScanConflictStrings.deleteTitle,
+      title: isExactServerMatch
+          ? ScanConflictStrings.deleteLocalCopyTitle
+          : ScanConflictStrings.deleteTitle,
       // Задача у другого исполнителя — «снова станет активной» было бы
       // неправдой.
-      body: _isClosedByOther
-          ? ScanConflictStrings.deleteClosedBody
-          : _isTakenByOther || _isTakenOrClosedLegacy
-              ? ScanConflictStrings.deleteTakenBody
-              : _isWithdrawn
-                  ? ScanConflictStrings.deleteWithdrawnBody
-                  : _isMissed
-                      ? ScanConflictStrings.deleteMissedBody
-                      : ScanConflictStrings.deleteBody,
+      body: isExactServerMatch
+          ? ScanConflictStrings.resultConflictDeleteMatchBody
+          : _isInspectionResultConflict
+              ? ScanConflictStrings.resultConflictDeleteDiffBody
+              : _isClosedByOther
+                  ? ScanConflictStrings.deleteClosedBody
+                  : _isTakenByOther || _isTakenOrClosedLegacy
+                      ? ScanConflictStrings.deleteTakenBody
+                      : _isWithdrawn
+                          ? ScanConflictStrings.deleteWithdrawnBody
+                          : _isMissed
+                              ? ScanConflictStrings.deleteMissedBody
+                              : ScanConflictStrings.deleteBody,
       note: RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !mounted) return;
@@ -1416,6 +1533,14 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
             ),
           ],
 
+          if (_isInspectionResultConflict &&
+              (_scan.taskUuid ?? '').isNotEmpty) ...[
+            const SizedBox(height: 20),
+            const _Label(ScanConflictStrings.serverResultLabel),
+            const SizedBox(height: AppConstants.spacingSM),
+            _buildServerComparisonCard(cs),
+          ],
+
           const SizedBox(height: 20),
           const _Label(ScanConflictStrings.dataLabel),
           const SizedBox(height: AppConstants.spacingSM),
@@ -1688,6 +1813,30 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                   ),
                 ),
                 const SizedBox(height: AppConstants.spacingSM),
+              ] else if (_isStaleRevision) ...[
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
+                  child: ElevatedButton.icon(
+                    onPressed:
+                        _isBusy || _isRefreshingTasks ? null : _refreshTasks,
+                    icon: _isRefreshingTasks
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh_rounded),
+                    label: Text(
+                      _isRefreshingTasks
+                          ? ScanConflictStrings.refreshingTasks
+                          : ScanConflictStrings.refreshTasks,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
               ] else if (!_isFinal) ...[
                 ConstrainedBox(
                   constraints: const BoxConstraints(
@@ -1744,12 +1893,288 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.delete_outline_rounded, size: 20),
-                  label: const Text(ScanConflictStrings.delete),
+                  label: Text(
+                    _isInspectionResultConflict &&
+                            _serverComparison?.isExactMatch == true
+                        ? ScanConflictStrings.deleteLocalCopy
+                        : ScanConflictStrings.delete,
+                  ),
                 ),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  String _formatServerStatus(String status) {
+    switch (status.toLowerCase()) {
+      case 'closed':
+        return 'Закрыт';
+      case 'open':
+        return 'Открыт';
+      case 'scheduled':
+        return 'Запланирован';
+      case 'missed':
+        return 'Пропущен';
+      default:
+        return status.isEmpty ? '—' : status;
+    }
+  }
+
+  String _formatServerDate(DateTime dt) {
+    final local = CompanyTime.of(dt);
+    return '${_two(local.day)}.${_two(local.month)}.${local.year} '
+        '${_two(local.hour)}:${_two(local.minute)}';
+  }
+
+  Widget _buildServerComparisonCard(ColorScheme cs) {
+    final snapshot = _serverSnapshot;
+    final comparison = _serverComparison;
+    return Material(
+      color: cs.surfaceContainerLowest,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppConstants.radiusLG),
+        side: BorderSide(color: cs.outlineVariant, width: 1),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_serverSnapshotLoading) ...[
+            const LinearProgressIndicator(minHeight: 2),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                ScanConflictStrings.serverResultLoading,
+                style: TextStyle(
+                  fontSize: 14,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ] else if (snapshot == null) ...[
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    _serverSnapshotError ??
+                        ScanConflictStrings.serverResultUnavailable,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.4,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: _loadServerSnapshot,
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const Text(ScanConflictStrings.refreshServerResult),
+                  ),
+                ],
+              ),
+            ),
+          ] else ...[
+            if (comparison != null) _buildComparisonBanner(cs, comparison),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if ((snapshot.inspectorName ?? '').isNotEmpty) ...[
+                    _DataFieldRow(
+                      label: ScanConflictStrings.serverInspectorLabel,
+                      child: Text(
+                        snapshot.inspectorName!,
+                        style: TextStyle(
+                          fontSize: 14,
+                          height: 1.42,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    Divider(
+                      height: 1,
+                      thickness: 1,
+                      color: cs.surfaceContainer,
+                    ),
+                  ],
+                  _DataFieldRow(
+                    label: ScanConflictStrings.serverStatusLabel,
+                    child: Text(
+                      snapshot.closedAt != null
+                          ? '${_formatServerStatus(snapshot.resultStatus)} · '
+                              '${_formatServerDate(snapshot.closedAt!)}'
+                          : _formatServerStatus(snapshot.resultStatus),
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 1.42,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: cs.surfaceContainer,
+                  ),
+                  _DataFieldRow(
+                    label: ScanConflictStrings.commentLabel,
+                    child: Text(
+                      (snapshot.comment ?? '').trim().isEmpty
+                          ? ScanConflictStrings.noComment
+                          : snapshot.comment!.trim(),
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 1.42,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: cs.surfaceContainer,
+                  ),
+                  _DataFieldRow(
+                    label: ScanConflictStrings.photosLabel,
+                    child: Text(
+                      ScanConflictStrings.photosCount(snapshot.photos.length),
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 1.42,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: cs.surfaceContainer,
+                  ),
+                  _DataFieldRow(
+                    label: ScanConflictStrings.consumptionLabel,
+                    child: snapshot.consumptions.isEmpty
+                        ? Text(
+                            ScanConflictStrings.noConsumption,
+                            style: TextStyle(
+                              fontSize: 14,
+                              height: 1.42,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              for (var i = 0;
+                                  i < snapshot.consumptions.length;
+                                  i++) ...[
+                                if (i > 0) const SizedBox(height: 8),
+                                _ReadOnlyZipCard(
+                                  name: snapshot.consumptions[i].sparePartName,
+                                  quantityLabel: _withUnit(
+                                    snapshot.consumptions[i].quantity,
+                                    snapshot.consumptions[i].unitName,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildComparisonBanner(
+    ColorScheme cs,
+    InspectionComparisonResult comparison,
+  ) {
+    final Color bg;
+    final Color fg;
+    final IconData icon;
+    final String title;
+    final notes = <String>[];
+
+    if (comparison.isExactMatch) {
+      bg = cs.primaryContainer;
+      fg = cs.onPrimaryContainer;
+      icon = Icons.check_circle_outline_rounded;
+      title = ScanConflictStrings.compareMatchBadge;
+    } else if (comparison.hasKnownDifference) {
+      bg = cs.warning.withValues(alpha: 0.14);
+      fg = cs.warning;
+      icon = Icons.compare_arrows_rounded;
+      title = ScanConflictStrings.compareDiffBadge;
+      if (!comparison.commentMatches) {
+        notes.add(ScanConflictStrings.compareDiffComment);
+      }
+      if (!comparison.consumptionMatches) {
+        notes.add(ScanConflictStrings.compareDiffConsumption);
+      }
+      if (comparison.photosMatches == false) {
+        notes.add(ScanConflictStrings.compareDiffPhotos);
+      } else if (comparison.photosMatches == null) {
+        notes.add(ScanConflictStrings.comparePhotosManualNote);
+      }
+    } else {
+      bg = cs.surfaceContainerLow;
+      fg = cs.onSurface;
+      icon = Icons.help_outline_rounded;
+      title = ScanConflictStrings.compareManualBadge;
+      if (comparison.photosMatches == null) {
+        notes.add(ScanConflictStrings.comparePhotosManualNote);
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: bg,
+        border: Border(
+          bottom: BorderSide(color: cs.outlineVariant, width: 1),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 18, color: fg),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: fg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (notes.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            for (final note in notes)
+              Text(
+                '• $note',
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.35,
+                  color: fg,
+                ),
+              ),
+          ],
+        ],
       ),
     );
   }

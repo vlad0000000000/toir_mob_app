@@ -138,12 +138,56 @@ extension ScanApi on API {
 
     try {
       final data = jsonDecode(responseBody);
-      return data is Map<String, dynamic> && data.containsKey('uuid');
+      if (data is! Map<String, dynamic>) return false;
+      final returnedUuid = data['uuid'];
+      if (returnedUuid is! String || returnedUuid.trim().isEmpty) {
+        return false;
+      }
+      // При закрытии конкретной задачи (PATCH) сверяем идентификатор ответа:
+      // подтверждаем завершение только этой операции (M1).
+      if (method == 'PATCH' &&
+          returnedUuid.trim() != (scan.taskUuid ?? '').trim()) {
+        return false;
+      }
+      return true;
     } catch (_) {
       // Успешный код, но тело не разобралось — считаем неудачей, осмотр
       // останется в очереди и уйдёт следующим проходом.
       return false;
     }
+  }
+
+  /// Загружает серверный снимок осмотра (`GET /v1/company/fault_inspections/{uuid}`)
+  /// для ручной сверки при `409 inspection_result_conflict`.
+  ///
+  /// Возвращает `null`, если осмотр не найден (`404`). Ошибки доступа (`403`),
+  /// сессии (`401`) и сети пробрасываются типизированными исключениями.
+  Future<ServerInspectionSnapshot?> getInspectionSnapshot(String uuid) async {
+    _guardOffline();
+    if (API.jwtToken == null) {
+      throw Exception('Not authenticated');
+    }
+    final response = await _client.get(
+      Uri.parse('${API.baseUrl}/v1/company/fault_inspections/$uuid'),
+      headers: {
+        'Authorization': 'Bearer ${API.jwtToken}',
+        'accept': 'application/json',
+      },
+    ).timeout(API._readTimeout);
+
+    if (response.statusCode == 404) return null;
+    if (response.statusCode != 200) {
+      _throwServerError(
+        response,
+        'Не удалось загрузить результат осмотра: ${response.statusCode}',
+      );
+    }
+    const utf8Decoder = Utf8Decoder(allowMalformed: true);
+    final decoded = jsonDecode(utf8Decoder.convert(response.bodyBytes));
+    if (decoded is! Map<String, dynamic>) {
+      throw Exception('Не удалось разобрать результат осмотра');
+    }
+    return ServerInspectionSnapshot.fromJson(decoded);
   }
 
   /// Разбирает тело отказа по нехватке ЗИП. `null` — отказ по другой причине.

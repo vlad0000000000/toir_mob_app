@@ -33,6 +33,7 @@ import '../../src/model/user.dart';
 import '../../src/model/equipment_state.dart';
 import '../../src/model/periodic_task_request.dart';
 import '../exceptions/app_exceptions.dart';
+import '../qr/inspection_snapshot.dart';
 import '../repairs/repair_edit_base.dart';
 import '../utils/offline_error.dart';
 import '../utils/photo_validation.dart';

@@ -35,6 +35,16 @@ String scanErrorMessage(Object error) {
   if (error is ServerFailureException && error.isIdempotencyConflict) {
     return ScanQueueStrings.errorKeyConflict;
   }
+  // Конфликт закрытия осмотра (409 `inspection_result_conflict`, бэкенд
+  // `188aa07`): проверяем строго по коду до текстовых проверок.
+  if (error is ServerFailureException && error.isInspectionResultConflict) {
+    return ScanQueueStrings.errorInspectionResultConflict;
+  }
+  // Устаревшая версия задачи (412 `stale_revision`): сохраняем ввод и даём
+  // обновить данные.
+  if (error is ServerFailureException && error.isStaleRevision) {
+    return ScanQueueStrings.errorStaleRevision;
+  }
   // Отказ по компоненту (бэкенд `c5d685d`) — по коду, своими словами: по
   // этой строке экран разбора узнаёт его и предлагает отправить без
   // компонента ([isComponentRefusalReason]).
@@ -126,6 +136,21 @@ bool isKeyConflictReason(String? stored) {
   final translated = scanStoredReason(stored);
   return translated == ScanQueueStrings.errorKeyConflict ||
       translated == _legacyKeyConflict;
+}
+
+/// Сохранённая причина — конфликт результата закрытия осмотра
+/// (`409 inspection_result_conflict`, бэкенд `188aa07`). Автоповторы
+/// остановлены, нужна сверка с серверным результатом.
+bool isInspectionResultConflictReason(String? stored) {
+  if (stored == null) return false;
+  return scanStoredReason(stored) ==
+      ScanQueueStrings.errorInspectionResultConflict;
+}
+
+/// Сохранённая причина — устаревшая версия задачи (`412 stale_revision`).
+bool isStaleRevisionScanReason(String? stored) {
+  if (stored == null) return false;
+  return scanStoredReason(stored) == ScanQueueStrings.errorStaleRevision;
 }
 
 /// Сохранённая причина — фотография превышает 10 МБ (`File exceeds 10 MB` /
@@ -265,6 +290,12 @@ bool isRetryableScanError(Object error) {
   // Нехватка ЗИП сама не рассосётся: пока склад не пополнят, ответ будет тот
   // же. Решение принимает обходчик на экране разрешения конфликта.
   if (error is InsufficientStockException) return false;
+  // Конфликт результата закрытия (409 `inspection_result_conflict`) и
+  // устаревшая версия (412) требуют сверки человеком — автоповторы запрещены.
+  if (error is ServerFailureException &&
+      (error.isInspectionResultConflict || error.isStaleRevision)) {
+    return false;
+  }
   // 409 по ключу события, который сервер ещё обрабатывает: параллельный
   // запрос с тем же ключом пока не завершился. Это не отказ — сервер прямо
   // просит повторить; пометить осмотр отклонённым значило бы бросить его.
@@ -337,6 +368,12 @@ bool isScanDeletedOnServer(Object error) =>
     error.toString().contains(_keyResultDeleted);
 
 bool isScanAlreadyDelivered(Object error) {
+  // 409 `inspection_result_conflict` — сервер НЕ подтвердил совпадение
+  // закрытого результата (бэкенд `188aa07`), даже если в тексте упоминается
+  // закрытый осмотр. Проверять строго по коду до текстовых эвристик.
+  if (error is ServerFailureException && error.isInspectionResultConflict) {
+    return false;
+  }
   final text = error.toString();
   return text.contains(_inspectionAlreadyClosed) ||
       text.contains(_keyResultDeleted) ||

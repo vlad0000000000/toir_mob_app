@@ -960,6 +960,15 @@ class ScanQueueStrings {
       'Эта запись уже отправлялась с другими данными. Удалите её и внесите '
       'заново.';
 
+  /// Конфликт закрытия осмотра (409 `inspection_result_conflict`, бэкенд
+  /// `188aa07`): автоповторы остановлены, данные и фото сохранены для сверки.
+  static const String errorInspectionResultConflict =
+      'Нужна сверка. Ваши данные и фотографии сохранены';
+
+  /// Устаревшая версия задачи (412 `stale_revision`).
+  static const String errorStaleRevision =
+      'Задача изменилась на сервере — обновите данные и проверьте результат';
+
   /// Фотография в осмотре превышает серверный лимит 10 МБ (413).
   static const String errorPhotoTooLarge =
       'Фото больше 10 МБ — переснимите его.';
@@ -1153,6 +1162,57 @@ class ScanConflictStrings {
   static const String keyConflictHint =
       'Этот осмотр уже отправлялся на сервер с другими данными. Скопируйте '
       'важное, удалите запись и при необходимости внесите осмотр заново.';
+  static const String resultConflictHint =
+      'На сервере уже есть результат по этой задаче, и автоматически '
+      'подтвердить совпадение не удалось. Сверьте ваши данные с принятым '
+      'результатом ниже.';
+  static const String resultConflictMatchHint =
+      'Принятый на сервере результат совпадает с вашей записью. Можно '
+      'подтвердить удаление локальной копии.';
+  static const String resultConflictDiffHint =
+      'Ваш результат отличается от принятого на сервере. Запись и фотографии '
+      'сохранены на телефоне для разбора.';
+  static const String staleRevisionHint =
+      'Задача изменилась на сервере с момента открытия. Обновите данные, '
+      'проверьте актуальное состояние задачи и при необходимости выполните '
+      'её заново.';
+  static const String serverResultLabel = 'РЕЗУЛЬТАТ НА СЕРВЕРЕ';
+  static const String serverResultLoading = 'Загружаем результат с сервера…';
+  static const String serverResultOffline =
+      'Для загрузки результата с сервера нужна связь. Ваши данные и '
+      'фотографии сохранены на телефоне.';
+  static const String serverResultUnavailable =
+      'Не удалось загрузить результат с сервера. Ваши данные и фотографии '
+      'сохранены на телефоне.';
+  static const String serverResultNotFound =
+      'Задача не найдена на сервере или недоступна по текущим правам. Ваши '
+      'данные и фотографии сохранены на телефоне.';
+  static const String serverInspectorLabel = 'Исполнитель';
+  static const String serverClosedAtLabel = 'Закрыт';
+  static const String serverStatusLabel = 'Статус';
+  static const String compareMatchBadge = 'Совпадает с сервером';
+  static const String compareDiffBadge = 'Есть отличия от сервера';
+  static const String compareManualBadge = 'Нужна ручная сверка';
+  static const String compareDiffComment = 'Комментарий отличается';
+  static const String compareDiffConsumption = 'Расход ЗИП отличается';
+  static const String compareDiffPhotos = 'Фотографии отличаются';
+  static const String comparePhotosManualNote =
+      'Сервер не передал контрольную сумму фото — сверьте снимки вручную';
+  static const String deleteLocalCopy = 'Удалить локальную копию';
+  static const String deleteLocalCopyTitle = 'Удалить локальную копию?';
+  static const String resultConflictDeleteMatchBody =
+      'Ваши данные совпадают с результатом на сервере. Локальная копия будет '
+      'удалена с телефона.';
+  static const String resultConflictDeleteDiffBody =
+      'Ваш результат отличается от принятого на сервере и будет удалён с '
+      'телефона безвозвратно. Принятый на сервере результат не изменится.';
+  static const String refreshServerResult = 'Повторить загрузку';
+  static const String refreshTasks = 'Обновить данные';
+  static const String refreshingTasks = 'Обновление…';
+  static const String tasksRefreshed = 'Данные обновлены';
+  static const String noPhotos = 'Нет фото';
+  static String photosCount(int count) =>
+      count <= 0 ? noPhotos : '$count шт.';
   static const String componentRefusedFinalHint =
       'Компонент недоступен, и отправить осмотр без него сервер также не '
       'принял. Скопируйте важное для руководителя и удалите осмотр.';

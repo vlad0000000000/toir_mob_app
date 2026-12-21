@@ -440,6 +440,7 @@ extension TaskApi on API {
     throw ServerFailureException(
       response.statusCode,
       _detailFromBody(body, 'Не удалось загрузить фото заявки'),
+      errorCode: serverErrorCode(body),
     );
   }
 }
