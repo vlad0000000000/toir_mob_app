@@ -31,6 +31,7 @@ Future<void> _scrollTo(
   required Type screen,
   double delta = 250,
 }) async {
+  await E2EAppHarness.dismissSnackBars(tester);
   final scrollable = find
       .descendant(
         of: find.byType(screen),

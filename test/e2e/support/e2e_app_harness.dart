@@ -159,9 +159,12 @@ APP_VERSION_NAME=1.0.0
     );
     expect(harness, isNotNull);
     addTearDown(harness!.dispose);
+    final prevHitTestFatal = WidgetController.hitTestWarningShouldBeFatal;
+    WidgetController.hitTestWarningShouldBeFatal = true;
     try {
       await body(harness);
     } finally {
+      WidgetController.hitTestWarningShouldBeFatal = prevHitTestFatal;
       await harness.finish(tester);
       await tester.runAsync(harness.dispose);
     }
@@ -567,6 +570,28 @@ APP_VERSION_NAME=1.0.0
       await tester.pump(step);
     }
     expect(predicate(), isTrue, reason: reason);
+  }
+
+  /// Мгновенно убирает все активные и ожидающие `SnackBar` со всех
+  /// [ScaffoldMessenger] в дереве, чтобы плавающие тосты (4 с в `FakeAsync`)
+  /// не перекрывали нижние элементы списков при последующем `tester.tap(...)`
+  /// при разной скорости I/O на CI и локальной машине.
+  static Future<void> dismissSnackBars(WidgetTester tester) async {
+    for (var attempt = 0; attempt < 5; attempt++) {
+      final messengers = tester
+          .stateList<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
+          .toList();
+      if (messengers.isEmpty) return;
+      for (final messenger in messengers) {
+        messenger.clearSnackBars();
+        messenger.removeCurrentSnackBar();
+      }
+      await tester.pump();
+      if (find.byType(SnackBar).evaluate().isEmpty) {
+        return;
+      }
+      await tester.pump(const Duration(milliseconds: 50));
+    }
   }
 
   /// Детерминированное ожидание исчезновения [finder].

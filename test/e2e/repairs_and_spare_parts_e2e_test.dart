@@ -27,6 +27,7 @@ Future<void> _scrollTo(
   required Type screen,
   double delta = 250,
 }) async {
+  await E2EAppHarness.dismissSnackBars(tester);
   final scrollable = find
       .descendant(
         of: find.byType(screen),
@@ -43,7 +44,7 @@ Future<void> _scrollTo(
       maxScrolls: 15,
     );
   }
-  await tester.ensureVisible(target);
+  await tester.ensureVisible(target.first);
   await tester.pump(const Duration(milliseconds: 50));
 }
 
@@ -430,6 +431,14 @@ void main() {
 
             // 5. Нажимаем «Сохранить» -> проверяем PATCH с If-Match (сильный ETag).
             await tester.tap(find.text(RepairCardStrings.save));
+            await harness.waitForCondition(
+              tester,
+              () => harness.backend
+                  .requestsFor('/v1/repairs/$createdUuid', method: 'PATCH')
+                  .isNotEmpty,
+              reason:
+                  'Сохранение ремонта должно отправить PATCH /v1/repairs/{uuid}',
+            );
             await harness.waitForNetworkIdle(tester);
             await harness.pumpFrames(tester, count: 4);
 
@@ -486,6 +495,7 @@ void main() {
             );
 
             // 7. Отправляем ремонт «На рассмотрение» и подтверждаем в диалоге.
+            await E2EAppHarness.dismissSnackBars(tester);
             await tester.tap(find.text(RepairCardStrings.submit));
             await harness.waitUntilFound(tester, find.byType(Dialog));
             await tester.tap(
@@ -495,7 +505,18 @@ void main() {
               ),
             );
             await harness.waitUntilGone(tester, find.byType(Dialog));
+            await harness.waitForCondition(
+              tester,
+              () =>
+                  harness.backend
+                      .requestsFor('/v1/repairs/$createdUuid', method: 'PATCH')
+                      .length >=
+                  2,
+              reason:
+                  'Отправка ремонта на рассмотрение должна выполнить второй PATCH',
+            );
             await harness.waitForNetworkIdle(tester);
+            await E2EAppHarness.dismissSnackBars(tester);
 
             // Баннер режима проверки находится в верхней части ListView.
             await _scrollTo(
