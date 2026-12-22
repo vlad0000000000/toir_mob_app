@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:qr_scan_industry/src/design/app_theme.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/repairs/create_repair_screen.dart';
 import 'package:qr_scan_industry/src/repairs/repair_detail_screen.dart';
@@ -14,6 +15,7 @@ import 'package:qr_scan_industry/src/qr/qa_actions.dart';
 import 'package:qr_scan_industry/src/spare_parts/spare_part_detail_screen.dart';
 import 'package:qr_scan_industry/src/spare_parts/spare_parts_screen.dart';
 import 'package:qr_scan_industry/src/widgets/filter_controls.dart';
+import 'package:qr_scan_industry/src/widgets/spare_part_row.dart';
 import 'package:qr_scan_industry/strings.dart';
 
 import 'support/e2e_app_harness.dart';
@@ -138,8 +140,10 @@ void main() {
             await harness.waitUntilFound(tester, find.byType(QRActions));
             await harness.waitForNetworkIdle(tester);
 
-            // На главной есть плитка «Ремонты» с бейджем активных ремонтов.
+            // На главной есть плитка «Ремонты» с бейджем активных ремонтов (open + scheduled = 2).
             expect(find.text('Ремонты'), findsOneWidget);
+            expect(harness.dataProvider.activeRepairsCount.value, 2);
+            expect(find.text('2'), findsWidgets);
             await tester.tap(find.text('Ремонты'));
             await harness.waitUntilFound(
               tester,
@@ -833,6 +837,14 @@ void main() {
                 stockNorm: 20,
               ),
               FakeSampoBackend.sparePartJson(
+                uuid: 'sp-below-norm',
+                name: 'Вал промежуточный ВП-10',
+                supplierCode: 'ART-WARN',
+                quantity: 10,
+                minimumStock: 5,
+                stockNorm: 20,
+              ),
+              FakeSampoBackend.sparePartJson(
                 uuid: 'sp-ok',
                 name: 'Втулка бронзовая ВБ-40',
                 supplierCode: 'ART-OK',
@@ -840,7 +852,7 @@ void main() {
                 minimumStock: 5,
                 stockNorm: 20,
               ),
-              for (var i = 4; i <= 125; i++)
+              for (var i = 5; i <= 125; i++)
                 FakeSampoBackend.sparePartJson(
                   uuid: 'sp-item-$i',
                   name: 'Деталь складская №$i',
@@ -893,6 +905,33 @@ void main() {
               tester,
               find.text('Адаптер нулевой А-0'),
             );
+            // Проверяем цветовые индикаторы всех 4 уровней остатка в строках SparePartRow.
+            final cs = Theme.of(
+              tester.element(find.byType(SparePartsScreen)),
+            ).colorScheme;
+            Color? stockColorFor(String name) {
+              final row = find.ancestor(
+                of: find.text(name),
+                matching: find.byType(SparePartRow),
+              );
+              final richText = tester.widget<Text>(
+                find.descendant(
+                  of: row,
+                  matching: find.byWidgetPredicate(
+                    (w) => w is Text && w.textSpan != null,
+                  ),
+                ),
+              );
+              final rootSpan = richText.textSpan! as TextSpan;
+              final stockSpan = rootSpan.children!.last as TextSpan;
+              return stockSpan.style?.color;
+            }
+
+            expect(stockColorFor('Адаптер нулевой А-0'), cs.error);
+            expect(stockColorFor('Болт критический М12'), cs.error);
+            expect(stockColorFor('Вал промежуточный ВП-10'), cs.warning);
+            expect(stockColorFor('Втулка бронзовая ВБ-40'), isNull);
+
             // Курсорная пагинация выкачала все 125 позиций за 2 страницы (100 + 25).
             expect(harness.dataProvider.spareParts.length, 125);
             final sparePartGets = harness.backend.requestsFor(

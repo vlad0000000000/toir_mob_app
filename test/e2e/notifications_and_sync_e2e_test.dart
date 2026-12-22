@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/settings.dart';
+import 'package:qr_scan_industry/src/data/mobile_installation.dart';
 import 'package:qr_scan_industry/src/model/access_profile.dart';
 import 'package:qr_scan_industry/src/model/notification.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
@@ -659,6 +660,101 @@ void main() {
 
           await tester.tap(find.byType(BackButton));
           await harness.waitUntilFound(tester, find.byType(QRActions));
+          expect(find.text('Нет новых'), findsOneWidget);
+        },
+      );
+    },
+  );
+
+  testWidgets(
+    'Объявления (офлайн): удаление в офлайне сохраняется в _pendingDelete, переживает холодный рестарт и досылает DELETE онлайн',
+    (tester) async {
+      await E2EAppHarness.run(
+        tester,
+        configureBackend: (backend) {
+          backend.announcements = [
+            FakeSampoBackend.announcementJson(
+              uuid: 'ann-offline-del-1',
+              title: 'Офлайн-объявление к удалению',
+              body: 'Сообщение для проверки отложенного удаления.',
+              importance: 'important',
+              kind: 'custom',
+            ),
+          ];
+        },
+        (harness) async {
+          await harness.signInDirectly(tester);
+          await harness.pumpApp(tester);
+          await harness.waitUntilFound(tester, find.text('1 новых'));
+
+          await tester.tap(find.text('Уведомления'));
+          await harness.waitUntilFound(tester, find.byType(NotificationsScreen));
+          await harness.waitUntilFound(
+            tester,
+            find.text('Офлайн-объявление к удалению'),
+          );
+          await harness.waitForNetworkIdle(tester);
+
+          // Уходим в офлайн и удаляем объявление из карточки.
+          harness.goOffline();
+          await tester.tap(find.text('Офлайн-объявление к удалению'));
+          await tester.pump(const Duration(milliseconds: 400));
+          final deleteBtn = find.text(AnnouncementStrings.delete);
+          await harness.waitUntilFound(tester, deleteBtn);
+          await tester.ensureVisible(deleteBtn);
+          await tester.pump(const Duration(milliseconds: 200));
+          await tester.tap(deleteBtn);
+          await tester.pump(const Duration(milliseconds: 400));
+
+          // Карточка скрылась сразу, DELETE ещё не уходил, очередь сохранилась на диске.
+          await harness.waitUntilGone(
+            tester,
+            find.text('Офлайн-объявление к удалению'),
+          );
+          expect(
+            harness.backend.requestsFor(
+              '/v1/system/announcements/ann-offline-del-1',
+              method: 'DELETE',
+            ),
+            isEmpty,
+          );
+          final companyScope = '${harness.dataProvider.company?.id ?? ''}';
+          final delKey = announcementDeletesKey(
+            GlobalState.authUser!.uuid,
+            harness.backend.baseUrl,
+            companyScope: companyScope,
+          );
+          await harness.waitForCondition(
+            tester,
+            () => (harness.dataProvider.stringBox.get(delKey) ?? '')
+                .contains('ann-offline-del-1'),
+            reason:
+                'Офлайн-удаление объявления должно сохраниться в stringBox ($delKey)',
+          );
+
+          // Возвращаем связь и выполняем холодный перезапуск.
+          harness.goOnline();
+          await harness.reopenColdStart(tester);
+          await harness.waitUntilFound(tester, find.byType(QRActions));
+
+          // При старте очередь _pendingDelete поднимается с диска и досылает DELETE.
+          await harness.waitForCondition(
+            tester,
+            () => harness.backend
+                .requestsFor(
+                  '/v1/system/announcements/ann-offline-del-1',
+                  method: 'DELETE',
+                )
+                .isNotEmpty,
+            reason:
+                'После холодного старта и возврата связи ожидался DELETE объявления',
+          );
+          await harness.waitForCondition(
+            tester,
+            () => harness.dataProvider.stringBox.get(delKey) == null,
+            reason: 'После подтверждения 204 очередь удалений должна очиститься',
+          );
+          expect(harness.backend.announcements, isEmpty);
           expect(find.text('Нет новых'), findsOneWidget);
         },
       );

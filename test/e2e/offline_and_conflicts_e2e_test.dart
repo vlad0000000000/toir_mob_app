@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
@@ -201,12 +202,9 @@ void main() {
             expect(dpAfter.periodicTaskBox.length, 1);
             expect(dpAfter.pendingRepairs.length, 1);
 
-            // Возвращаем связь -> синхронизация досылает все 4 очереди без дублей.
+            // Возвращаем связь -> единый оркестратор syncDataAndScans() досылает все 4 очереди без дублей.
             harness.goOnline();
-            await harness.awaitAsync(tester, dpAfter.syncUsageScans());
-            await harness.awaitAsync(tester, dpAfter.syncScans());
-            await harness.awaitAsync(tester, dpAfter.syncPeriodicTasks());
-            await harness.awaitAsync(tester, dpAfter.syncPendingRepairsFresh());
+            await harness.awaitAsync(tester, dpAfter.syncDataAndScans());
             await harness.waitForNetworkIdle(tester);
 
             expect(
@@ -373,9 +371,42 @@ void main() {
             );
             await tester.pump(const Duration(milliseconds: 400));
 
-            // Нажимаем «Уменьшить до остатка» -> «Отправить исправленное».
+            // Проверяем симметричность выравнивания кнопок «Добавить позицию» и «Уменьшить до остатка».
+            final addPosText = find.text(RepairCardStrings.addPosition);
             final reduceBtn = find.text(ScanConflictStrings.reduceToAvailable);
             await _scrollTo(tester, reduceBtn, screen: ScanConflictScreen);
+            expect(addPosText, findsOneWidget);
+            expect(reduceBtn, findsOneWidget);
+            expect(
+              tester.getTopLeft(addPosText).dx,
+              closeTo(tester.getTopLeft(reduceBtn).dx, 0.5),
+              reason:
+                  'Подписи «Добавить позицию» и «Уменьшить до остатка» должны начинаться на одной вертикальной линии',
+            );
+            final addPosBtn = find.ancestor(
+              of: addPosText,
+              matching: find.byType(InkWell),
+            ).first;
+            final reduceActionBtn = find.ancestor(
+              of: reduceBtn,
+              matching: find.byType(InkWell),
+            ).first;
+            final addPosIcon = find.descendant(
+              of: addPosBtn,
+              matching: find.byIcon(Icons.add_rounded),
+            );
+            final reduceIcon = find.descendant(
+              of: reduceActionBtn,
+              matching: find.byType(SvgPicture),
+            );
+            expect(
+              tester.getCenter(addPosIcon).dx,
+              closeTo(tester.getCenter(reduceIcon).dx, 0.5),
+              reason:
+                  'Иконки кнопок «Добавить позицию» и «Уменьшить до остатка» должны быть выровнены по одной вертикальной оси',
+            );
+
+            // Нажимаем «Уменьшить до остатка» -> «Отправить исправленное».
             await tester.tap(reduceBtn);
             await harness.waitUntilFound(
               tester,
@@ -1818,6 +1849,189 @@ void main() {
             await harness.awaitAsync(tester, dp2.deleteRejectedScan(delKey));
             expect(dp2.scanBox.get(delKey), isNull);
             expect(dp2.stringBox.containsKey('scan_uncertain_$delKey'), isFalse);
+          },
+        );
+      },
+    );
+
+    testWidgets(
+      '6. Многовкладочный RejectedQueueScreen: все 4 вкладки, переключение и переход в детальные экраны конфликтов',
+      (tester) async {
+        await E2EAppHarness.run(
+          tester,
+          configureBackend: (backend) {
+            backend.equipment = [
+              FakeSampoBackend.equipmentJson(
+                id: 60,
+                uuid: 'eq-tabs-60',
+                name: 'Станция многовкладочная СМ-60',
+                usageParameters: [
+                  FakeSampoBackend.usageParameterJson(
+                    id: 601,
+                    uuid: 'up-tabs-60',
+                    unitType: 'hours',
+                    currentValue: 100.0,
+                  ),
+                ],
+              ),
+            ];
+          },
+          (harness) async {
+            await harness.signInDirectly(tester);
+            final dp = harness.dataProvider;
+            final now = DateTime.now().toUtc().toIso8601String();
+            final ownerUuid = GlobalState.authUser!.uuid;
+            final ownerServer = harness.backend.baseUrl;
+
+            // Кладём по 1 отклонённой записи во все 4 очереди.
+            await harness.awaitAsync(
+              tester,
+              dp.scanBox.put(
+                'tabs-rejected-scan',
+                Scan(
+                  equipmentUuid: 'eq-tabs-60',
+                  equipmentName: 'Станция многовкладочная СМ-60',
+                  resultStatus: 'closed',
+                  comment: 'Отклонённый осмотр во вкладке',
+                  lastError: 'Осмотр отклонён сервером',
+                  createdAt: now,
+                  closedAt: now,
+                  ownerUuid: ownerUuid,
+                  ownerServer: ownerServer,
+                ),
+              ),
+            );
+            await harness.awaitAsync(
+              tester,
+              dp.addPendingRepair(
+                PendingRepair(
+                  localId: 'tabs-rejected-repair',
+                  equipmentUuid: 'eq-tabs-60',
+                  equipmentName: 'Станция многовкладочная СМ-60',
+                  startedAt: DateTime.now().toUtc(),
+                  createdAt: DateTime.now().toUtc(),
+                  comment: 'Отклонённый черновик ремонта',
+                  createComment: 'Отклонённый черновик ремонта',
+                  lastError: 'Компонент отключён',
+                  ownerUuid: ownerUuid,
+                  ownerServer: ownerServer,
+                ),
+              ),
+            );
+            await harness.awaitAsync(
+              tester,
+              dp.scanUsageBox.put(
+                'tabs-rejected-usage',
+                UsageUpdate(
+                  equipmentUuid: 'eq-tabs-60',
+                  usageParameterUuid: 'up-tabs-60',
+                  usageParameterValue: 90.0,
+                  createdAt: now,
+                  lastError: 'Значение меньше текущего',
+                  ownerUuid: ownerUuid,
+                  ownerServer: ownerServer,
+                ),
+              ),
+            );
+            await harness.awaitAsync(
+              tester,
+              dp.periodicTaskBox.put(
+                'tabs-rejected-report',
+                PeriodicTaskRequest(
+                  equipmentUuid: 'eq-tabs-60',
+                  title: 'Проблема СМ-60',
+                  description: 'Отклонённая заявка СМ-60',
+                  periodicityRule: 'once',
+                  nextDueAt: now,
+                  photos: const [],
+                  params: const {'target_type': 'ad_hoc'},
+                  rejectedReason: 'Компонент недоступен',
+                  ownerUuid: ownerUuid,
+                  ownerServer: ownerServer,
+                ),
+              ),
+            );
+            dp.refreshRejectedScansCount();
+            dp.refreshRejectedRepairsCount();
+            dp.refreshRejectedUsageCount();
+            dp.refreshRejectedProblemReportsCount();
+
+            await harness.pumpApp(tester);
+            await harness.waitUntilFound(tester, find.byType(QRActions));
+
+            // На главной видна единая плашка «Не удалось отправить данные» (без счётчиков).
+            await harness.waitUntilFound(
+              tester,
+              find.text(RejectedQueueStrings.bannerTitle),
+            );
+            await tester.tap(find.text(RejectedQueueStrings.bannerTitle));
+            await harness.waitUntilFound(
+              tester,
+              find.byType(RejectedQueueScreen),
+            );
+
+            // Все 4 вкладки отображаются без счётчиков.
+            expect(find.text(RejectedQueueStrings.tabScans), findsOneWidget);
+            expect(find.text(RejectedQueueStrings.tabRepairs), findsOneWidget);
+            expect(find.text(RejectedQueueStrings.tabUsage), findsOneWidget);
+            expect(
+              find.text(RejectedQueueStrings.tabProblemReports),
+              findsOneWidget,
+            );
+
+            // 1. Вкладка «Осмотры» -> ScanConflictScreen -> назад.
+            await tester.tap(find.text('Станция многовкладочная СМ-60').first);
+            await harness.waitUntilFound(
+              tester,
+              find.byType(ScanConflictScreen),
+            );
+            await tester.tap(find.byType(BackButton));
+            await harness.waitUntilFound(
+              tester,
+              find.byType(RejectedQueueScreen),
+            );
+
+            // 2. Вкладка «Ремонты» -> RepairConflictScreen -> назад.
+            await tester.tap(find.text(RejectedQueueStrings.tabRepairs));
+            await harness.pumpFrames(tester, count: 3);
+            await tester.tap(find.text('Станция многовкладочная СМ-60').first);
+            await harness.waitUntilFound(
+              tester,
+              find.byType(RepairConflictScreen),
+            );
+            await tester.tap(find.byType(BackButton));
+            await harness.waitUntilFound(
+              tester,
+              find.byType(RejectedQueueScreen),
+            );
+
+            // 3. Вкладка «Наработка» -> UsageConflictScreen -> назад.
+            await tester.tap(find.text(RejectedQueueStrings.tabUsage));
+            await harness.pumpFrames(tester, count: 3);
+            await tester.tap(find.text('Станция многовкладочная СМ-60').first);
+            await harness.waitUntilFound(
+              tester,
+              find.byType(UsageConflictScreen),
+            );
+            await tester.tap(find.byType(BackButton));
+            await harness.waitUntilFound(
+              tester,
+              find.byType(RejectedQueueScreen),
+            );
+
+            // 4. Вкладка «Заявки» -> ProblemReportConflictScreen -> назад.
+            await tester.tap(find.text(RejectedQueueStrings.tabProblemReports));
+            await harness.pumpFrames(tester, count: 3);
+            await tester.tap(find.text('Станция многовкладочная СМ-60').first);
+            await harness.waitUntilFound(
+              tester,
+              find.byType(ProblemReportConflictScreen),
+            );
+            await tester.tap(find.byType(BackButton));
+            await harness.waitUntilFound(
+              tester,
+              find.byType(RejectedQueueScreen),
+            );
           },
         );
       },

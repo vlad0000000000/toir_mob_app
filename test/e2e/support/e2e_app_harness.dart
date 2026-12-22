@@ -28,6 +28,7 @@ import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
 import 'package:qr_scan_industry/src/notifications/push/push_notifications_controller.dart';
 import 'package:qr_scan_industry/src/repairs/repairs_list_screen.dart';
 import 'package:qr_scan_industry/src/spare_parts/spare_parts_screen.dart';
+import 'package:qr_scan_industry/src/tasks/equipment_list_screen.dart';
 import 'package:qr_scan_industry/src/utils/company_time.dart';
 import 'package:qr_scan_industry/strings.dart';
 
@@ -336,6 +337,10 @@ APP_VERSION_NAME=1.0.0
     API.onAuthResponse = null;
     API.onWorkBlocked = null;
     API.onServerReachable = null;
+    API.accessSession = () => 0;
+    API.installationId = () => null;
+    API.rawInstallationId = () => null;
+    API.installedBuild = () => null;
   }
 
   /// Ждёт завершения произвольного [Future], который может пересекать границу
@@ -430,8 +435,13 @@ APP_VERSION_NAME=1.0.0
     // HiveError('Box has already been closed').
     await tester.pumpWidget(const SizedBox.shrink());
     await waitForNetworkIdle(tester);
-    NotificationsService.instance.dispose();
+    // На реальном холодном старте RAM пустая: сбрасываем in-memory состояние
+    // синглтонов уведомлений/объявлений (очереди на диске в stringBox остаются).
+    NotificationsService.instance.onLogout();
+    NotificationsService.instance.isLoading.value = false;
+    NotificationsService.instance.hasLoadedOnce.value = false;
     AnnouncementsService.instance.onLogout();
+    await awaitAsync(tester, PushNotificationsController.instance.stop());
 
     await awaitAsync(tester, Hive.close());
     if (overrideBaseUrl != null) {
@@ -591,9 +601,14 @@ APP_VERSION_NAME=1.0.0
     _clearApiCallbacks();
     RepairsListScreen.forgetFilter();
     SparePartsScreen.forgetFilter();
+    EquipmentListScreen.forgetFilters();
+    GlobalState.allowSyncMainOnce = false;
     API.simulateOffline = true;
     dataProvider.stopSyncing();
     await tester.pumpWidget(const SizedBox.shrink());
+    if (dataProvider.userBox.isOpen) {
+      GlobalState.authUser = null;
+    }
     NotificationsService.instance.onLogout();
     NotificationsService.instance.isLoading.value = false;
     NotificationsService.instance.hasLoadedOnce.value = false;
@@ -637,6 +652,8 @@ APP_VERSION_NAME=1.0.0
     RepairPhotoFiles.dirOverrideForTest = null;
     RepairsListScreen.forgetFilter();
     SparePartsScreen.forgetFilter();
+    EquipmentListScreen.forgetFilters();
+    GlobalState.allowSyncMainOnce = false;
     if (_previousImagePicker != null) {
       ImagePickerPlatform.instance = _previousImagePicker!;
       _previousImagePicker = null;

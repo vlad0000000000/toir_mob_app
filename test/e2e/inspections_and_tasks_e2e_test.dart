@@ -326,6 +326,13 @@ void main() {
                 unitName: 'шт',
               ),
             ];
+            final blockTarget = {
+              'kind': 'block',
+              'equipment_uuid': 'eq-press-30',
+              'component_uuid': 'comp-hyd-block',
+              'path': ['Гидросистема'],
+              'path_uuids': ['comp-hyd-block'],
+            };
             final nodeTarget = {
               'kind': 'node',
               'equipment_uuid': 'eq-press-30',
@@ -341,6 +348,19 @@ void main() {
               'path_uuids': const <String>[],
             };
             backend.tasks = [
+              FakeSampoBackend.taskJson(
+                uuid: 'task-block-fixed',
+                periodicTaskUuid: 'pt-block-fixed',
+                periodicTaskId: 300,
+                title: 'Осмотр гидросистемы целиком',
+                periodicityRule: 'weekly',
+                periodicityRuleDisplay: 'Еженедельно',
+                equipmentUuid: 'eq-press-30',
+                equipmentId: 30,
+                equipmentName: 'Пресс гидравлический ПГ-100',
+                target: blockTarget,
+                issuedTarget: blockTarget,
+              ),
               FakeSampoBackend.taskJson(
                 uuid: 'task-node-fixed',
                 periodicTaskUuid: 'pt-node-fixed',
@@ -362,6 +382,7 @@ void main() {
                 equipmentName: 'Пресс гидравлический ПГ-100',
                 target: wholeTarget,
                 issuedTarget: wholeTarget,
+                isMaintenance: true,
                 sparePartUsage: {
                   'mode': 'norm',
                   'planned_consumptions': [
@@ -380,15 +401,6 @@ void main() {
           },
           (harness) async {
             await harness.signInDirectly(tester);
-            // Подгружаем компоненты оборудования в локальный кэш (как после mainSync с include=components).
-            await harness.awaitAsync(
-              tester,
-              harness.dataProvider.cacheEquipmentComponentsRaw(
-                'eq-press-30',
-                jsonEncode(harness.backend.equipment.first['components']),
-                generation: harness.dataProvider.cacheGeneration,
-              ),
-            );
             await harness.pumpApp(tester);
             await harness.waitUntilFound(tester, find.byType(QRActions));
             await harness.waitForNetworkIdle(tester);
@@ -416,17 +428,69 @@ void main() {
             );
             await harness.waitUntilFound(tester, find.byType(QRResultScreen));
 
-            // 1. По умолчанию поле «Компонент» видно (структура есть в кэше).
+            // 1. По умолчанию поле «Компонент» видно (структура загрузилась через mainSync).
             expect(find.text(InspectionComponentStrings.title), findsOneWidget);
 
-            // 2. Выбор задачи на конкретный узел (в блоке «Гидросистема») СКРЫВАЕТ поле «Компонент».
+            // 1б. Выбираем вручную узел, затем выбираем задачу на блок (`kind: 'block'`):
+            // поле «Компонент» должно скрыться, а ручной выбор — сброситься, чтобы
+            // не перекрыть цель задачи на блок.
+            await tester.tap(find.text(InspectionComponentStrings.title));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Насос высокого давления'),
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('Насос высокого давления'));
+            await tester.pump(const Duration(milliseconds: 400));
+
             final tasksRow = find.descendant(
               of: find.byType(QRResultScreen),
               matching: find.text('Задачи'),
             );
             await tester.tap(tasksRow);
-            await harness.waitUntilFound(tester, find.text('Гидросистема'));
+            await harness.waitUntilFound(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
             await tester.pump(const Duration(milliseconds: 400));
+            final blockInSheet = find.descendant(
+              of: find.byType(EquipmentDetailScreen),
+              matching: find.text('Гидросистема'),
+            );
+            await harness.waitUntilFound(tester, blockInSheet);
+            await tester.tap(blockInSheet);
+            await harness.waitUntilFound(tester, find.text('Еженедельно'));
+            await tester.tap(find.text('Еженедельно'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Осмотр гидросистемы целиком'),
+            );
+            await tester.tap(find.text('Осмотр гидросистемы целиком'));
+            await harness.pumpFrames(tester, count: 2);
+            await tester.tap(find.widgetWithText(FilledButton, 'Выбрать'));
+            await harness.waitUntilGone(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await harness.waitUntilGone(
+              tester,
+              find.text(InspectionComponentStrings.title),
+              reason:
+                  'При выборе задачи на блок поле выбора компонента должно скрываться',
+            );
+
+            // 2. Выбор задачи на конкретный узел также скрывает поле «Компонент».
+            await tester.tap(tasksRow);
+            await harness.waitUntilFound(
+              tester,
+              find.byTooltip(TaskFilterStrings.removeSelectedTooltip),
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(
+              find.byTooltip(TaskFilterStrings.removeSelectedTooltip),
+            );
+            await harness.pumpFrames(tester, count: 2);
             await tester.tap(find.text('Гидросистема'));
             // Внутри блока узел и периодичность по умолчанию свёрнуты.
             await harness.waitUntilFound(
@@ -545,12 +609,25 @@ void main() {
             await tester.enterText(usageInput, '125.5');
             await harness.pumpFrames(tester, count: 2);
 
-            // 9. Нажимаем «Отправить» и подтверждаем отправку.
+            // 9. Нажимаем «Отправить», проверяем защиту от повторного клика (`isSubmitting`)
+            // на нижней кнопке формы и подтверждаем отправку.
             final sendBtn = find.text('Отправить');
             await tester.tap(sendBtn);
             await harness.waitUntilFound(
               tester,
               find.text(DialogStrings.sendInspectionTitle),
+            );
+            final formSubmitButton = tester.widget<ElevatedButton>(
+              find.descendant(
+                of: find.byType(QRResultScreen),
+                matching: find.bySubtype<ElevatedButton>(),
+              ).last,
+            );
+            expect(
+              formSubmitButton.onPressed,
+              isNull,
+              reason:
+                  'Во время отправки/подтверждения кнопка формы должна быть заблокирована (isSubmitting)',
             );
             await tester.tap(
               find.descendant(
@@ -594,18 +671,39 @@ void main() {
             expect(actualConsumptions.first['spare_part_uuid'], 'sp-filter-1');
             expect(actualConsumptions.first['quantity'], 2);
 
+            // Проверяем транзакционную наработку usage_updates внутри PATCH ТО-задачи
+            // (без отдельного PATCH /usage-parameters/).
+            expect(
+              req.multipartFields['usage_updates'],
+              isNotNull,
+              reason: 'Для ТО-задачи наработка должна уйти внутри usage_updates',
+            );
+            final usageUpdates =
+                jsonDecode(req.multipartFields['usage_updates']!) as List;
+            expect(usageUpdates.length, 1);
+            expect(usageUpdates.first['usage_parameter_uuid'], 'up-press-hours');
+            expect(
+              double.parse('${usageUpdates.first['current_value']}'),
+              closeTo(125.5, 0.01),
+            );
+            final usageReqs = harness.backend.requestsFor(
+              '/v1/company/equipment/eq-press-30/usage-parameters/up-press-hours',
+              method: 'PATCH',
+            );
+            expect(
+              usageReqs,
+              isEmpty,
+              reason: 'При встроенной наработке отдельный PATCH параметра не нужен',
+            );
+            final serverUsageVal = (harness.backend.equipment.first[
+                'usage_parameters'] as List).first['current_value'];
+            expect(double.parse('$serverUsageVal'), closeTo(125.5, 0.01));
+
             // Проверяем байты и порядок 2 загруженных фотографий.
             final files = req.multipartFiles;
             expect(files.length, 2);
             expect(files[0].bytes, equals(FakeSampoBackend.validPngBytes));
             expect(files[1].bytes, equals(FakeSampoBackend.validPngBytesAlt));
-
-            // Проверяем отправку наработки (отдельным PATCH параметра).
-            final usageReqs = harness.backend.requestsFor(
-              '/v1/company/equipment/eq-press-30/usage-parameters/up-press-hours',
-              method: 'PATCH',
-            );
-            expect(usageReqs, isNotEmpty);
 
             // Проверяем кэш: задача исчезла из активных, остаток ЗИП уменьшился с 10 до 8.
             await harness.awaitAsync(tester, harness.dataProvider.mainSync());
@@ -911,9 +1009,31 @@ void main() {
               method: 'POST',
             );
             expect(
-              usageReqs.isNotEmpty || postScans.isNotEmpty,
+              postScans,
+              hasLength(1),
+              reason:
+                  'С правом inspection.create наработка должна уйти внутри POST осмотра',
+            );
+            // Отдельный PATCH параметра пришёл только от ранее посеянной офлайн-записи
+            // (200.0), а новое показание 220.0 ушло строго внутри POST осмотра.
+            expect(
+              usageReqs.every((r) {
+                final body = r.jsonBody as Map<String, dynamic>?;
+                return double.tryParse('${body?['current_value']}') != 220.0;
+              }),
               isTrue,
-              reason: 'Показание наработки должно быть отправлено на сервер',
+              reason:
+                  'Показание 220.0 должно уйти внутри usage_updates осмотра, а не отдельным PATCH',
+            );
+            final postedUsageRaw =
+                postScans.single.multipartFields['usage_updates'];
+            expect(postedUsageRaw, isNotNull);
+            final postedUsage = jsonDecode(postedUsageRaw!) as List;
+            expect(postedUsage, hasLength(1));
+            expect(postedUsage.single['usage_parameter_uuid'], 'up-gen-hours');
+            expect(
+              double.parse('${postedUsage.single['current_value']}'),
+              closeTo(220.0, 0.01),
             );
             final currentServerVal = (harness.backend.equipment.first[
                 'usage_parameters'] as List).first['current_value'];

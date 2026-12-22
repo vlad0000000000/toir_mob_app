@@ -311,6 +311,7 @@ class FakeSampoBackend {
   final Map<String, int> _repairVersions = {};
   final Map<String, Map<String, dynamic>> _createdRepairsByIdemKey = {};
   final Map<String, List<Map<String, dynamic>>> _uploadedPhotosByIdemKey = {};
+  final Map<String, FakeHttpResponse> _inspectionResponsesByIdemKey = {};
 
   String repairEtagFor(String uuid) =>
       '"rep-$uuid-v${_repairVersions[uuid] ?? 1}"';
@@ -989,6 +990,8 @@ class FakeSampoBackend {
       );
     }
     if (method == 'GET' && path == '/v1/system/announcements') {
+      final validationError = _validateAnnouncementContract(req, accessHeaders);
+      if (validationError != null) return validationError;
       return FakeHttpResponse.json(
         200,
         {'items': announcements, 'next_change_at': null},
@@ -998,6 +1001,8 @@ class FakeSampoBackend {
     if (method == 'PUT' &&
         path.startsWith('/v1/system/announcements/') &&
         path.endsWith('/read')) {
+      final validationError = _validateAnnouncementContract(req, accessHeaders);
+      if (validationError != null) return validationError;
       final uuid = path.substring(
         '/v1/system/announcements/'.length,
         path.length - '/read'.length,
@@ -1011,7 +1016,21 @@ class FakeSampoBackend {
       return FakeHttpResponse.json(200, {'ok': true}, headers: accessHeaders);
     }
     if (method == 'DELETE' && path.startsWith('/v1/system/announcements/')) {
+      final validationError = _validateAnnouncementContract(req, accessHeaders);
+      if (validationError != null) return validationError;
       final uuid = path.substring('/v1/system/announcements/'.length);
+      final existing = announcements
+          .where(
+            (item) => item['announcement_uuid'] == uuid || item['uuid'] == uuid,
+          )
+          .firstOrNull;
+      if (existing != null && existing['kind'] == 'release') {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Release announcements cannot be deleted'},
+          headers: accessHeaders,
+        );
+      }
       announcements.removeWhere(
         (item) => item['announcement_uuid'] == uuid || item['uuid'] == uuid,
       );
@@ -1195,18 +1214,40 @@ class FakeSampoBackend {
       return FakeHttpResponse.json(200, found, headers: accessHeaders);
     }
     if (method == 'POST' && path == '/v1/company/fault_inspections/') {
+      final idemKey = req.header('idempotency-key');
+      final cacheKey =
+          (idemKey != null && idemKey.isNotEmpty) ? 'POST:$idemKey' : null;
+      if (cacheKey != null &&
+          _inspectionResponsesByIdemKey.containsKey(cacheKey)) {
+        return _inspectionResponsesByIdemKey[cacheKey]!;
+      }
       final fields = req.multipartFields;
       _applyInspectionSideEffects(fields);
       final uuid = 'insp-created-${++_createdInspectionSeq}';
-      return FakeHttpResponse.json(
+      final created = FakeHttpResponse.json(
         201,
         {'uuid': uuid, 'result_status': 'closed'},
         headers: accessHeaders,
       );
+      if (cacheKey != null) {
+        _inspectionResponsesByIdemKey[cacheKey] = FakeHttpResponse.json(
+          200,
+          {'uuid': uuid, 'result_status': 'closed'},
+          headers: accessHeaders,
+        );
+      }
+      return created;
     }
     if (method == 'PATCH' &&
         path.startsWith('/v1/company/fault_inspections/')) {
       final uuid = path.substring('/v1/company/fault_inspections/'.length);
+      final idemKey = req.header('idempotency-key');
+      final cacheKey =
+          (idemKey != null && idemKey.isNotEmpty) ? 'PATCH:$uuid:$idemKey' : null;
+      if (cacheKey != null &&
+          _inspectionResponsesByIdemKey.containsKey(cacheKey)) {
+        return _inspectionResponsesByIdemKey[cacheKey]!;
+      }
       final fields = req.multipartFields;
       _applyInspectionSideEffects(fields, taskUuid: uuid);
       for (final task in tasks) {
@@ -1214,11 +1255,15 @@ class FakeSampoBackend {
           task['result_status'] = 'closed';
         }
       }
-      return FakeHttpResponse.json(
+      final response = FakeHttpResponse.json(
         200,
         {'uuid': uuid, 'result_status': 'closed'},
         headers: accessHeaders,
       );
+      if (cacheKey != null) {
+        _inspectionResponsesByIdemKey[cacheKey] = response;
+      }
+      return response;
     }
 
     // --- ЗИП ---
@@ -1692,6 +1737,27 @@ class FakeSampoBackend {
       {'detail': 'Unhandled fake route: $method $path'},
       headers: accessHeaders,
     );
+  }
+
+  FakeHttpResponse? _validateAnnouncementContract(
+    RecordedRequest req,
+    Map<String, String> accessHeaders,
+  ) {
+    if (req.queryParametersAll['surface']?.firstOrNull != 'mobile') {
+      return FakeHttpResponse.json(
+        422,
+        {'detail': 'Query parameter surface=mobile is required'},
+        headers: accessHeaders,
+      );
+    }
+    if ((req.header('x-mobile-installation-id') ?? '').trim().isEmpty) {
+      return FakeHttpResponse.json(
+        400,
+        {'detail': 'Header X-Mobile-Installation-ID is required'},
+        headers: accessHeaders,
+      );
+    }
+    return null;
   }
 
   Map<String, dynamic> _buildMeJson(FakeBackendUser user) => {
