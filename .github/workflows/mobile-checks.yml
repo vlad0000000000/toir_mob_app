@@ -51,10 +51,6 @@ jobs:
           SIGN_KEY_PASS=ci-test-password
           EOF
 
-          if [ ! -f shorebird.yaml ]; then
-            echo "app_id: ci-test-only" > shorebird.yaml
-          fi
-
           rm -f android/app/ci-test.jks
           keytool -genkeypair -v \
             -keystore android/app/ci-test.jks \
