@@ -1,0 +1,538 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:qr_scan_industry/global_state.dart';
+import 'package:qr_scan_industry/main.dart';
+import 'package:qr_scan_industry/settings.dart';
+import 'package:qr_scan_industry/src/data/access_session.dart';
+import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/design/app_theme.dart';
+import 'package:qr_scan_industry/src/http/api.dart';
+import 'package:qr_scan_industry/src/http/token_refresher.dart';
+import 'package:qr_scan_industry/src/login/sign_out.dart';
+import 'package:qr_scan_industry/src/model/mobile_build.dart';
+import 'package:qr_scan_industry/src/notifications/announcements_service.dart';
+import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
+import 'package:qr_scan_industry/src/notifications/push/push_notifications_controller.dart';
+import 'package:qr_scan_industry/src/utils/company_time.dart';
+
+import '../../support/test_data_provider.dart';
+import 'fake_sampo_backend.dart';
+
+class _LocalhostOnlyHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final client = super.createHttpClient(context);
+    client.idleTimeout = const Duration(milliseconds: 50);
+    return client;
+  }
+}
+
+/// Полный каркас E2E-тестов уровня 2: поднимает настоящее приложение [MyApp]
+/// с настоящим [GoRouter], настоящим [DataProvider]/Hive во временной папке и
+/// программируемым [FakeSampoBackend] без Android-эмулятора.
+class E2EAppHarness {
+  final FakeSampoBackend backend;
+  final Directory hiveDir;
+  final HttpOverrides? _previousHttpOverrides;
+  late DataProvider dataProvider;
+  late GoRouter router;
+  late GlobalKey<NavigatorState> _navigatorKey;
+  VoidCallback? _accessBlockListener;
+  VoidCallback? _authExpiredListener;
+  bool _disposed = false;
+
+  E2EAppHarness._({
+    required this.backend,
+    required this.hiveDir,
+    required HttpOverrides? previousHttpOverrides,
+  }) : _previousHttpOverrides = previousHttpOverrides;
+
+  static Future<E2EAppHarness> create({
+    bool seedDefaultWalker = true,
+    bool onboardingCompleted = true,
+  }) async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    _installPlatformChannelMocks();
+    final previousHttpOverrides = HttpOverrides.current;
+    // TestWidgetsFlutterBinding по умолчанию подменяет HttpClient на заглушку,
+    // отдающую 400 на все запросы. Восстанавливаем настоящий HttpClient для
+    // локального FakeSampoBackend на 127.0.0.1.
+    HttpOverrides.global = _LocalhostOnlyHttpOverrides();
+
+    final backend = await FakeSampoBackend.start(
+      seedDefaultWalker: seedDefaultWalker,
+    );
+    final hiveDir = await Directory.systemTemp.createTemp('sampo_e2e_');
+
+    dotenv.testLoad(
+      fileInput: '''
+API_ENDPOINT=${backend.baseUrl}
+APP_TITLE=Sampo E2E
+APP_ID=local.sampo.mobile.e2e
+APP_VERSION_CODE=100
+APP_VERSION_NAME=1.0.0
+''',
+    );
+    API.baseUrl = backend.baseUrl;
+    API.simulateOffline = false;
+    API.retryConnectionNow();
+
+    final harness = E2EAppHarness._(
+      backend: backend,
+      hiveDir: hiveDir,
+      previousHttpOverrides: previousHttpOverrides,
+    );
+    await harness._openProviderAndWire(
+      initialLocation: '/',
+      onboardingCompleted: onboardingCompleted,
+    );
+    return harness;
+  }
+
+  /// Запускает сценарий внутри [E2EAppHarness] с гарантированной очисткой
+  /// таймеров, Hive и HTTP-сервера даже при падении `expect` в середине теста.
+  static Future<void> run(
+    WidgetTester tester,
+    Future<void> Function(E2EAppHarness harness) body, {
+    bool seedDefaultWalker = true,
+    bool onboardingCompleted = true,
+  }) async {
+    final harness = await tester.runAsync(
+      () => E2EAppHarness.create(
+        seedDefaultWalker: seedDefaultWalker,
+        onboardingCompleted: onboardingCompleted,
+      ),
+    );
+    expect(harness, isNotNull);
+    addTearDown(harness!.dispose);
+    try {
+      await body(harness);
+    } finally {
+      await harness.finish(tester);
+    }
+  }
+
+  Future<void> _openProviderAndWire({
+    required String initialLocation,
+    bool? onboardingCompleted,
+  }) async {
+    Hive.init(hiveDir.path);
+    if (!Hive.isAdapterRegistered(0)) {
+      registerAllHiveAdapters();
+    }
+
+    dataProvider = await testDataProvider();
+    GlobalState.dataProvider = dataProvider;
+    Settings.dataProvider = dataProvider;
+    // При холодном перезапуске с сохранённой сессией открываем боксы именно
+    // вошедшей учётки (как делает main.dart через AccountDataStore).
+    final restored = GlobalState.authUser;
+    if (restored != null) {
+      await dataProvider.ensureAccountScope(
+        restored.uuid,
+        username: restored.username,
+      );
+    }
+    if (onboardingCompleted != null) {
+      Settings.onboardingCompleted = onboardingCompleted;
+      if (onboardingCompleted) {
+        // Предзаполняем флаг онбординга для всех зарегистрированных пользователей
+        // FakeSampoBackend, чтобы после ensureAccountScope при входе тесты сразу
+        // попадали на главный экран /actions (если явно не тестируют онбординг).
+        for (final user in backend.usersByUsername.values) {
+          await dataProvider.ensureAccountScope(
+            user.uuid,
+            username: user.username,
+          );
+          Settings.onboardingCompleted = true;
+        }
+        await dataProvider.ensureAccountScope(null);
+      }
+    }
+    // В хост-тестах фоновый Android foreground-сервис не запускаем.
+    Settings.pushEnabled = false;
+
+    CompanyTime.configure(dataProvider.companyTimezone);
+    AppTheme.activeThemeId.value = Settings.themeId;
+
+    await dataProvider.ensureInstallationId();
+    dataProvider.loadSupportStatus(GlobalState.authUser);
+
+    _navigatorKey = GlobalKey<NavigatorState>();
+    router = createAppRouter(
+      initialLocation: initialLocation,
+      navigatorKey: _navigatorKey,
+    );
+
+    _wireAppCallbacks();
+  }
+
+  void _wireAppCallbacks() {
+    API.onAccessBlocked = dataProvider.handleAccessBlocked;
+    API.accessSession = () => dataProvider.accessSession;
+    API.installationId = () => dataProvider.installationHeaderId;
+    API.rawInstallationId = () => dataProvider.installationId;
+    API.installedBuild = () => MobileBuild.known?.buildNumber ?? 100;
+    API.onWorkBlocked = () => unawaited(dataProvider.refreshSupportStatus());
+    API.onServerReachable =
+        () => unawaited(dataProvider.registerInstallationIfPending());
+    API.onAccessVersion = dataProvider.handleAccessVersion;
+    API.onAuthResponse = dataProvider.handleAuthResponse;
+    API.tokenRefresher = TokenRefresher(
+      currentAccess: () => GlobalState.authUser?.JWTToken,
+      currentRefresh: () => GlobalState.authUser?.refreshToken,
+      currentSession: () => dataProvider.accessSession,
+      exchange: dataProvider.api.refreshTokens,
+      save: (pair) async {
+        await dataProvider.saveRefreshedTokens(pair);
+        unawaited(PushNotificationsController.instance.updateToken(pair.access));
+      },
+    );
+
+    _accessBlockListener = () async {
+      if (!GlobalState.isAuthorized) return;
+      final stopping = signOut(revokeSession: true);
+      router.go('/login');
+      dataProvider.accessNoticeEvents.value++;
+      await stopping;
+    };
+    dataProvider.accessBlockEvents.addListener(_accessBlockListener!);
+
+    void signOutIfSessionExpired() {
+      bool due() => shouldSignOutExpiredSession(
+            expired: dataProvider.authExpired.value,
+            authorized: GlobalState.isAuthorized,
+            openForms: dataProvider.sessionSignOutHolds.value,
+          );
+      if (!due()) return;
+      Future(() async {
+        if (!due()) return;
+        final login = GlobalState.authUser?.username;
+        final stopping = signOut();
+        dataProvider.pendingSessionNotice =
+            SessionEndNotice(SessionEndReason.expired, login ?? '');
+        router.go('/login');
+        dataProvider.accessNoticeEvents.value++;
+        await stopping;
+      });
+    }
+
+    _authExpiredListener = signOutIfSessionExpired;
+    dataProvider.authExpired.addListener(_authExpiredListener!);
+    dataProvider.sessionSignOutHolds.addListener(_authExpiredListener!);
+  }
+
+  void _detachListeners() {
+    if (_accessBlockListener != null) {
+      dataProvider.accessBlockEvents.removeListener(_accessBlockListener!);
+      _accessBlockListener = null;
+    }
+    if (_authExpiredListener != null) {
+      dataProvider.authExpired.removeListener(_authExpiredListener!);
+      dataProvider.sessionSignOutHolds.removeListener(_authExpiredListener!);
+      _authExpiredListener = null;
+    }
+  }
+
+  /// Монтирует реальное дерево [MyApp] на портретном телефоне (390×844).
+  Future<void> pumpApp(
+    WidgetTester tester, {
+    Size surfaceSize = const Size(390, 844),
+  }) async {
+    tester.view.physicalSize = surfaceSize;
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      MyApp(
+        key: UniqueKey(),
+        dataProvider: dataProvider,
+        router: router,
+      ),
+    );
+    await pumpFrames(tester, count: 4);
+  }
+
+  void _clearApiCallbacks() {
+    API.tokenRefresher = null;
+    API.onAccessBlocked = null;
+    API.onAccessVersion = null;
+    API.onAuthResponse = null;
+    API.onWorkBlocked = null;
+    API.onServerReachable = null;
+  }
+
+  /// Ждёт завершения произвольного [Future], который может пересекать границу
+  /// между реальным `dart:io` (Hive, HTTP) и `FakeAsync` (UI-коллбэки тестов).
+  /// Поочерёдно даёт тик реальному event loop (`runAsync`) и `FakeAsync` (`pump`),
+  /// исключая взаимную блокировку очередей.
+  Future<T> awaitAsync<T>(
+    WidgetTester tester,
+    Future<T> future, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    var completed = false;
+    late T value;
+    Object? error;
+    StackTrace? stackTrace;
+
+    future.then(
+      (v) {
+        value = v;
+        completed = true;
+      },
+      onError: (Object e, StackTrace st) {
+        error = e;
+        stackTrace = st;
+        completed = true;
+      },
+    );
+
+    final watch = Stopwatch()..start();
+    while (!completed && watch.elapsed < timeout) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    if (!completed) {
+      throw TimeoutException('awaitAsync timed out after $timeout');
+    }
+    if (error != null) {
+      Error.throwWithStackTrace(error!, stackTrace!);
+    }
+    return value;
+  }
+
+  /// Дожидается завершения всех активных HTTP-запросов к [FakeSampoBackend]
+  /// и прокачивает кадры/микротаски, чтобы фоновые записи Hive и `.timeout()`
+  /// таймеры успели корректно завершиться.
+  Future<void> waitForNetworkIdle(
+    WidgetTester tester, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final watch = Stopwatch()..start();
+    var quietTicks = 0;
+    var lastRequestCount = backend.requests.length;
+    while (watch.elapsed < timeout) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      final currentCount = backend.requests.length;
+      if (backend.inFlightCount == 0 &&
+          currentCount == lastRequestCount &&
+          !NotificationsService.instance.isLoading.value) {
+        quietTicks++;
+        if (quietTicks >= 3) break;
+      } else {
+        lastRequestCount = currentCount;
+        quietTicks = 0;
+      }
+    }
+  }
+
+  /// Перезапускает приложение «на холодную» поверх того же каталога Hive:
+  /// размонтирует виджеты, ждёт завершения фоновых запросов, закрывает боксы
+  /// и открывает приложение заново.
+  Future<void> reopenColdStart(
+    WidgetTester tester, {
+    String initialLocation = '/',
+    Size surfaceSize = const Size(390, 844),
+  }) async {
+    _detachListeners();
+    _clearApiCallbacks();
+    dataProvider.stopSyncing();
+    // Сначала размонтируем старое дерево, пока боксы ещё открыты, чтобы
+    // dispose виджетов и уже запущенные фоновые запросы завершились без
+    // HiveError('Box has already been closed').
+    await tester.pumpWidget(const SizedBox.shrink());
+    await waitForNetworkIdle(tester);
+    NotificationsService.instance.dispose();
+    AnnouncementsService.instance.onLogout();
+
+    await awaitAsync(tester, Hive.close());
+    await awaitAsync(
+      tester,
+      _openProviderAndWire(initialLocation: initialLocation),
+    );
+    await pumpApp(tester, surfaceSize: surfaceSize);
+  }
+
+  /// Переводит приложение в офлайн-режим (имитация отсутствия сети).
+  void goOffline() {
+    API.simulateOffline = true;
+  }
+
+  /// Возвращает связь с [FakeSampoBackend].
+  void goOnline() {
+    API.simulateOffline = false;
+    API.retryConnectionNow();
+  }
+
+  /// Быстрая авторизация напрямую через [DataProvider.login] и `mainSync()`
+  /// (для тестов, где цель — проверить рабочие экраны, а не форму входа).
+  Future<void> signInDirectly(
+    WidgetTester tester, {
+    String username = 'walker1',
+    String password = 'password123',
+  }) async {
+    await tester.runAsync(() async {
+      final user = await dataProvider.login(username, password);
+      expect(user, isNotNull, reason: 'Ожидался успешный вход для $username');
+      await dataProvider.mainSync();
+      await dataProvider.syncCompany();
+    });
+  }
+
+  /// Безопасная прокачка кадров под `testWidgets` (не зависает на бесконечных
+  /// индикаторах и позволяет выполниться реальному async I/O в `runAsync`).
+  Future<void> pumpFrames(
+    WidgetTester tester, {
+    int count = 5,
+    Duration step = const Duration(milliseconds: 50),
+  }) async {
+    for (var i = 0; i < count; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(step);
+    }
+  }
+
+  /// Детерминированное ожидание появления [finder] (учитывает реальный HTTP/Hive
+  /// I/O через `tester.runAsync`).
+  Future<void> waitUntilFound(
+    WidgetTester tester,
+    Finder finder, {
+    Duration timeout = const Duration(seconds: 10),
+    String? reason,
+  }) async {
+    final watch = Stopwatch()..start();
+    while (finder.evaluate().isEmpty && watch.elapsed < timeout) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(finder, findsAtLeastNWidgets(1), reason: reason);
+  }
+
+  /// Детерминированное ожидание исчезновения [finder].
+  Future<void> waitUntilGone(
+    WidgetTester tester,
+    Finder finder, {
+    Duration timeout = const Duration(seconds: 10),
+    String? reason,
+  }) async {
+    final watch = Stopwatch()..start();
+    while (finder.evaluate().isNotEmpty && watch.elapsed < timeout) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(finder, findsNothing, reason: reason);
+  }
+
+  /// Останавливает фоновые задачи и ждёт завершения летящих HTTP-запросов
+  /// перед выходом из `testWidgets`, чтобы не оставалось незавершённых
+  /// FakeTimer'ов (`.timeout()` / keep-alive) при проверке инвариантов Flutter.
+  Future<void> finish(WidgetTester tester) async {
+    _detachListeners();
+    _clearApiCallbacks();
+    dataProvider.stopSyncing();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await waitForNetworkIdle(tester);
+    NotificationsService.instance.onLogout();
+    AnnouncementsService.instance.onLogout();
+    // Прокручиваем FakeAsync вперёд на случай, если остался короткий таймер
+    // дебаунса/keep-alive, и закрываем боксы с обеих сторон event loop.
+    await tester.pump(const Duration(seconds: 1));
+    await awaitAsync(tester, Hive.close());
+  }
+
+  /// Освобождает ресурсы каркаса (безопасно вызывать в `addTearDown(harness.dispose)`).
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    _detachListeners();
+    _clearApiCallbacks();
+    dataProvider.stopSyncing();
+    NotificationsService.instance.onLogout();
+    AnnouncementsService.instance.onLogout();
+    if (dataProvider.userBox.isOpen) {
+      GlobalState.authUser = null;
+    }
+    API.simulateOffline = false;
+    API.retryConnectionNow();
+    HttpOverrides.global = _previousHttpOverrides;
+    try {
+      await Hive.close().timeout(const Duration(seconds: 3));
+    } catch (_) {}
+    await backend.close();
+    if (hiveDir.existsSync()) {
+      try {
+        await hiveDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  static void _installPlatformChannelMocks() {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    const packageInfoChannel = MethodChannel(
+      'dev.fluttercommunity.plus/package_info',
+    );
+    messenger.setMockMethodCallHandler(packageInfoChannel, (call) async {
+      if (call.method == 'getAll') {
+        return <String, dynamic>{
+          'appName': 'Sampo E2E',
+          'packageName': 'local.sampo.mobile.e2e',
+          'version': '1.0.0',
+          'buildNumber': '100',
+          'buildSignature': '',
+        };
+      }
+      return null;
+    });
+
+    const urlLauncherChannel = MethodChannel(
+      'plugins.flutter.io/url_launcher',
+    );
+    messenger.setMockMethodCallHandler(urlLauncherChannel, (call) async {
+      if (call.method == 'canLaunch') return true;
+      return true;
+    });
+
+    const connectivityChannel = MethodChannel(
+      'dev.fluttercommunity.plus/connectivity',
+    );
+    messenger.setMockMethodCallHandler(connectivityChannel, (call) async {
+      if (call.method == 'check') return ['wifi'];
+      return null;
+    });
+
+    const foregroundTaskChannel = MethodChannel(
+      'flutter_foreground_task/methods',
+    );
+    messenger.setMockMethodCallHandler(foregroundTaskChannel, (call) async {
+      if (call.method == 'isRunningService') return false;
+      if (call.method == 'checkNotificationPermission') return 0;
+      return true;
+    });
+
+    const localNotificationsChannel = MethodChannel(
+      'dexterous.com/flutter/local_notifications',
+    );
+    messenger.setMockMethodCallHandler(localNotificationsChannel, (call) async {
+      return true;
+    });
+  }
+}

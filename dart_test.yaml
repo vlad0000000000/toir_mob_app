@@ -1,0 +1,11 @@
+tags:
+  e2e:
+    timeout: 2x
+  e2e_auth:
+  e2e_access:
+  e2e_inspections:
+  e2e_tasks:
+  e2e_repairs:
+  e2e_spare_parts:
+  e2e_offline:
+  e2e_notifications:

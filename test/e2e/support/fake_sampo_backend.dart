@@ -1,0 +1,979 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:qr_scan_industry/src/model/access_profile.dart';
+
+/// Зафиксированный HTTP-запрос, пришедший в [FakeSampoBackend].
+class RecordedRequest {
+  final String method;
+  final String path;
+  final Map<String, List<String>> queryParametersAll;
+  final Map<String, String> headers;
+  final List<int> bodyBytes;
+
+  RecordedRequest({
+    required this.method,
+    required this.path,
+    required this.queryParametersAll,
+    required this.headers,
+    required this.bodyBytes,
+  });
+
+  String get bodyText => utf8.decode(bodyBytes, allowMalformed: true);
+
+  Object? get jsonBody {
+    if (bodyBytes.isEmpty) return null;
+    try {
+      return jsonDecode(bodyText);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? header(String name) => headers[name.toLowerCase()];
+}
+
+/// Программируемый разовый HTTP-ответ для инъекции ошибок/краевых сценариев.
+class FakeHttpResponse {
+  final int statusCode;
+  final Object? body;
+  final Map<String, String> headers;
+
+  const FakeHttpResponse({
+    required this.statusCode,
+    this.body,
+    this.headers = const {},
+  });
+
+  factory FakeHttpResponse.json(
+    int statusCode,
+    Object payload, {
+    Map<String, String> headers = const {},
+  }) =>
+      FakeHttpResponse(
+        statusCode: statusCode,
+        body: jsonEncode(payload),
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          ...headers,
+        },
+      );
+}
+
+/// Учётная запись пользователя на [FakeSampoBackend].
+class FakeBackendUser {
+  final String uuid;
+  final String username;
+  final String password;
+  final String baseRole;
+  final String fullName;
+  final int companyId;
+  final String companyName;
+  Set<String> permissions;
+  bool roleActive;
+  String? roleUuid;
+  String roleName;
+  String? directionUuid;
+  String directionName;
+  int customRoleId;
+  List<Map<String, dynamic>> divisions;
+  String accessVersion;
+
+  FakeBackendUser({
+    required this.uuid,
+    required this.username,
+    required this.password,
+    this.baseRole = 'walker',
+    this.fullName = 'Иванов Иван',
+    this.companyId = 1,
+    this.companyName = 'Тестовый завод',
+    Set<String>? permissions,
+    this.roleActive = true,
+    this.roleUuid = 'role-walker-1',
+    this.roleName = 'Обходчик',
+    this.directionUuid = 'dir-mech-1',
+    this.directionName = 'Механика',
+    this.customRoleId = 10,
+    this.divisions = const [],
+    this.accessVersion = 'v1',
+  }) : permissions = permissions ?? defaultWalkerPermissions();
+
+  static Set<String> defaultWalkerPermissions() => {
+        Perm.tasksView,
+        Perm.tasksExecute,
+        Perm.inspectionView,
+        Perm.inspectionCreate,
+        Perm.equipmentView,
+        Perm.equipmentChangeState,
+        Perm.usageParametersRecord,
+        Perm.pprView,
+        Perm.repairView,
+        Perm.repairCreate,
+        Perm.repairExecute,
+        Perm.sparePartsView,
+        Perm.notificationsView,
+        Perm.companyView,
+        Perm.scopeAllDirections,
+        Perm.scopeAllDivisions,
+      };
+}
+
+class _QueuedOverride {
+  final String? method;
+  final String path;
+  final bool prefixMatch;
+  final FakeHttpResponse response;
+
+  const _QueuedOverride({
+    required this.method,
+    required this.path,
+    required this.prefixMatch,
+    required this.response,
+  });
+
+  bool matches(String reqMethod, String reqPath) {
+    if (method != null && method!.toUpperCase() != reqMethod.toUpperCase()) {
+      return false;
+    }
+    return prefixMatch ? reqPath.startsWith(path) : reqPath == path;
+  }
+}
+
+/// Единый stateful HTTP-сервер на `127.0.0.1:0` для сквозных E2E-тестов
+/// мобильного приложения (аналог `page.route` из веб-E2E).
+class FakeSampoBackend {
+  late final HttpServer _server;
+  final List<RecordedRequest> requests = [];
+  final List<_QueuedOverride> _overrides = [];
+
+  /// Кастомный перехватчик: если возвращает не-`null`, перекрывает стандартную
+  /// логику сервера для данного запроса.
+  Future<FakeHttpResponse?> Function(RecordedRequest request)? onRequest;
+
+  // --- Состояние компании и данных ---
+  final Map<String, FakeBackendUser> usersByUsername = {};
+  final Map<String, FakeBackendUser> _accessTokens = {};
+  final Map<String, FakeBackendUser> _refreshTokens = {};
+  int _tokenSeq = 0;
+
+  bool allowRequestsWithoutQr = true;
+  bool allowMultipleTasksPerQrScan = true;
+  String companyTimezone = 'Europe/Moscow';
+
+  Map<String, String> equipmentStates = {
+    'in_operation': 'В работе',
+    'in_repair': 'В ремонте',
+    'stopped': 'Остановлено',
+  };
+
+  List<Map<String, dynamic>> usageUnitTypes = [
+    {'id': 1, 'name': 'Моточасы', 'short_name': 'м/ч'},
+    {'id': 2, 'name': 'Циклы', 'short_name': 'цикл'},
+  ];
+
+  List<Map<String, dynamic>> periodicityRules = [
+    {'rule': 'daily', 'name': 'Ежедневно', 'description': 'Каждый день'},
+    {'rule': 'weekly', 'name': 'Еженедельно', 'description': 'Раз в неделю'},
+    {'rule': 'once', 'name': 'Разово', 'description': 'Однократно'},
+  ];
+
+  List<Map<String, dynamic>> equipment = [];
+  List<String> archivedEquipmentUuids = [];
+  List<Map<String, dynamic>> tasks = [];
+  List<Map<String, dynamic>> typicalProblems = [];
+  List<Map<String, dynamic>> spareParts = [];
+  List<Map<String, dynamic>> repairs = [];
+  List<Map<String, dynamic>> recentClosedRepairs = [];
+  List<Map<String, dynamic>> consumptionNorms = [];
+  List<Map<String, dynamic>> pprs = [];
+  List<Map<String, dynamic>> notifications = [];
+  List<Map<String, dynamic>> announcements = [];
+  List<Map<String, dynamic>> locations = [
+    {'uuid': 'loc-1', 'name': 'Цех 1', 'type': 'room'},
+  ];
+
+  Map<String, dynamic> notificationSettings = {
+    'notifications_enabled': true,
+    'realtime_enabled': false,
+    'max_future_days': null,
+    'type_preferences': <String, bool>{
+      'assigned_inspection': true,
+      'new_task': true,
+      'overdue_task': true,
+      'summary_task': true,
+      'repair_assigned': true,
+      'repair_returned_for_rework': true,
+    },
+    'status_preferences': <String, bool>{
+      'new': true,
+      'viewed': true,
+      'completed': true,
+      'overdue': true,
+      'unassigned': true,
+    },
+  };
+
+  Map<String, dynamic> mobileSupportStatus = {
+    'status': 'supported',
+    'support_ends_at': null,
+    'update_url': null,
+  };
+
+  int _createdRepairId = 1000;
+  int _createdInspectionSeq = 0;
+  int _inFlightCount = 0;
+
+  /// Количество обычных HTTP-запросов (без SSE), обрабатываемых сервером прямо сейчас.
+  int get inFlightCount => _inFlightCount;
+
+  /// Активные SSE-подписчики (для доставки событий в E2E-тестах).
+  final List<HttpResponse> _sseClients = [];
+
+  FakeSampoBackend._();
+
+  String get baseUrl => 'http://127.0.0.1:${_server.port}';
+
+  static Future<FakeSampoBackend> start({
+    bool seedDefaultWalker = true,
+  }) async {
+    final backend = FakeSampoBackend._();
+    if (seedDefaultWalker) {
+      backend.addUser(
+        FakeBackendUser(
+          uuid: 'walker-1',
+          username: 'walker1',
+          password: 'password123',
+        ),
+      );
+    }
+    backend._server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    backend._server.listen(backend._handleHttpRequest);
+    return backend;
+  }
+
+  void addUser(FakeBackendUser user) {
+    usersByUsername[user.username] = user;
+  }
+
+  /// Выдаёт валидную пару токенов для [username] (полезно для быстрого входа
+  /// в тестах без прохождения UI логина).
+  ({String access, String refresh}) issueTokensFor(String username) {
+    final user = usersByUsername[username];
+    if (user == null) {
+      throw StateError('Unknown fake user: $username');
+    }
+    _tokenSeq++;
+    final access = 'e2e-access-$username-$_tokenSeq';
+    final refresh = 'e2e-refresh-$username-$_tokenSeq';
+    _accessTokens[access] = user;
+    _refreshTokens[refresh] = user;
+    return (access: access, refresh: refresh);
+  }
+
+  /// Аннулирует все выданные access-токены (эмулирует истечение JWT → 401).
+  void expireAllAccessTokens() => _accessTokens.clear();
+
+  /// Аннулирует все выданные refresh-токены (эмулирует отказ `/auth/refresh`).
+  void revokeAllRefreshTokens() => _refreshTokens.clear();
+
+  /// Ставит разовый ответ в очередь перехватов (FIFO) на указанный путь.
+  void enqueueResponse(
+    String path,
+    FakeHttpResponse response, {
+    String? method,
+    bool prefixMatch = false,
+  }) {
+    _overrides.add(
+      _QueuedOverride(
+        method: method,
+        path: path,
+        prefixMatch: prefixMatch,
+        response: response,
+      ),
+    );
+  }
+
+  /// Отправляет SSE-событие всем открытым потокам уведомлений.
+  void emitSseEvent(String event, Map<String, dynamic> data) {
+    final payload = 'event: $event\ndata: ${jsonEncode(data)}\n\n';
+    for (final client in List<HttpResponse>.from(_sseClients)) {
+      try {
+        client.write(payload);
+      } catch (_) {
+        _sseClients.remove(client);
+      }
+    }
+  }
+
+  List<RecordedRequest> requestsFor(String path, {String? method}) => [
+        for (final req in requests)
+          if (req.path == path &&
+              (method == null ||
+                  req.method.toUpperCase() == method.toUpperCase()))
+            req,
+      ];
+
+  Future<void> close() async {
+    for (final client in List<HttpResponse>.from(_sseClients)) {
+      try {
+        await client.close();
+      } catch (_) {}
+    }
+    _sseClients.clear();
+    await _server.close(force: true);
+  }
+
+  Future<void> _handleHttpRequest(HttpRequest raw) async {
+    _inFlightCount++;
+    try {
+      final bytes = <int>[];
+      await for (final chunk in raw) {
+        bytes.addAll(chunk);
+      }
+      final headers = <String, String>{};
+      raw.headers.forEach((name, values) {
+        headers[name.toLowerCase()] = values.join(', ');
+      });
+      final recorded = RecordedRequest(
+        method: raw.method,
+        path: raw.uri.path,
+        queryParametersAll: raw.uri.queryParametersAll,
+        headers: headers,
+        bodyBytes: bytes,
+      );
+      requests.add(recorded);
+
+      // 1. Разовые программируемые перехваты.
+      for (var i = 0; i < _overrides.length; i++) {
+        if (_overrides[i].matches(recorded.method, recorded.path)) {
+          final hit = _overrides.removeAt(i);
+          await _writeResponse(raw.response, hit.response);
+          return;
+        }
+      }
+
+      // 2. Кастомный обработчик теста.
+      if (onRequest != null) {
+        final custom = await onRequest!(recorded);
+        if (custom != null) {
+          await _writeResponse(raw.response, custom);
+          return;
+        }
+      }
+
+      // 3. SSE-поток обрабатывается отдельно (длинный ответ).
+      if (recorded.method == 'GET' &&
+          recorded.path == '/v1/company/notifications/mobile/stream') {
+        await _handleSseStream(raw, recorded);
+        return;
+      }
+
+      // 4. Стандартный stateful-роутинг.
+      final response = _route(recorded);
+      await _writeResponse(raw.response, response);
+    } finally {
+      _inFlightCount--;
+    }
+  }
+
+  Future<void> _handleSseStream(HttpRequest raw, RecordedRequest req) async {
+    final user = _authenticate(req);
+    if (user == null) {
+      await _writeResponse(
+        raw.response,
+        FakeHttpResponse.json(401, {'detail': 'Not authenticated'}),
+      );
+      return;
+    }
+    raw.response.statusCode = 200;
+    raw.response.headers.set('content-type', 'text/event-stream; charset=utf-8');
+    raw.response.headers.set('cache-control', 'no-cache');
+    raw.response.headers.set('x-access-version', user.accessVersion);
+    raw.response.bufferOutput = false;
+    raw.response.write('event: ping\ndata: {}\n\n');
+    await raw.response.flush();
+    _sseClients.add(raw.response);
+  }
+
+  FakeBackendUser? _authenticate(RecordedRequest req) {
+    final auth = req.header('authorization') ?? '';
+    if (!auth.startsWith('Bearer ')) return null;
+    final token = auth.substring('Bearer '.length).trim();
+    return _accessTokens[token];
+  }
+
+  FakeHttpResponse _route(RecordedRequest req) {
+    final path = req.path;
+    final method = req.method;
+
+    // Публичные системные и auth-ручки.
+    if (method == 'GET' && path == '/v1/system/ping') {
+      return FakeHttpResponse.json(200, {'status': 'ok'});
+    }
+    if (method == 'POST' && path == '/v1/auth/login') {
+      final body = req.jsonBody;
+      final username =
+          body is Map ? (body['username']?.toString() ?? '') : '';
+      final password =
+          body is Map ? (body['password']?.toString() ?? '') : '';
+      final user = usersByUsername[username];
+      if (user == null || user.password != password) {
+        return FakeHttpResponse.json(401, {'detail': 'Invalid credentials'});
+      }
+      final pair = issueTokensFor(username);
+      return FakeHttpResponse.json(200, {
+        'access_token': pair.access,
+        'refresh_token': pair.refresh,
+        'token_type': 'bearer',
+        'role': user.baseRole,
+      });
+    }
+    if (method == 'POST' && path == '/v1/auth/refresh') {
+      final body = req.jsonBody;
+      final refresh =
+          body is Map ? (body['refresh_token']?.toString() ?? '') : '';
+      final user = _refreshTokens.remove(refresh);
+      if (user == null) {
+        return FakeHttpResponse.json(401, {'detail': 'Invalid refresh token'});
+      }
+      final pair = issueTokensFor(user.username);
+      return FakeHttpResponse.json(200, {
+        'access_token': pair.access,
+        'refresh_token': pair.refresh,
+        'token_type': 'bearer',
+      });
+    }
+    if (method == 'DELETE' && path == '/v1/auth/logout/') {
+      final body = req.jsonBody;
+      if (body is Map && body['refresh_token'] is String) {
+        _refreshTokens.remove(body['refresh_token']);
+      }
+      return FakeHttpResponse.json(200, {'ok': true});
+    }
+
+    // Все остальные ручки требуют валидный Bearer access-токен.
+    final user = _authenticate(req);
+    if (user == null) {
+      return FakeHttpResponse.json(401, {'detail': 'Not authenticated'});
+    }
+    final accessHeaders = {'x-access-version': user.accessVersion};
+
+    if (method == 'GET' && path == '/v1/user/me') {
+      return FakeHttpResponse.json(
+        200,
+        _buildMeJson(user),
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/company/me') {
+      return FakeHttpResponse.json(
+        200,
+        {
+          'id': user.companyId,
+          'name': user.companyName,
+          'logo_url': null,
+          'current_tariff': 'standard',
+          'tariff_valid_until': null,
+          'allow_requests_without_qr': allowRequestsWithoutQr,
+          'allow_multiple_tasks_per_qr_scan': allowMultipleTasksPerQrScan,
+        },
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'PUT' && path.startsWith('/v1/mobile/installations/')) {
+      return FakeHttpResponse.json(
+        200,
+        mobileSupportStatus,
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/mobile/support-status') {
+      return FakeHttpResponse.json(
+        200,
+        mobileSupportStatus,
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/system/announcements') {
+      return FakeHttpResponse.json(
+        200,
+        {'items': announcements, 'next_change_at': null},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'PUT' &&
+        path.startsWith('/v1/system/announcements/') &&
+        path.endsWith('/read')) {
+      return FakeHttpResponse.json(200, {'ok': true}, headers: accessHeaders);
+    }
+    if (method == 'DELETE' && path.startsWith('/v1/system/announcements/')) {
+      final uuid = path.substring('/v1/system/announcements/'.length);
+      announcements.removeWhere((item) => item['uuid'] == uuid);
+      return FakeHttpResponse(statusCode: 204, headers: accessHeaders);
+    }
+
+    // --- Справочники оборудования ---
+    if (method == 'GET' && path == '/v1/company/equipment/states') {
+      return FakeHttpResponse.json(
+        200,
+        {'states': equipmentStates},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/company/equipment/usage-unit-types') {
+      return FakeHttpResponse.json(
+        200,
+        {'unit_types': usageUnitTypes},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/company/locations/brief') {
+      return FakeHttpResponse.json(200, locations, headers: accessHeaders);
+    }
+    if (method == 'GET' && path == '/v1/company/equipment/') {
+      final archived = req.queryParametersAll['archived']?.firstOrNull;
+      if (archived == 'true') {
+        return FakeHttpResponse.json(
+          200,
+          [
+            for (final uuid in archivedEquipmentUuids) {'uuid': uuid},
+          ],
+          headers: accessHeaders,
+        );
+      }
+      final isSync = req.queryParametersAll.containsKey('updated_since') ||
+          req.queryParametersAll['pagination']?.firstOrNull == 'cursor';
+      if (isSync) {
+        return FakeHttpResponse.json(
+          200,
+          _syncPage(equipment),
+          headers: accessHeaders,
+        );
+      }
+      return FakeHttpResponse.json(200, equipment, headers: accessHeaders);
+    }
+    if (method == 'PATCH' &&
+        path.startsWith('/v1/company/equipment/') &&
+        !path.contains('/usage-parameters/')) {
+      final eqUuid = path.substring('/v1/company/equipment/'.length);
+      final body = req.jsonBody;
+      final state = body is Map ? body['state']?.toString() : null;
+      for (final item in equipment) {
+        if (item['uuid'] == eqUuid && state != null) {
+          item['state'] = state;
+        }
+      }
+      return FakeHttpResponse.json(
+        200,
+        {'uuid': eqUuid, if (state != null) 'state': state},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'PATCH' && path.contains('/usage-parameters/')) {
+      return FakeHttpResponse.json(200, {'ok': true}, headers: accessHeaders);
+    }
+
+    // --- Задачи, осмотры, ППР, типовые неисправности ---
+    if (method == 'GET' &&
+        path == '/v1/company/periodic_task/periodicity-rules') {
+      return FakeHttpResponse.json(
+        200,
+        {'rules': periodicityRules},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'POST' && path == '/v1/company/periodic_task/') {
+      final uuid = 'pt-created-${++_createdInspectionSeq}';
+      return FakeHttpResponse.json(
+        201,
+        {'uuid': uuid},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'POST' &&
+        path.startsWith('/v1/company/periodic_task/') &&
+        path.endsWith('/photos')) {
+      return FakeHttpResponse.json(200, {'ok': true}, headers: accessHeaders);
+    }
+    if (method == 'GET' && path == '/v1/company/eq_fault/') {
+      return FakeHttpResponse.json(
+        200,
+        _syncPage(typicalProblems),
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/company/ppr/') {
+      return FakeHttpResponse.json(
+        200,
+        pprs,
+        headers: {
+          ...accessHeaders,
+          'x-total-count': '${pprs.length}',
+        },
+      );
+    }
+    if (method == 'GET' && path.startsWith('/v1/company/ppr/')) {
+      final pprUuid = path.substring('/v1/company/ppr/'.length);
+      final found = pprs.where((p) => p['uuid'] == pprUuid).firstOrNull;
+      if (found == null) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'PPR not found'},
+          headers: accessHeaders,
+        );
+      }
+      return FakeHttpResponse.json(200, found, headers: accessHeaders);
+    }
+    if (method == 'GET' && path == '/v1/company/fault_inspections/') {
+      final statuses = req.queryParametersAll['result_status'] ?? const [];
+      final filtered = statuses.isEmpty
+          ? tasks
+          : [
+              for (final t in tasks)
+                if (statuses.contains(t['result_status'])) t,
+            ];
+      return FakeHttpResponse.json(200, filtered, headers: accessHeaders);
+    }
+    if (method == 'GET' && path.startsWith('/v1/company/fault_inspections/')) {
+      final uuid = path.substring('/v1/company/fault_inspections/'.length);
+      final found = tasks.where((t) => t['uuid'] == uuid).firstOrNull;
+      if (found == null) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Inspection not found'},
+          headers: accessHeaders,
+        );
+      }
+      return FakeHttpResponse.json(200, found, headers: accessHeaders);
+    }
+    if (method == 'POST' && path == '/v1/company/fault_inspections/') {
+      final uuid = 'insp-created-${++_createdInspectionSeq}';
+      return FakeHttpResponse.json(
+        201,
+        {'uuid': uuid, 'result_status': 'closed'},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'PATCH' &&
+        path.startsWith('/v1/company/fault_inspections/')) {
+      final uuid = path.substring('/v1/company/fault_inspections/'.length);
+      for (final task in tasks) {
+        if (task['uuid'] == uuid) {
+          task['result_status'] = 'closed';
+        }
+      }
+      return FakeHttpResponse.json(
+        200,
+        {'uuid': uuid, 'result_status': 'closed'},
+        headers: accessHeaders,
+      );
+    }
+
+    // --- ЗИП ---
+    if (method == 'GET' && path == '/v1/company/spare_parts/') {
+      return FakeHttpResponse.json(
+        200,
+        _syncPage(spareParts),
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path.startsWith('/v1/company/spare_parts/')) {
+      final uuid = path.substring('/v1/company/spare_parts/'.length);
+      final found = spareParts.where((s) => s['uuid'] == uuid).firstOrNull;
+      if (found == null) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Spare part not found'},
+          headers: accessHeaders,
+        );
+      }
+      return FakeHttpResponse.json(200, found, headers: accessHeaders);
+    }
+
+    // --- Нормы расхода и ремонты ---
+    if (method == 'GET' && path == '/v1/company/consumption_norms/') {
+      return FakeHttpResponse.json(
+        200,
+        consumptionNorms,
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/repairs/') {
+      return FakeHttpResponse.json(
+        200,
+        _syncPage(repairs),
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'POST' && path == '/v1/repairs/reconcile') {
+      final body = req.jsonBody;
+      final known = body is Map && body['known_uuids'] is List
+          ? (body['known_uuids'] as List).whereType<String>().toList()
+          : const <String>[];
+      final existing = {for (final r in repairs) r['uuid']?.toString()};
+      final removed = [
+        for (final uuid in known)
+          if (!existing.contains(uuid)) uuid,
+      ];
+      return FakeHttpResponse.json(
+        200,
+        {'removed_uuids': removed},
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/repairs/recent-closed') {
+      return FakeHttpResponse.json(
+        200,
+        recentClosedRepairs,
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'POST' && path == '/v1/repairs/') {
+      final body = req.jsonBody;
+      final id = ++_createdRepairId;
+      final uuid = 'rep-created-$id';
+      final eqUuid =
+          body is Map ? (body['equipment_uuid']?.toString() ?? '') : '';
+      final eq = equipment.where((e) => e['uuid'] == eqUuid).firstOrNull;
+      final created = <String, dynamic>{
+        'id': id,
+        'uuid': uuid,
+        'status': 'open',
+        'comment': body is Map ? body['comment'] : null,
+        'started_at': DateTime.now().toUtc().toIso8601String(),
+        'equipment': {
+          'uuid': eqUuid,
+          'name': eq?['name'] ?? 'Оборудование',
+        },
+        'responsible_user': {
+          'uuid': user.uuid,
+          'fullname': user.fullName,
+        },
+        'actual_consumptions': const <dynamic>[],
+        'photos': const <dynamic>[],
+        'allowed_actions': const ['execute', 'submit_review'],
+      };
+      repairs.add(created);
+      return FakeHttpResponse.json(
+        201,
+        created,
+        headers: {
+          ...accessHeaders,
+          'etag': '"rep-$uuid-v1"',
+        },
+      );
+    }
+    if (method == 'GET' &&
+        path.startsWith('/v1/company/equipment/') &&
+        path.endsWith('/unfinished-repairs')) {
+      return FakeHttpResponse.json(200, const [], headers: accessHeaders);
+    }
+    if (method == 'GET' &&
+        path.startsWith('/v1/repairs/') &&
+        path.endsWith('/history')) {
+      return FakeHttpResponse.json(200, const [], headers: accessHeaders);
+    }
+    if (method == 'GET' &&
+        path.startsWith('/v1/repairs/') &&
+        path.endsWith('/edit-state')) {
+      final uuid = path
+          .substring('/v1/repairs/'.length, path.length - '/edit-state'.length);
+      final found = repairs.where((r) => r['uuid'] == uuid).firstOrNull;
+      if (found == null) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Repair not found'},
+          headers: accessHeaders,
+        );
+      }
+      return FakeHttpResponse.json(
+        200,
+        {
+          'status': found['status'] ?? 'open',
+          'comment': found['comment'],
+          'actual_consumptions_count':
+              (found['actual_consumptions'] as List?)?.length ?? 0,
+        },
+        headers: {
+          ...accessHeaders,
+          'etag': '"rep-$uuid-v1"',
+        },
+      );
+    }
+    if (method == 'GET' && path.startsWith('/v1/repairs/')) {
+      final uuid = path.substring('/v1/repairs/'.length);
+      final found = repairs.where((r) => r['uuid'] == uuid).firstOrNull;
+      if (found == null) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Repair not found'},
+          headers: accessHeaders,
+        );
+      }
+      return FakeHttpResponse.json(
+        200,
+        found,
+        headers: {
+          ...accessHeaders,
+          'etag': '"rep-$uuid-v1"',
+        },
+      );
+    }
+    if (method == 'PATCH' && path.startsWith('/v1/repairs/')) {
+      final uuid = path.substring('/v1/repairs/'.length);
+      final found = repairs.where((r) => r['uuid'] == uuid).firstOrNull;
+      if (found == null) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Repair not found'},
+          headers: accessHeaders,
+        );
+      }
+      final body = req.jsonBody;
+      if (body is Map) {
+        if (body.containsKey('comment')) found['comment'] = body['comment'];
+        if (body.containsKey('status')) found['status'] = body['status'];
+      }
+      return FakeHttpResponse.json(
+        200,
+        found,
+        headers: {
+          ...accessHeaders,
+          'etag': '"rep-$uuid-v2"',
+        },
+      );
+    }
+    if (method == 'POST' &&
+        path.startsWith('/v1/repairs/') &&
+        path.endsWith('/photos')) {
+      return FakeHttpResponse.json(
+        201,
+        [
+          {
+            'uuid': 'rp-${++_createdInspectionSeq}',
+            'url': 'https://cdn.e2e.local/repair_photo.png',
+          },
+        ],
+        headers: accessHeaders,
+      );
+    }
+
+    // --- Уведомления ---
+    if (method == 'GET' &&
+        path == '/v1/company/notifications/mobile/settings') {
+      return FakeHttpResponse.json(
+        200,
+        notificationSettings,
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'PATCH' &&
+        path == '/v1/company/notifications/mobile/settings') {
+      final body = req.jsonBody;
+      if (body is Map<String, dynamic>) {
+        notificationSettings.addAll(body);
+      }
+      return FakeHttpResponse.json(
+        200,
+        notificationSettings,
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'GET' && path == '/v1/company/notifications/mobile') {
+      final unread = notifications.where((n) => n['is_read'] != true).length;
+      return FakeHttpResponse.json(
+        200,
+        {
+          'items': notifications,
+          'unread_count': unread,
+          'total': notifications.length,
+        },
+        headers: accessHeaders,
+      );
+    }
+    if (method == 'POST' &&
+        path.startsWith('/v1/company/notifications/mobile/') &&
+        path.endsWith('/read')) {
+      final uuid = path.substring(
+        '/v1/company/notifications/mobile/'.length,
+        path.length - '/read'.length,
+      );
+      for (final n in notifications) {
+        if (n['uuid'] == uuid) n['is_read'] = true;
+      }
+      final unread = notifications.where((n) => n['is_read'] != true).length;
+      return FakeHttpResponse.json(
+        200,
+        {'unread_count': unread},
+        headers: accessHeaders,
+      );
+    }
+
+    return FakeHttpResponse.json(
+      404,
+      {'detail': 'Unhandled fake route: $method $path'},
+      headers: accessHeaders,
+    );
+  }
+
+  Map<String, dynamic> _buildMeJson(FakeBackendUser user) => {
+        'uuid': user.uuid,
+        'username': user.username,
+        'fullname': user.fullName,
+        'effective_role': user.baseRole,
+        'custom_role_id': user.customRoleId,
+        'access_version': user.accessVersion,
+        'permissions': user.permissions.toList()..sort(),
+        'user_role': user.roleUuid == null
+            ? null
+            : {
+                'uuid': user.roleUuid,
+                'name': user.roleName,
+                'is_active': user.roleActive,
+              },
+        'direction': user.directionUuid == null
+            ? null
+            : {
+                'id': user.customRoleId,
+                'uuid': user.directionUuid,
+                'name': user.directionName,
+              },
+        'divisions': user.divisions,
+        'access_scope': {
+          'company_id': user.companyId,
+        },
+        'company': {
+          'name': user.companyName,
+          'logo_url': null,
+          'allow_requests_without_qr': allowRequestsWithoutQr,
+          'allow_multiple_tasks_per_qr_scan': allowMultipleTasksPerQrScan,
+          'timezone': companyTimezone,
+        },
+      };
+
+  Map<String, dynamic> _syncPage(List<Map<String, dynamic>> items) => {
+        'items': items,
+        'deleted': const <String>[],
+        'sync_until': DateTime.now().toUtc().toIso8601String(),
+        'next_cursor': null,
+      };
+
+  Future<void> _writeResponse(
+    HttpResponse target,
+    FakeHttpResponse res,
+  ) async {
+    target.statusCode = res.statusCode;
+    // Закрываем TCP-соединение после ответа, чтобы dart:io HttpClient не
+    // держал 20-секундные keep-alive таймеры в FakeAsync-зоне widget-тестов.
+    target.headers.set(HttpHeaders.connectionHeader, 'close');
+    res.headers.forEach((k, v) => target.headers.set(k, v));
+    final body = res.body;
+    if (body is String) {
+      target.add(utf8.encode(body));
+    } else if (body is List<int>) {
+      target.add(body);
+    }
+    await target.close();
+  }
+}

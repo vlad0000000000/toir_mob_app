@@ -1651,23 +1651,29 @@ extension DataProviderSync on DataProvider {
   static const List<int> _outboxBackoffSeconds = [5, 15, 60];
 
   void startScanSyncing() {
+    _syncLoopsStopped = false;
     Future.sync(() async {
       var backoff = 0;
-      while (true) {
+      while (!_syncLoopsStopped) {
         if (_outboxWakePending) {
           _outboxWakePending = false;
         } else {
           final wake = Completer<void>();
           _outboxWake = wake;
-          await Future.any<void>([
-            Future<void>.delayed(
-              Duration(seconds: _outboxBackoffSeconds[backoff]),
-            ),
-            wake.future,
-          ]);
+          _outboxTimer?.cancel();
+          _outboxTimer = Timer(
+            Duration(seconds: _outboxBackoffSeconds[backoff]),
+            () {
+              if (!wake.isCompleted) wake.complete();
+            },
+          );
+          await wake.future;
+          _outboxTimer?.cancel();
+          _outboxTimer = null;
           if (identical(_outboxWake, wake)) _outboxWake = null;
           _outboxWakePending = false;
         }
+        if (_syncLoopsStopped) break;
         // Сервер только что не отозвался — расходимся сразу, не трогая сеть,
         // и в следующий раз просыпаемся реже.
         if (API.isServerKnownUnreachable) {
@@ -1712,9 +1718,20 @@ extension DataProviderSync on DataProvider {
   }
 
   void startSyncing() {
+    _syncLoopsStopped = false;
     Future.sync(() async {
-      while (true) {
-        await Future.delayed(Duration(seconds: 60));
+      while (!_syncLoopsStopped) {
+        final wake = Completer<void>();
+        _mainSyncWake = wake;
+        _mainSyncTimer?.cancel();
+        _mainSyncTimer = Timer(const Duration(seconds: 60), () {
+          if (!wake.isCompleted) wake.complete();
+        });
+        await wake.future;
+        _mainSyncTimer?.cancel();
+        _mainSyncTimer = null;
+        if (identical(_mainSyncWake, wake)) _mainSyncWake = null;
+        if (_syncLoopsStopped) break;
         if (await GlobalState.hasConnectionToServer) {
           // Отдельного редкого прохода по каталогу ЗИП больше нет: он внутри
           // mainSync и стоит один запрос.

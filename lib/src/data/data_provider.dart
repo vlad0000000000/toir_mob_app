@@ -485,7 +485,11 @@ class DataProvider {
   /// ручном повторе снимает 5–60-секундную паузу, а если цикл в этот момент
   /// уже выполняет шаг, запоминает отложенное пробуждение в `_outboxWakePending`.
   Completer<void>? _outboxWake;
+  Timer? _outboxTimer;
+  Timer? _mainSyncTimer;
+  Completer<void>? _mainSyncWake;
   bool _outboxWakePending = false;
+  bool _syncLoopsStopped = false;
 
   void wakeOutboxLoop() {
     final wake = _outboxWake;
@@ -493,6 +497,30 @@ class DataProvider {
       wake.complete();
     } else {
       _outboxWakePending = true;
+    }
+  }
+
+  /// Останавливает фоновые циклы синхронизации (`startSyncing`,
+  /// `startScanSyncing`) и отменяет активные таймеры.
+  ///
+  /// Используется для чистого завершения E2E-тестов без утечек таймеров.
+  void stopSyncing() {
+    _syncLoopsStopped = true;
+    _accessRefreshTimer?.cancel();
+    _accessRefreshTimer = null;
+    _outboxTimer?.cancel();
+    _outboxTimer = null;
+    final outboxWake = _outboxWake;
+    _outboxWake = null;
+    if (outboxWake != null && !outboxWake.isCompleted) {
+      outboxWake.complete();
+    }
+    _mainSyncTimer?.cancel();
+    _mainSyncTimer = null;
+    final mainWake = _mainSyncWake;
+    _mainSyncWake = null;
+    if (mainWake != null && !mainWake.isCompleted) {
+      mainWake.complete();
     }
   }
 

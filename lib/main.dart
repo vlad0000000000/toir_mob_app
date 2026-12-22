@@ -83,37 +83,41 @@ import 'src/model/user.dart';
 
 bool _adaptersRegistered = false;
 
-void _registerHiveAdapters() {
-  if (_adaptersRegistered) return;
-  Hive.registerAdapter(UserAdapter());
-  Hive.registerAdapter(InventoryAdapter());
-  Hive.registerAdapter(ScanAdapter());
-  Hive.registerAdapter(SessionAdapter());
-  Hive.registerAdapter(TaskAdapter());
-  Hive.registerAdapter(TypicalProblemAdapter());
-  Hive.registerAdapter(PeriodicityRuleAdapter());
-  Hive.registerAdapter(PeriodicTaskAdapter());
-  Hive.registerAdapter(PeriodicTaskPhotoAdapter());
-  Hive.registerAdapter(LocationAdapter());
-  Hive.registerAdapter(EquipmentAdapter());
-  Hive.registerAdapter(CustomRoleAdapter());
-  Hive.registerAdapter(UsageUnitAdapter());
-  Hive.registerAdapter(UsageParameterAdapter());
-  Hive.registerAdapter(MaintenanceRoleAdapter());
-  Hive.registerAdapter(UsageUpdateAdapter());
-  Hive.registerAdapter(CompanyAdapter());
-  Hive.registerAdapter(ResponsibleUserAdapter());
-  Hive.registerAdapter(EquipmentFaultAdapter());
-  Hive.registerAdapter(EquipmentStateAdapter());
-  Hive.registerAdapter(PeriodicTaskRequestAdapter());
-  Hive.registerAdapter(SparePartAdapter());
-  Hive.registerAdapter(RepairAdapter());
-  Hive.registerAdapter(RepairConsumptionAdapter());
-  Hive.registerAdapter(RepairPhotoAdapter());
-  Hive.registerAdapter(RepairNormItemAdapter());
-  Hive.registerAdapter(ConsumptionNormAdapter());
-  Hive.registerAdapter(PendingRepairAdapter());
-  Hive.registerAdapter(PendingRepairUpdateAdapter());
+/// Регистрирует все 29 рукописных Hive-адаптеров приложения.
+///
+/// Единый источник правды для `main()` и сквозных E2E-тестов: при добавлении
+/// нового адаптера он автоматически подхватывается и тестами.
+void registerAllHiveAdapters({bool override = false}) {
+  if (_adaptersRegistered && !override) return;
+  Hive.registerAdapter(UserAdapter(), override: override);
+  Hive.registerAdapter(InventoryAdapter(), override: override);
+  Hive.registerAdapter(ScanAdapter(), override: override);
+  Hive.registerAdapter(SessionAdapter(), override: override);
+  Hive.registerAdapter(TaskAdapter(), override: override);
+  Hive.registerAdapter(TypicalProblemAdapter(), override: override);
+  Hive.registerAdapter(PeriodicityRuleAdapter(), override: override);
+  Hive.registerAdapter(PeriodicTaskAdapter(), override: override);
+  Hive.registerAdapter(PeriodicTaskPhotoAdapter(), override: override);
+  Hive.registerAdapter(LocationAdapter(), override: override);
+  Hive.registerAdapter(EquipmentAdapter(), override: override);
+  Hive.registerAdapter(CustomRoleAdapter(), override: override);
+  Hive.registerAdapter(UsageUnitAdapter(), override: override);
+  Hive.registerAdapter(UsageParameterAdapter(), override: override);
+  Hive.registerAdapter(MaintenanceRoleAdapter(), override: override);
+  Hive.registerAdapter(UsageUpdateAdapter(), override: override);
+  Hive.registerAdapter(CompanyAdapter(), override: override);
+  Hive.registerAdapter(ResponsibleUserAdapter(), override: override);
+  Hive.registerAdapter(EquipmentFaultAdapter(), override: override);
+  Hive.registerAdapter(EquipmentStateAdapter(), override: override);
+  Hive.registerAdapter(PeriodicTaskRequestAdapter(), override: override);
+  Hive.registerAdapter(SparePartAdapter(), override: override);
+  Hive.registerAdapter(RepairAdapter(), override: override);
+  Hive.registerAdapter(RepairConsumptionAdapter(), override: override);
+  Hive.registerAdapter(RepairPhotoAdapter(), override: override);
+  Hive.registerAdapter(RepairNormItemAdapter(), override: override);
+  Hive.registerAdapter(ConsumptionNormAdapter(), override: override);
+  Hive.registerAdapter(PendingRepairAdapter(), override: override);
+  Hive.registerAdapter(PendingRepairUpdateAdapter(), override: override);
   _adaptersRegistered = true;
 }
 
@@ -225,7 +229,7 @@ Future<void> _bootstrapAndRun() async {
     }
     final hiveDir = _resolvedHiveDir;
 
-    _registerHiveAdapters();
+    registerAllHiveAdapters();
 
     Box<String>? openedStringBox;
     Future<Box<T>> openQueueOrGlobalBox<T>(
@@ -672,11 +676,20 @@ Future<void> _bootstrapAndRun() async {
   }
 }
 
-class MyApp extends StatelessWidget {
-  static final _router = GoRouter(
-    navigatorKey: PushNotificationRouter.navigatorKey,
-    routerNeglect: true,
-    redirect: (BuildContext context, GoRouterState state) async {
+/// Создаёт полный [GoRouter] приложения со всеми маршрутами и редиректами.
+///
+/// В продакшене используется единый экземпляр [MyApp._router]; в E2E-тестах
+/// передаётся свежий роутер в `MyApp(dataProvider: ..., router: ...)`, чтобы
+/// каждый сценарий начинал с чистого стека навигации.
+GoRouter createAppRouter({
+  String initialLocation = '/',
+  GlobalKey<NavigatorState>? navigatorKey,
+}) =>
+    GoRouter(
+      initialLocation: initialLocation,
+      navigatorKey: navigatorKey ?? PushNotificationRouter.navigatorKey,
+      routerNeglect: true,
+      redirect: (BuildContext context, GoRouterState state) async {
       final bool isAuthenticated = GlobalState.isAuthorized;
 
       final bool isGoingToProtectedRoute =
@@ -1065,15 +1078,21 @@ class MyApp extends StatelessWidget {
     ],
   );
 
+class MyApp extends StatelessWidget {
+  static final _router = createAppRouter();
+
   final DataProvider dataProvider;
+  final GoRouter? router;
 
   const MyApp({
     super.key,
     required this.dataProvider,
+    this.router,
   });
 
   @override
   Widget build(BuildContext context) {
+    final activeRouter = router ?? _router;
     // return NestedTabNavigationExampleApp();
     // return MyTabApp();
 
@@ -1112,9 +1131,10 @@ class MyApp extends StatelessWidget {
                   // своими листами выбора — см. `showSingleDateSheet` и
                   // `showDateRangeSheet` в `widgets/date_range_sheet.dart`,
                   // а также `_TimeWheelSheet` в форме создания ремонта.
-                  routeInformationProvider: _router.routeInformationProvider,
-                  routeInformationParser: _router.routeInformationParser,
-                  routerDelegate: _router.routerDelegate,
+                  routeInformationProvider:
+                      activeRouter.routeInformationProvider,
+                  routeInformationParser: activeRouter.routeInformationParser,
+                  routerDelegate: activeRouter.routerDelegate,
                   scaffoldMessengerKey: scaffoldMessengerKey,
                   showPerformanceOverlay: false,
                 ),
