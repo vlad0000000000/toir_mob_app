@@ -51,7 +51,6 @@ SIGN_STORE_PASS=unused
 SIGN_KEY_ALIAS=unused
 SIGN_KEY_PASS=unused
 '@ | Set-Content -LiteralPath '.env' -Encoding ascii
-    'app_id: integration-test-only' | Set-Content -LiteralPath 'shorebird.yaml' -Encoding ascii
 
     if ($Offline) { flutter pub get --offline } else { flutter pub get }
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить зависимости Flutter' }
