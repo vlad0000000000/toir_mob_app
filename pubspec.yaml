@@ -76,7 +76,6 @@ flutter:
     # timezone 0.9.4 — 2024a. Грузит utils/company_time.dart.
     - assets/timezone/latest_all.tzf
     - .env
-    - shorebird.yaml
 
 # dart run flutter_launcher_icons
 flutter_launcher_icons:

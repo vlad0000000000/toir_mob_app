@@ -1175,7 +1175,7 @@ Push **без FCM**: `flutter_foreground_task` + локальные уведом
 `mobile_scanner` (QR, beta-версия в проде), `image_picker`,
 `flutter_inappwebview` (база знаний), `url_launcher`, `video_player`
 (онбординг), `flutter_svg`, `flutter_markdown`, `awesome_dialog` (остался только в мёртвом `button_with_select_dialog`), `crypto`
-(md5 для ключей очереди), Shorebird (code push).
+(md5 для ключей очереди).
 
 `crypto` и `http_parser` до августа 2026 импортировались напрямую, но в
 `pubspec.yaml` не значились — приходили транзитивно. Объявлены явно после того,

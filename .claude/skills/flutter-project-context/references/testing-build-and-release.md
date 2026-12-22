@@ -275,10 +275,6 @@ JDK 17). В раннере создаются синтетический `.env` 
 `design`, `docs`, `chore`. Ранние (`updates`, `clean`, `fixes and other`) —
 легаси, не повторять.
 
-**Shorebird (code push)** — `shorebird.yaml`, `auto_update` не отключён, файл в
-assets. Вероятно, поэтому самообновление через `UpdateManager` и выключено.
-CLI не автоматизирован.
-
 ---
 
 ## Файлы, которые нельзя править вручную
@@ -296,7 +292,7 @@ CLI не автоматизирован.
 | `main.dart` (регистрация адаптеров, открытие боксов) | Пропущенный `registerAdapter` = падение при чтении бокса |
 | `model/*.dart` (`read`/`write`) | Несимметричное изменение = потеря данных пользователей |
 | `android/app/build.gradle` | Читает `.env` на этапе конфигурации |
-| `pubspec.yaml`, секция `assets` | `.env` и `shorebird.yaml` должны там остаться |
+| `pubspec.yaml`, секция `assets` | `.env` должен там остаться |
 
 ---
 
