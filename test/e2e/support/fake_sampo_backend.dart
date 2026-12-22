@@ -256,6 +256,40 @@ class FakeSampoBackend {
     usersByUsername[user.username] = user;
   }
 
+  /// Формирует валидный JSON-элемент справочника оборудования в формате API.
+  static Map<String, dynamic> equipmentJson({
+    required int id,
+    required String uuid,
+    required String name,
+    String? typeModel = 'М-100',
+    String? serialNumber = 'SN-001',
+    String state = 'in_operation',
+    String locationUuid = 'loc-1',
+    String locationName = 'Цех 1',
+    String locationType = 'standard',
+    Map<String, dynamic>? division,
+    bool hasOpenRepair = false,
+    List<Map<String, dynamic>> usageParameters = const [],
+    List<Map<String, dynamic>> photos = const [],
+  }) =>
+      {
+        'id': id,
+        'uuid': uuid,
+        'name': name,
+        'type_model': typeModel,
+        'serial_number': serialNumber,
+        'state': state,
+        'location': {
+          'uuid': locationUuid,
+          'name': locationName,
+          'location_type': locationType,
+        },
+        'division': division,
+        'has_open_repair': hasOpenRepair,
+        'usage_parameters': usageParameters,
+        'photos': photos,
+      };
+
   /// Выдаёт валидную пару токенов для [username] (полезно для быстрого входа
   /// в тестах без прохождения UI логина).
   ({String access, String refresh}) issueTokensFor(String username) {

@@ -11,16 +11,20 @@ import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/main.dart';
 import 'package:qr_scan_industry/settings.dart';
 import 'package:qr_scan_industry/src/data/access_session.dart';
+import 'package:qr_scan_industry/src/data/account_data_store.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/data/session_server.dart';
 import 'package:qr_scan_industry/src/design/app_theme.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/http/token_refresher.dart';
+import 'package:qr_scan_industry/src/login/login_screen.dart';
 import 'package:qr_scan_industry/src/login/sign_out.dart';
 import 'package:qr_scan_industry/src/model/mobile_build.dart';
 import 'package:qr_scan_industry/src/notifications/announcements_service.dart';
 import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
 import 'package:qr_scan_industry/src/notifications/push/push_notifications_controller.dart';
 import 'package:qr_scan_industry/src/utils/company_time.dart';
+import 'package:qr_scan_industry/strings.dart';
 
 import '../../support/test_data_provider.dart';
 import 'fake_sampo_backend.dart';
@@ -57,6 +61,8 @@ class E2EAppHarness {
   static Future<E2EAppHarness> create({
     bool seedDefaultWalker = true,
     bool onboardingCompleted = true,
+    String initialLocation = '/',
+    void Function(FakeSampoBackend backend)? configureBackend,
   }) async {
     TestWidgetsFlutterBinding.ensureInitialized();
     _installPlatformChannelMocks();
@@ -69,6 +75,7 @@ class E2EAppHarness {
     final backend = await FakeSampoBackend.start(
       seedDefaultWalker: seedDefaultWalker,
     );
+    configureBackend?.call(backend);
     final hiveDir = await Directory.systemTemp.createTemp('sampo_e2e_');
 
     dotenv.testLoad(
@@ -83,6 +90,16 @@ APP_VERSION_NAME=1.0.0
     API.baseUrl = backend.baseUrl;
     API.simulateOffline = false;
     API.retryConnectionNow();
+    // Фиксируем сборку синхронно, чтобы статический Future MobileBuild._current
+    // не залипал в FakeAsync-зоне предыдущего теста между тестами в изоляте.
+    MobileBuild.setCurrentForTesting(
+      const MobileBuild(
+        platform: 'android',
+        packageName: 'local.sampo.mobile.e2e',
+        buildNumber: 100,
+        versionName: '1.0.0',
+      ),
+    );
 
     final harness = E2EAppHarness._(
       backend: backend,
@@ -90,7 +107,7 @@ APP_VERSION_NAME=1.0.0
       previousHttpOverrides: previousHttpOverrides,
     );
     await harness._openProviderAndWire(
-      initialLocation: '/',
+      initialLocation: initialLocation,
       onboardingCompleted: onboardingCompleted,
     );
     return harness;
@@ -103,11 +120,15 @@ APP_VERSION_NAME=1.0.0
     Future<void> Function(E2EAppHarness harness) body, {
     bool seedDefaultWalker = true,
     bool onboardingCompleted = true,
+    String initialLocation = '/',
+    void Function(FakeSampoBackend backend)? configureBackend,
   }) async {
     final harness = await tester.runAsync(
       () => E2EAppHarness.create(
         seedDefaultWalker: seedDefaultWalker,
         onboardingCompleted: onboardingCompleted,
+        initialLocation: initialLocation,
+        configureBackend: configureBackend,
       ),
     );
     expect(harness, isNotNull);
@@ -116,6 +137,7 @@ APP_VERSION_NAME=1.0.0
       await body(harness);
     } finally {
       await harness.finish(tester);
+      await tester.runAsync(harness.dispose);
     }
   }
 
@@ -128,17 +150,37 @@ APP_VERSION_NAME=1.0.0
       registerAllHiveAdapters();
     }
 
-    dataProvider = await testDataProvider();
+    dataProvider = await testDataProvider(activeAccountScope: noAccountScope);
     GlobalState.dataProvider = dataProvider;
     Settings.dataProvider = dataProvider;
-    // При холодном перезапуске с сохранённой сессией открываем боксы именно
-    // вошедшей учётки (как делает main.dart через AccountDataStore).
+    // При холодном перезапуске с сохранённой сессией проверяем, не сменился
+    // ли сервер (как делает main.dart), и открываем боксы вошедшей учётки.
     final restored = GlobalState.authUser;
     if (restored != null) {
-      await dataProvider.ensureAccountScope(
-        restored.uuid,
-        username: restored.username,
-      );
+      final stored = dataProvider.authUserServer ??
+          dataProvider.userServer(restored.username);
+      if (stored == null) {
+        await dataProvider.rememberUserServer(restored.username);
+        await dataProvider.rememberAuthUserServer();
+        await dataProvider.ensureAccountScope(
+          restored.uuid,
+          username: restored.username,
+        );
+      } else if (!isSameServer(stored: stored, current: API.baseUrl)) {
+        await signOut();
+        dataProvider.pendingSessionNotice = SessionEndNotice(
+          SessionEndReason.serverChanged,
+          restored.username,
+        );
+      } else {
+        if (dataProvider.authUserServer == null) {
+          await dataProvider.rememberAuthUserServer();
+        }
+        await dataProvider.ensureAccountScope(
+          restored.uuid,
+          username: restored.username,
+        );
+      }
     }
     if (onboardingCompleted != null) {
       Settings.onboardingCompleted = onboardingCompleted;
@@ -297,10 +339,8 @@ APP_VERSION_NAME=1.0.0
 
     final watch = Stopwatch()..start();
     while (!completed && watch.elapsed < timeout) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
-      );
-      await tester.pump(const Duration(milliseconds: 20));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 5));
     }
     if (!completed) {
       throw TimeoutException('awaitAsync timed out after $timeout');
@@ -322,16 +362,20 @@ APP_VERSION_NAME=1.0.0
     var quietTicks = 0;
     var lastRequestCount = backend.requests.length;
     while (watch.elapsed < timeout) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 16));
       final currentCount = backend.requests.length;
       if (backend.inFlightCount == 0 &&
           currentCount == lastRequestCount &&
-          !NotificationsService.instance.isLoading.value) {
+          !NotificationsService.instance.isLoading.value &&
+          !dataProvider.isLoading) {
         quietTicks++;
-        if (quietTicks >= 3) break;
+        if (quietTicks >= 5) break;
+        // Короткая пауза в тихих тиках даёт добежать очередям записи Hive
+        // (CacheCommitQueue) после последнего HTTP-ответа до Hive.close().
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
       } else {
         lastRequestCount = currentCount;
         quietTicks = 0;
@@ -342,10 +386,14 @@ APP_VERSION_NAME=1.0.0
   /// Перезапускает приложение «на холодную» поверх того же каталога Hive:
   /// размонтирует виджеты, ждёт завершения фоновых запросов, закрывает боксы
   /// и открывает приложение заново.
+  ///
+  /// [overrideBaseUrl] позволяет смоделировать смену `API_ENDPOINT` между
+  /// запусками (для проверки сценария `SessionEndReason.serverChanged`).
   Future<void> reopenColdStart(
     WidgetTester tester, {
     String initialLocation = '/',
     Size surfaceSize = const Size(390, 844),
+    String? overrideBaseUrl,
   }) async {
     _detachListeners();
     _clearApiCallbacks();
@@ -359,11 +407,33 @@ APP_VERSION_NAME=1.0.0
     AnnouncementsService.instance.onLogout();
 
     await awaitAsync(tester, Hive.close());
+    if (overrideBaseUrl != null) {
+      API.baseUrl = overrideBaseUrl;
+    }
     await awaitAsync(
       tester,
       _openProviderAndWire(initialLocation: initialLocation),
     );
     await pumpApp(tester, surfaceSize: surfaceSize);
+  }
+
+  /// Заполняет форму [LoginScreen] и нажимает «Войти».
+  Future<void> submitLoginForm(
+    WidgetTester tester, {
+    required String username,
+    required String password,
+  }) async {
+    await waitUntilFound(tester, find.byType(LoginScreen));
+    final fields = find.descendant(
+      of: find.byType(LoginScreen),
+      matching: find.byType(TextFormField),
+    );
+    expect(fields, findsNWidgets(2));
+    await tester.enterText(fields.first, username);
+    await tester.enterText(fields.last, password);
+    final submit = find.widgetWithText(ElevatedButton, Strings.login);
+    await tester.ensureVisible(submit);
+    await tester.tap(submit);
   }
 
   /// Переводит приложение в офлайн-режим (имитация отсутствия сети).
@@ -397,10 +467,10 @@ APP_VERSION_NAME=1.0.0
   Future<void> pumpFrames(
     WidgetTester tester, {
     int count = 5,
-    Duration step = const Duration(milliseconds: 50),
+    Duration step = const Duration(milliseconds: 20),
   }) async {
     for (var i = 0; i < count; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pump(step);
     }
   }
@@ -415,10 +485,32 @@ APP_VERSION_NAME=1.0.0
   }) async {
     final watch = Stopwatch()..start();
     while (finder.evaluate().isEmpty && watch.elapsed < timeout) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    if (finder.evaluate().isEmpty) {
+      final recentReqs = backend.requests
+          .reversed
+          .take(10)
+          .toList()
+          .reversed
+          .map((r) => '${r.method} ${r.path}')
+          .join(', ');
+      final texts = tester
+          .widgetList<Text>(find.byType(Text))
+          .map((t) => t.data)
+          .whereType<String>()
+          .take(12)
+          .join(' | ');
+      final diag =
+          'route=${router.location}; auth=${GlobalState.isAuthorized}; '
+          'recentRequests=[$recentReqs]; visibleTexts=[$texts]';
+      expect(
+        finder,
+        findsAtLeastNWidgets(1),
+        reason: reason == null ? diag : '$reason ($diag)',
       );
-      await tester.pump(const Duration(milliseconds: 50));
+      return;
     }
     expect(finder, findsAtLeastNWidgets(1), reason: reason);
   }
@@ -432,17 +524,15 @@ APP_VERSION_NAME=1.0.0
   }) async {
     final watch = Stopwatch()..start();
     while (finder.evaluate().isNotEmpty && watch.elapsed < timeout) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 25)),
-      );
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 16));
     }
     expect(finder, findsNothing, reason: reason);
   }
 
   /// Останавливает фоновые задачи и ждёт завершения летящих HTTP-запросов
   /// перед выходом из `testWidgets`, чтобы не оставалось незавершённых
-  /// FakeTimer'ов (`.timeout()` / keep-alive) при проверке инвариантов Flutter.
+  /// FakeTimer'ов (`.timeout()` / keep-alive) и висящих очередей синглтонов.
   Future<void> finish(WidgetTester tester) async {
     _detachListeners();
     _clearApiCallbacks();
@@ -450,10 +540,17 @@ APP_VERSION_NAME=1.0.0
     await tester.pumpWidget(const SizedBox.shrink());
     await waitForNetworkIdle(tester);
     NotificationsService.instance.onLogout();
+    NotificationsService.instance.isLoading.value = false;
     AnnouncementsService.instance.onLogout();
+    // Дожидаемся завершения цепочки _serialized в синглтоне
+    // PushNotificationsController до выхода из FakeAsync-зоны этого теста,
+    // иначе следующий тест в том же изоляте повиснет на _lifecycle.
+    await awaitAsync(tester, PushNotificationsController.instance.stop());
     // Прокручиваем FakeAsync вперёд на случай, если остался короткий таймер
-    // дебаунса/keep-alive, и закрываем боксы с обеих сторон event loop.
-    await tester.pump(const Duration(seconds: 1));
+    // дебаунса/keep-alive или таймаут пинга API.isAlive (5 с), и закрываем
+    // боксы с обеих сторон event loop.
+    await tester.pump(const Duration(seconds: 6));
+    await waitForNetworkIdle(tester);
     await awaitAsync(tester, Hive.close());
   }
 
@@ -465,10 +562,14 @@ APP_VERSION_NAME=1.0.0
     _clearApiCallbacks();
     dataProvider.stopSyncing();
     NotificationsService.instance.onLogout();
+    NotificationsService.instance.isLoading.value = false;
     AnnouncementsService.instance.onLogout();
+    await PushNotificationsController.instance.stop();
     if (dataProvider.userBox.isOpen) {
       GlobalState.authUser = null;
     }
+    GlobalState.invalidateConnectionCache();
+    MobileBuild.setCurrentForTesting(null);
     API.simulateOffline = false;
     API.retryConnectionNow();
     HttpOverrides.global = _previousHttpOverrides;
