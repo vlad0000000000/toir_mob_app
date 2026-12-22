@@ -59,7 +59,7 @@ These break user data or the build if ignored. Full detail lives in the skill.
 ```bash
 flutter pub get
 flutter analyze --no-pub --no-fatal-infos   # baseline: 87 infos, 0 warnings/errors; any warning/error is a regression
-flutter test --timeout=30s                  # baseline: green, 1275 tests in 122 files (1228 unit/widget + 47 E2E)
+flutter test --timeout=30s                  # baseline: green, 1277 tests in 122 files (1228 unit/widget + 49 E2E)
 flutter run -d <device>
 ```
 
@@ -67,8 +67,8 @@ Unified verification runner (Windows PowerShell, mirrors backend `scripts/e54.py
 
 ```powershell
 .\scripts\mobile_check.ps1 -Area auto                              # analyze + tests for files changed vs origin/toir-prod
-.\scripts\mobile_check.ps1 -Area e2e                               # analyze + all 47 Level-2 E2E tests (~15–20s)
-.\scripts\mobile_check.ps1 -Area all                               # analyze + full 1275-test suite
+.\scripts\mobile_check.ps1 -Area e2e                               # analyze + all 49 Level-2 E2E tests (~15–20s)
+.\scripts\mobile_check.ps1 -Area all                               # analyze + full 1277-test suite
 .\scripts\mobile_check.ps1 -Area e2e -WithAndroid -DeviceId emulator-5554  # + Android emulator smoke
 ```
 

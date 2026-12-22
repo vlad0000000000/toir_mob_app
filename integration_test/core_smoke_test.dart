@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:qr_scan_industry/global_state.dart';
@@ -15,7 +16,10 @@ import 'package:qr_scan_industry/src/data/hive_storage_location.dart';
 import 'package:qr_scan_industry/src/data/repair_photo_files.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/login/login_screen.dart';
+import 'package:qr_scan_industry/src/model/pending_repair.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
+import 'package:qr_scan_industry/src/notifications/announcements_service.dart';
+import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
 import 'package:qr_scan_industry/src/qr/qa_actions.dart';
 import 'package:qr_scan_industry/src/qr/qr_result_screen.dart';
 import 'package:qr_scan_industry/src/qr/rejected_queue_screen.dart';
@@ -69,6 +73,9 @@ void main() {
     ];
     addTearDown(() async {
       API.simulateOffline = false;
+      GlobalState.dataProvider.stopSyncing();
+      NotificationsService.instance.onLogout();
+      AnnouncementsService.instance.onLogout();
       await backend.close();
     });
 
@@ -77,10 +84,16 @@ void main() {
     API.retryConnectionNow();
 
     await app.main();
-    await tester.pumpAndSettle();
+    await _waitFor(tester, find.byType(LoginScreen));
 
-    // Пропускаем онбординг на тестовом устройстве и отключаем фоновый сервис.
+    // Пропускаем онбординг именно в персональном accountStateBox учётки walker-1
+    // и отключаем фоновый push-сервис (чтобы Android 13+ не поднял системный диалог).
+    await GlobalState.dataProvider.ensureAccountScope(
+      'walker-1',
+      username: 'walker1',
+    );
     Settings.onboardingCompleted = true;
+    await GlobalState.dataProvider.ensureAccountScope(null);
     Settings.pushEnabled = false;
 
     // Выполняем вход через настоящий UI LoginScreen.
@@ -118,15 +131,9 @@ void main() {
     final machine = GlobalState.dataProvider.inventoryRecords.firstWhere(
       (e) => e.uuid == 'eq-smoke-1',
     );
-    Navigator.of(tester.element(find.byType(QRActions))).push(
-      PageRouteBuilder<void>(
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, __, ___) => QRResultScreen(
-          machine,
-          openDateTime: DateTime.now().toUtc().toIso8601String(),
-        ),
-      ),
+    GoRouter.of(tester.element(find.byType(QRActions))).push(
+      '/qr_result',
+      extra: machine,
     );
     await _waitFor(tester, find.byType(QRResultScreen));
 
@@ -138,9 +145,10 @@ void main() {
     await tester.tap(sendBtn);
     await _waitFor(tester, find.text('Отправить осмотр?'));
     await tester.tap(find.text('Отправить').last);
+    await _waitForGone(tester, find.byType(QRResultScreen));
     await _waitFor(tester, find.byType(QRActions));
 
-    await GlobalState.dataProvider.syncScans();
+    await GlobalState.dataProvider.syncScansFresh(requeuePendingNow: true);
     await _waitForCondition(
       tester,
       () => backend
@@ -149,7 +157,8 @@ void main() {
       reason: 'Ожидалась отправка осмотра на локальный сервер',
     );
 
-    // 3. Проверка реальной файловой системы Android: сохранение фото в repair_photos/.
+    // 3. Реальная ФС Android: сохранение фото в repair_photos/ + отправка ремонта с фото.
+    final dp = GlobalState.dataProvider;
     final savedPhotoPath = await RepairPhotoFiles.save(
       Uint8List.fromList(FakeSampoBackend.validPngBytes),
     );
@@ -157,10 +166,33 @@ void main() {
     final savedPhotoFile = File(savedPhotoPath);
     expect(savedPhotoFile.existsSync(), isTrue);
     expect(savedPhotoFile.lengthSync(), greaterThan(0));
+
+    final smokeRepair = PendingRepair(
+      localId: 'smoke-repair-${DateTime.now().microsecondsSinceEpoch}',
+      equipmentUuid: 'eq-smoke-1',
+      equipmentName: 'Компрессор Android Smoke',
+      startedAt: DateTime.now().toUtc(),
+      createdAt: DateTime.now().toUtc(),
+      comment: 'Android smoke ремонт с фото',
+      createComment: 'Android smoke ремонт с фото',
+      photoPaths: [savedPhotoPath],
+      ownerUuid: GlobalState.authUser?.uuid,
+      ownerServer: backend.baseUrl,
+    );
+    await dp.addPendingRepair(smokeRepair);
+    await dp.syncPendingRepairsFresh();
+    await _waitForCondition(
+      tester,
+      () =>
+          backend.requestsFor('/v1/repairs/', method: 'POST').isNotEmpty &&
+          backend.requests
+              .any((r) => r.method == 'POST' && r.path.endsWith('/photos')) &&
+          !dp.pendingRepairs.any((r) => r.localId == smokeRepair.localId),
+      reason: 'Ожидалось создание ремонта и загрузка фото из repair_photos/',
+    );
     await RepairPhotoFiles.delete(savedPhotoPath);
 
     // 4. Офлайн-осмотр -> сохранение в Hive -> возврат связи -> досылка очереди.
-    final dp = GlobalState.dataProvider;
     final postsBeforeOffline = backend
         .requestsFor('/v1/company/fault_inspections/', method: 'POST')
         .length;
@@ -178,17 +210,17 @@ void main() {
 
     API.simulateOffline = false;
     API.retryConnectionNow();
-    await dp.syncScans();
+    await dp.syncScansFresh(requeuePendingNow: true);
     await _waitForCondition(
       tester,
       () =>
           backend
-              .requestsFor('/v1/company/fault_inspections/', method: 'POST')
-              .length >
-          postsBeforeOffline,
-      reason: 'Офлайн-осмотр должен уйти на сервер после возврата связи',
+                  .requestsFor('/v1/company/fault_inspections/', method: 'POST')
+                  .length >
+              postsBeforeOffline &&
+          !dp.scanBox.containsKey(offlineScan.key()),
+      reason: 'Офлайн-осмотр должен уйти на сервер и очиститься из scanBox',
     );
-    expect(dp.scanBox.containsKey(offlineScan.key()), isFalse);
 
     // 5. Экран «Ошибки отправки» -> ScanConflictScreen -> PhotoViewerSheet.
     final rejectedScan = Scan(
@@ -203,7 +235,7 @@ void main() {
     );
     await dp.scanBox.put(rejectedScan.key(), rejectedScan);
     dp.refreshRejectedScansCount();
-    await tester.pumpAndSettle();
+    await _pumpSteps(tester);
 
     await _waitFor(tester, find.text(RejectedQueueStrings.bannerTitle));
     await tester.tap(find.text(RejectedQueueStrings.bannerTitle));
@@ -224,6 +256,12 @@ void main() {
   });
 }
 
+Future<void> _pumpSteps(WidgetTester tester, {int count = 4}) async {
+  for (var i = 0; i < count; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
 Future<void> _waitFor(
   WidgetTester tester,
   Finder finder, {
@@ -234,7 +272,19 @@ Future<void> _waitFor(
     await tester.pump(const Duration(milliseconds: 100));
   }
   expect(finder, findsAtLeastNWidgets(1));
-  await tester.pumpAndSettle();
+  await _pumpSteps(tester);
+}
+
+Future<void> _waitForGone(
+  WidgetTester tester,
+  Finder finder, {
+  Duration timeout = const Duration(seconds: 10),
+}) async {
+  final watch = Stopwatch()..start();
+  while (finder.evaluate().isNotEmpty && watch.elapsed < timeout) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  expect(finder, findsNothing);
 }
 
 Future<void> _waitForCondition(

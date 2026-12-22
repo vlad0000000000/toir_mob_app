@@ -89,13 +89,21 @@ try {
 
     foreach ($file in 'pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml',
         'android/build.gradle', 'android/settings.gradle', 'android/gradle.properties',
-        'android/gradlew', 'android/gradlew.bat', 'android/app/build.gradle') {
+        'android/app/build.gradle') {
         $dstFile = Join-Path $stage $file
         $dstParent = Split-Path -Parent $dstFile
         if (-not (Test-Path -LiteralPath $dstParent)) {
             New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
         }
         Copy-Item -LiteralPath (Join-Path $project $file) -Destination $dstFile -Force
+    }
+    # gradlew / gradlew.bat перечислены в android/.gitignore: на свежем клоне их нет,
+    # и `flutter build apk` внутри stage создаст их сам.
+    foreach ($wrapper in 'android/gradlew', 'android/gradlew.bat') {
+        $srcWrapper = Join-Path $project $wrapper
+        if (Test-Path -LiteralPath $srcWrapper) {
+            Copy-Item -LiteralPath $srcWrapper -Destination (Join-Path $stage $wrapper) -Force
+        }
     }
 
     # Подключаем integration_test только в изолированной тестовой сборке:
@@ -153,9 +161,27 @@ SIGN_KEY_PASS=unused
         default { throw "Неподдерживаемая архитектура эмулятора: $abi" }
     }
 
+    function Clear-IntegrationAppData {
+        # В Windows PowerShell 5.1 перенаправление `2>$null` при $ErrorActionPreference='Stop'
+        # роняет скрипт на любой записи в stderr (например, если пакет ещё не установлен).
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $installed = @(& adb -s $DeviceId shell pm list packages local.sampo.mobile.integration 2>&1 | ForEach-Object { $_.ToString() })
+            if ($LASTEXITCODE -eq 0 -and ($installed -join "`n") -match 'package:local\.sampo\.mobile\.integration') {
+                & adb -s $DeviceId shell pm clear local.sampo.mobile.integration 2>&1 | Out-Null
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
     Write-Host "Запуск Android интеграционных тестов ($($testTargets.Count) шт.): $($testTargets -join ', ')"
     foreach ($test in $testTargets) {
         Write-Host "`n=== Android integration test: $test ==="
+        # Очищаем Hive/SharedPreferences пакета перед каждым тестом, чтобы предыдущий
+        # тест (например, core_smoke_test) не оставил авторизованную сессию следующему.
+        Clear-IntegrationAppData
         # Из готового APK Flutter читает фактический ID для запуска и удаления.
         flutter build apk --debug --no-pub --target $test --target-platform $platform
         if ($LASTEXITCODE -ne 0) { throw "Не удалось собрать тестовый APK для $test" }

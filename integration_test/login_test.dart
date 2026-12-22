@@ -3,10 +3,13 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/main.dart' as app;
 import 'package:qr_scan_industry/settings.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/login/login_screen.dart';
+import 'package:qr_scan_industry/src/notifications/announcements_service.dart';
+import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
 import 'package:qr_scan_industry/src/qr/qa_actions.dart';
 import 'package:qr_scan_industry/strings.dart';
 
@@ -24,16 +27,30 @@ void main() {
       expect(dotenv.env['API_ENDPOINT'], 'http://127.0.0.1');
 
       final backend = await FakeSampoBackend.start();
-      addTearDown(backend.close);
+      addTearDown(() async {
+        API.simulateOffline = false;
+        GlobalState.dataProvider.stopSyncing();
+        NotificationsService.instance.onLogout();
+        AnnouncementsService.instance.onLogout();
+        await backend.close();
+      });
       API.baseUrl = backend.baseUrl;
       API.simulateOffline = false;
       API.retryConnectionNow();
 
       await app.main();
-      await tester.pumpAndSettle();
+      await _waitFor(tester, find.byType(LoginScreen));
 
-      // Пропускаем онбординг на тестовом эмуляторе, чтобы вход сразу открывал QRActions.
+      // Пропускаем онбординг именно в персональном accountStateBox учётки walker-1
+      // и отключаем фоновый push-сервис, чтобы на Android 13+ не вылезал системный
+      // диалог POST_NOTIFICATIONS.
+      await GlobalState.dataProvider.ensureAccountScope(
+        'walker-1',
+        username: 'walker1',
+      );
       Settings.onboardingCompleted = true;
+      await GlobalState.dataProvider.ensureAccountScope(null);
+      Settings.pushEnabled = false;
 
       final screen = find.byType(LoginScreen);
       expect(screen, findsOneWidget);
@@ -53,7 +70,7 @@ void main() {
       await _waitFor(tester, rejection);
 
       await tester.tap(find.text(DialogStrings.understand));
-      await tester.pumpAndSettle();
+      await _waitForGone(tester, rejection);
       expect(rejection, findsNothing);
       expect(screen, findsOneWidget);
       expect(tester.widget<ElevatedButton>(submit).onPressed, isNotNull);
@@ -87,5 +104,19 @@ Future<void> _waitFor(
     await tester.pump(const Duration(milliseconds: 100));
   }
   expect(finder, findsAtLeastNWidgets(1));
-  await tester.pumpAndSettle();
+  for (var i = 0; i < 4; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
+Future<void> _waitForGone(
+  WidgetTester tester,
+  Finder finder, {
+  Duration timeout = const Duration(seconds: 10),
+}) async {
+  final watch = Stopwatch()..start();
+  while (finder.evaluate().isNotEmpty && watch.elapsed < timeout) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  expect(finder, findsNothing);
 }

@@ -75,9 +75,24 @@ jobs:
       - name: Run full test suite (unit, widget, and Level 2 E2E)
         run: flutter test --timeout=30s
 
+      - name: Cache Gradle packages and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/build.gradle', 'android/app/build.gradle', 'android/settings.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
       - name: Build Android debug APK
         run: flutter build apk --debug --no-pub
 
       - name: Verify release runtime classpath has no test/kxml2 leaks
         working-directory: android
-        run: ./gradlew verifyReleaseRuntimeClasspath
+        run: |
+          chmod +x gradlew
+          ./gradlew verifyReleaseRuntimeClasspath

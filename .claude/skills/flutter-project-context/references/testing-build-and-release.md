@@ -7,7 +7,7 @@
 | Flutter | **3.29.0** stable |
 | Dart | 3.7.0 |
 | JDK | **17 — обязательно** (Gradle 8.x поддерживает Java ≤ 20, JDK 21 ломает сборку) |
-| AGP / Kotlin | 8.1.1 / 2.1.10 |
+| AGP / Kotlin | 8.1.1 / 2.1.0 |
 | compileSdk / NDK | 35 / 26.3.11579264 |
 | Пакет Dart | `qr_scan_industry` |
 
@@ -168,8 +168,8 @@ dart format lib/src/путь/к/файлу.dart      # только файлы, 
 
 ### Тесты
 
-`flutter test --timeout=30s` **зелёный: 1275 тестов в 122 файлах** (1228 unit/widget
-в 116 файлах + 47 сквозных E2E-тестов Уровня 2 в 6 файлах `test/e2e/`).
+`flutter test --timeout=30s` **зелёный: 1277 тестов в 122 файлах** (1228 unit/widget
+в 116 файлах + 49 сквозных E2E-тестов Уровня 2 в 6 файлах `test/e2e/`).
 
 #### Уровень 1 — Unit и widget тесты (`test/*_test.dart`)
 

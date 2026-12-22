@@ -29,7 +29,9 @@
     # Пропустить flutter analyze (для быстрых итераций во время отладки).
     [switch] $SkipAnalyze,
 
-    # Таймаут одного теста в flutter test (секунды).
+    # Базовый таймаут одного теста в flutter test (секунды).
+    # Примечание: в dart_test.yaml для тега `e2e` задано `timeout: 2x`,
+    # поэтому при значении 30s E2E-тесты фактически получают 60s.
     [int] $TimeoutSeconds = 30
 )
 
@@ -67,9 +69,21 @@ function Get-ChangedFiles {
     param([string] $BaseRef)
     $changed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-    $verify = Invoke-NativeCapture -Command 'git' -Arguments @('rev-parse', '--verify', '--quiet', $BaseRef)
-    if ($verify.ExitCode -eq 0) {
-        $diffRes = Invoke-NativeCapture -Command 'git' -Arguments @('diff', '--name-only', "$BaseRef...HEAD")
+    $resolvedRef = $null
+    $candidates = @($BaseRef)
+    if ($BaseRef -eq 'origin/toir-prod') {
+        $candidates += 'toir-prod'
+    }
+    foreach ($candidate in $candidates) {
+        $verify = Invoke-NativeCapture -Command 'git' -Arguments @('rev-parse', '--verify', '--quiet', $candidate)
+        if ($verify.ExitCode -eq 0) {
+            $resolvedRef = $candidate
+            break
+        }
+    }
+
+    if ($resolvedRef) {
+        $diffRes = Invoke-NativeCapture -Command 'git' -Arguments @('diff', '--name-only', "$resolvedRef...HEAD")
         if ($diffRes.ExitCode -eq 0) {
             foreach ($line in $diffRes.Lines) {
                 $trimmed = $line.Trim()
@@ -91,7 +105,10 @@ function Get-ChangedFiles {
         }
     }
 
-    return @($changed)
+    return @{
+        Files       = @($changed)
+        ResolvedRef = $resolvedRef
+    }
 }
 
 function Resolve-AutoSelection {
@@ -100,8 +117,13 @@ function Resolve-AutoSelection {
     $tags = New-Object 'System.Collections.Generic.HashSet[string]'
     $unitTargets = New-Object 'System.Collections.Generic.HashSet[string]'
     $runAllE2e = $false
+    $runAndroidAnalyze = $false
 
     foreach ($file in $Files) {
+        if ($file -match '^integration_test/') {
+            $runAndroidAnalyze = $true
+            continue
+        }
         if ($file -match '^test/[^/]+_test\.dart$' -and (Test-Path -LiteralPath (Join-Path $projectRoot $file))) {
             [void]$unitTargets.Add($file)
             continue
@@ -109,12 +131,19 @@ function Resolve-AutoSelection {
         if ($file -match '^test/e2e/support/' -or
             $file -eq 'lib/main.dart' -or
             $file -eq 'lib/global_state.dart' -or
+            $file -eq 'lib/strings.dart' -or
+            $file -eq 'lib/settings.dart' -or
             $file -eq 'lib/src/http/api.dart' -or
             $file -eq 'lib/src/data/data_provider.dart' -or
+            $file -eq 'lib/src/qr/qa_actions.dart' -or
+            $file -match '^lib/src/(design|widgets|app_bar|utils)/' -or
+            $file -match '^lib/src/data/(account_data_store|hive_storage_location|repair_photo_files|session_server|mobile_installation|inspection_submission_journal)' -or
             $file -eq 'pubspec.yaml') {
             $runAllE2e = $true
             continue
         }
+
+        $matchedKnown = $false
         if ($file -match '^test/e2e/auth_and_access_e2e_test\.dart$' -or
             $file -match '^lib/src/login/' -or
             $file -match '^lib/src/model/access_profile' -or
@@ -122,6 +151,7 @@ function Resolve-AutoSelection {
             $file -match '^lib/src/http/(auth_api|token_refresher)') {
             [void]$tags.Add('e2e_auth')
             [void]$tags.Add('e2e_access')
+            $matchedKnown = $true
         }
         if ($file -match '^test/e2e/inspections_and_tasks_e2e_test\.dart$' -or
             $file -match '^lib/src/(tasks|ppr)/' -or
@@ -129,15 +159,26 @@ function Resolve-AutoSelection {
             ($file -match '^lib/src/qr/' -and $file -notmatch 'rejected_|conflict')) {
             [void]$tags.Add('e2e_inspections')
             [void]$tags.Add('e2e_tasks')
+            if ($file -eq 'lib/src/qr/qr_result_screen.dart') {
+                # На QRResultScreen завязан сценарий 5c (HoldsSessionSignOut) из e2e_auth.
+                [void]$tags.Add('e2e_auth')
+            }
+            $matchedKnown = $true
         }
-        if ($file -match '^test/e2e/repairs_and_spare_parts_e2e_test\.dart$' -or
-            $file -match '^lib/src/repairs/' -or
+        if ($file -match '^test/e2e/repairs_and_spare_parts_e2e_test\.dart$') {
+            [void]$tags.Add('e2e_repairs')
+            [void]$tags.Add('e2e_spare_parts')
+            $matchedKnown = $true
+        }
+        if ($file -match '^lib/src/repairs/' -or
             $file -match '^lib/src/http/repair_api') {
             [void]$tags.Add('e2e_repairs')
+            $matchedKnown = $true
         }
         if ($file -match '^lib/src/spare_parts/' -or
             $file -match '^lib/src/http/spare_part_api') {
             [void]$tags.Add('e2e_spare_parts')
+            $matchedKnown = $true
         }
         if ($file -match '^test/e2e/offline_and_conflicts_e2e_test\.dart$' -or
             $file -match '^lib/src/data/data_provider_outbox' -or
@@ -145,6 +186,7 @@ function Resolve-AutoSelection {
             $file -match '^lib/src/repairs/repair_conflict' -or
             $file -match '^lib/src/model/(scan|pending_)') {
             [void]$tags.Add('e2e_offline')
+            $matchedKnown = $true
         }
         if ($file -match '^test/e2e/notifications_and_sync_e2e_test\.dart$' -or
             $file -match '^lib/src/notifications/' -or
@@ -152,13 +194,19 @@ function Resolve-AutoSelection {
             $file -match '^lib/src/http/(notifications_api|announcements_api|sync_page|mobile_api)' -or
             $file -match '^lib/src/widgets/support_status_banner') {
             [void]$tags.Add('e2e_notifications')
+            $matchedKnown = $true
+        }
+        # Безопасный fallback: любой нераспознанный Dart-файл из lib/ запускает полный E2E.
+        if (-not $matchedKnown -and $file -match '^lib/.*\.dart$') {
+            $runAllE2e = $true
         }
     }
 
     return @{
-        RunAllE2e   = $runAllE2e
-        Tags        = @($tags)
-        UnitTargets = @($unitTargets)
+        RunAllE2e         = $runAllE2e
+        RunAndroidAnalyze = $runAndroidAnalyze
+        Tags              = @($tags)
+        UnitTargets       = @($unitTargets)
     }
 }
 
@@ -176,20 +224,23 @@ function Invoke-FlutterTestStep {
     $stepWatch.Stop()
 
     $passedCount = 0
+    $skippedCount = 0
     $failedCount = 0
     foreach ($text in $output) {
         Write-Host $text
-        if ($text -match '\+(\d+)(?:\s+-(\d+))?:') {
+        if ($text -match '\+(\d+)(?:\s+~(\d+))?(?:\s+-(\d+))?:') {
             $passedCount = [int]$Matches[1]
-            if ($Matches[2]) { $failedCount = [int]$Matches[2] }
+            if ($Matches[2]) { $skippedCount = [int]$Matches[2] }
+            if ($Matches[3]) { $failedCount = [int]$Matches[3] }
         }
     }
     if ($exitCode -ne 0) {
-        throw "Шаг '$Label' завершился с ошибкой (exit=$exitCode, passed=$passedCount, failed=$failedCount)"
+        throw "Шаг '$Label' завершился с ошибкой (exit=$exitCode, passed=$passedCount, skipped=$skippedCount, failed=$failedCount)"
     }
     return @{
         Label   = $Label
         Passed  = $passedCount
+        Skipped = $skippedCount
         Seconds = [math]::Round($stepWatch.Elapsed.TotalSeconds, 1)
     }
 }
@@ -273,9 +324,16 @@ try {
             $testSummaries.Add((Invoke-FlutterTestStep -Label 'E2E: notifications, SSE & sync' -Arguments @('test', 'test/e2e', '-t', 'e2e_notifications', $timeoutArg)))
         }
         'auto' {
-            $changed = Get-ChangedFiles -BaseRef $Base
+            $changedInfo = Get-ChangedFiles -BaseRef $Base
+            $changed = $changedInfo.Files
+            $resolvedBase = $changedInfo.ResolvedRef
             $sel = Resolve-AutoSelection -Files $changed
-            Write-Host "Изменено файлов относительно '$Base': $($changed.Count)"
+            if ($resolvedBase) {
+                Write-Host "Изменено файлов относительно '$resolvedBase': $($changed.Count)"
+            } else {
+                Write-Host "ВНИМАНИЕ: базовая ветка '$Base' не найдена -> запускаем полный E2E для надёжности." -ForegroundColor Yellow
+                $sel.RunAllE2e = $true
+            }
 
             if ($sel.UnitTargets.Count -gt 0) {
                 $unitArgs = @('test') + $sel.UnitTargets + @($timeoutArg)
@@ -287,8 +345,17 @@ try {
             } elseif ($sel.Tags.Count -gt 0) {
                 $tagExpr = ($sel.Tags | Sort-Object) -join ' || '
                 $testSummaries.Add((Invoke-FlutterTestStep -Label "Целевые E2E ($tagExpr)" -Arguments @('test', 'test/e2e', '-t', $tagExpr, $timeoutArg)))
-            } elseif ($sel.UnitTargets.Count -eq 0) {
+            } elseif ($sel.UnitTargets.Count -eq 0 -and -not $sel.RunAndroidAnalyze) {
                 $testSummaries.Add((Invoke-FlutterTestStep -Label 'Дымовой E2E каркаса (значимых Dart-правок не найдено)' -Arguments @('test', 'test/e2e/smoke_harness_test.dart', $timeoutArg)))
+            }
+
+            if ($sel.RunAndroidAnalyze -and -not $WithAndroid -and -not $SkipAnalyze) {
+                Write-Host "`n--- Статический анализ integration_test/ (затронуты файлы integration_test/) ---" -ForegroundColor Cyan
+                $runAndroid = Join-Path $projectRoot 'integration_test/run_android.ps1'
+                & $runAndroid -AnalyzeOnly -Offline
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Статический анализ integration_test/ завершился с ошибкой (exit=$LASTEXITCODE)"
+                }
             }
         }
     }
@@ -316,7 +383,8 @@ try {
     Write-Host "Область:      $Area"
     Write-Host "Анализатор:   $analyzeStatus"
     foreach ($s in $testSummaries) {
-        Write-Host "Тесты:        $($s.Label) -> +$($s.Passed) ($($s.Seconds)s)"
+        $skipSuffix = if ($s.Skipped -gt 0) { ", ~$($s.Skipped) skipped" } else { '' }
+        Write-Host "Тесты:        $($s.Label) -> +$($s.Passed)$skipSuffix ($($s.Seconds)s)"
     }
     Write-Host "Android:      $androidStatus"
     Write-Host "Всего:        +$totalPassed тестов за $([math]::Round($totalWatch.Elapsed.TotalSeconds, 1))s"
