@@ -230,6 +230,8 @@ APP_VERSION_NAME=1.0.0
     AppTheme.activeThemeId.value = Settings.themeId;
 
     await dataProvider.ensureInstallationId();
+    await dataProvider.recoverPendingScans();
+    await dataProvider.recoverPendingPeriodicTasks();
     dataProvider.loadSupportStatus(GlobalState.authUser);
 
     _navigatorKey = GlobalKey<NavigatorState>();
