@@ -1651,91 +1651,112 @@ extension DataProviderSync on DataProvider {
   static const List<int> _outboxBackoffSeconds = [5, 15, 60];
 
   void startScanSyncing() {
+    if (_scanLoopRunning && !_syncLoopsStopped) return;
     _syncLoopsStopped = false;
+    _scanLoopRunning = true;
+    final loopGen = ++_scanLoopGeneration;
     Future.sync(() async {
-      var backoff = 0;
-      while (!_syncLoopsStopped) {
-        if (_outboxWakePending) {
-          _outboxWakePending = false;
-        } else {
-          final wake = Completer<void>();
-          _outboxWake = wake;
-          _outboxTimer?.cancel();
-          _outboxTimer = Timer(
-            Duration(seconds: _outboxBackoffSeconds[backoff]),
-            () {
-              if (!wake.isCompleted) wake.complete();
-            },
-          );
-          await wake.future;
-          _outboxTimer?.cancel();
-          _outboxTimer = null;
-          if (identical(_outboxWake, wake)) _outboxWake = null;
-          _outboxWakePending = false;
-        }
-        if (_syncLoopsStopped) break;
-        // Сервер только что не отозвался — расходимся сразу, не трогая сеть,
-        // и в следующий раз просыпаемся реже.
-        if (API.isServerKnownUnreachable) {
-          if (backoff < _outboxBackoffSeconds.length - 1) backoff++;
-          continue;
-        }
-        backoff = 0;
-        // Без авторизации не отправляем ничего.
-        //
-        // Цикл заводится в `main()` и крутится всё время жизни приложения —
-        // в том числе до входа и после выхода. Без этой проверки методы API
-        // бросали бы `Exception('Not authenticated')`, а очередь принимала
-        // бы это за отказ сервера по существу: осмотр помечался отклонённым
-        // и больше не отправлялся сам, хотя с ним всё в порядке. У очереди
-        // ремонтов ровно та же чувствительность, поэтому проверка стоит
-        // здесь, до всех пяти проходов, а не в каждом по отдельности.
-        if (!GlobalState.isAuthorized) continue;
-        // Ранний выход: очереди почти всегда пусты, а без этой проверки
-        // каждые 5 секунд пять методов читали свои боксы вхолостую — всё
-        // время работы приложения.
-        if (_outboxIsEmpty) continue;
-        // Каждая очередь — в отдельном `try`: повторяющийся сбой хранилища в
-        // одной очереди не должен блокировать отправку остальных.
-        Future<void> runQueue(String name, Future<Object?> Function() run) async {
-          try {
-            await run();
-          } catch (e, st) {
-            _syncLog.warning(
-              'Ошибка фоновой отправки очереди $name: $e',
-              e,
-              st,
+      try {
+        var backoff = 0;
+        while (!_syncLoopsStopped && loopGen == _scanLoopGeneration) {
+          if (_outboxWakePending) {
+            _outboxWakePending = false;
+          } else {
+            final wake = Completer<void>();
+            _outboxWake = wake;
+            _outboxTimer?.cancel();
+            _outboxTimer = Timer(
+              Duration(seconds: _outboxBackoffSeconds[backoff]),
+              () {
+                if (!wake.isCompleted) wake.complete();
+              },
             );
+            await wake.future;
+            _outboxTimer?.cancel();
+            _outboxTimer = null;
+            if (identical(_outboxWake, wake)) _outboxWake = null;
+            _outboxWakePending = false;
           }
+          if (_syncLoopsStopped || loopGen != _scanLoopGeneration) break;
+          // Сервер только что не отозвался — расходимся сразу, не трогая сеть,
+          // и в следующий раз просыпаемся реже.
+          if (API.isServerKnownUnreachable) {
+            if (backoff < _outboxBackoffSeconds.length - 1) backoff++;
+            continue;
+          }
+          backoff = 0;
+          // Без авторизации не отправляем ничего.
+          //
+          // Цикл заводится в `main()` и крутится всё время жизни приложения —
+          // в том числе до входа и после выхода. Без этой проверки методы API
+          // бросали бы `Exception('Not authenticated')`, а очередь принимала
+          // бы это за отказ сервера по существу: осмотр помечался отклонённым
+          // и больше не отправлялся сам, хотя с ним всё в порядке. У очереди
+          // ремонтов ровно та же чувствительность, поэтому проверка стоит
+          // здесь, до всех пяти проходов, а не в каждом по отдельности.
+          if (!GlobalState.isAuthorized) continue;
+          // Ранний выход: очереди почти всегда пусты, а без этой проверки
+          // каждые 5 секунд пять методов читали свои боксы вхолостую — всё
+          // время работы приложения.
+          if (_outboxIsEmpty) continue;
+          // Каждая очередь — в отдельном `try`: повторяющийся сбой хранилища в
+          // одной очереди не должен блокировать отправку остальных.
+          Future<void> runQueue(
+            String name,
+            Future<Object?> Function() run,
+          ) async {
+            try {
+              await run();
+            } catch (e, st) {
+              _syncLog.warning(
+                'Ошибка фоновой отправки очереди $name: $e',
+                e,
+                st,
+              );
+            }
+          }
+          await runQueue('осмотров', syncScans);
+          await runQueue('наработки', syncUsageScans);
+          await runQueue('задач', syncPeriodicTasks);
+          await runQueue('черновиков ремонтов', syncPendingRepairs);
+          await runQueue('правок ремонтов', syncPendingRepairUpdates);
         }
-        await runQueue('осмотров', syncScans);
-        await runQueue('наработки', syncUsageScans);
-        await runQueue('задач', syncPeriodicTasks);
-        await runQueue('черновиков ремонтов', syncPendingRepairs);
-        await runQueue('правок ремонтов', syncPendingRepairUpdates);
+      } finally {
+        if (loopGen == _scanLoopGeneration) {
+          _scanLoopRunning = false;
+        }
       }
     });
   }
 
   void startSyncing() {
+    if (_mainLoopRunning && !_syncLoopsStopped) return;
     _syncLoopsStopped = false;
+    _mainLoopRunning = true;
+    final loopGen = ++_mainLoopGeneration;
     Future.sync(() async {
-      while (!_syncLoopsStopped) {
-        final wake = Completer<void>();
-        _mainSyncWake = wake;
-        _mainSyncTimer?.cancel();
-        _mainSyncTimer = Timer(const Duration(seconds: 60), () {
-          if (!wake.isCompleted) wake.complete();
-        });
-        await wake.future;
-        _mainSyncTimer?.cancel();
-        _mainSyncTimer = null;
-        if (identical(_mainSyncWake, wake)) _mainSyncWake = null;
-        if (_syncLoopsStopped) break;
-        if (await GlobalState.hasConnectionToServer) {
-          // Отдельного редкого прохода по каталогу ЗИП больше нет: он внутри
-          // mainSync и стоит один запрос.
-          await mainSync();
+      try {
+        while (!_syncLoopsStopped && loopGen == _mainLoopGeneration) {
+          final wake = Completer<void>();
+          _mainSyncWake = wake;
+          _mainSyncTimer?.cancel();
+          _mainSyncTimer = Timer(const Duration(seconds: 60), () {
+            if (!wake.isCompleted) wake.complete();
+          });
+          await wake.future;
+          _mainSyncTimer?.cancel();
+          _mainSyncTimer = null;
+          if (identical(_mainSyncWake, wake)) _mainSyncWake = null;
+          if (_syncLoopsStopped || loopGen != _mainLoopGeneration) break;
+          if (await GlobalState.hasConnectionToServer) {
+            // Отдельного редкого прохода по каталогу ЗИП больше нет: он внутри
+            // mainSync и стоит один запрос.
+            await mainSync();
+          }
+        }
+      } finally {
+        if (loopGen == _mainLoopGeneration) {
+          _mainLoopRunning = false;
         }
       }
     });

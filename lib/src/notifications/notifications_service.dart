@@ -80,6 +80,7 @@ class NotificationsService {
 
   Future<void> bootstrap() async {
     _disposed = false;
+    final session = _readSession;
     _attachForegroundListener();
     // Недошедшие отметки прошлых запусков этого пользователя — досылка в
     // первом же refreshList ниже.
@@ -92,11 +93,26 @@ class NotificationsService {
     isLoading.value = true;
     try {
       final s = await _api.getNotificationSettings();
+      if (_disposed || session != _readSession || !GlobalState.isAuthorized) {
+        isLoading.value = false;
+        return;
+      }
       settings.value = s;
     } catch (e) {
+      if (_disposed || session != _readSession || !GlobalState.isAuthorized) {
+        isLoading.value = false;
+        return;
+      }
       debugPrint('Failed to load notification settings: $e');
     }
+    if (_disposed || session != _readSession || !GlobalState.isAuthorized) {
+      isLoading.value = false;
+      return;
+    }
     await refreshList();
+    if (_disposed || session != _readSession || !GlobalState.isAuthorized) {
+      return;
+    }
     if (settings.value.realtimeEnabled && settings.value.notificationsEnabled) {
       _connectStream();
     }
@@ -791,6 +807,7 @@ class NotificationsService {
     _streamSubscription = null;
     _streamHandle?.close();
     _streamHandle = null;
+    _sseParser.reset();
   }
 
   void dispose() {

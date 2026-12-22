@@ -490,6 +490,10 @@ class DataProvider {
   Completer<void>? _mainSyncWake;
   bool _outboxWakePending = false;
   bool _syncLoopsStopped = false;
+  bool _scanLoopRunning = false;
+  bool _mainLoopRunning = false;
+  int _scanLoopGeneration = 0;
+  int _mainLoopGeneration = 0;
 
   void wakeOutboxLoop() {
     final wake = _outboxWake;
@@ -506,6 +510,10 @@ class DataProvider {
   /// Используется для чистого завершения E2E-тестов без утечек таймеров.
   void stopSyncing() {
     _syncLoopsStopped = true;
+    _scanLoopGeneration++;
+    _mainLoopGeneration++;
+    _scanLoopRunning = false;
+    _mainLoopRunning = false;
     _accessRefreshTimer?.cancel();
     _accessRefreshTimer = null;
     _outboxTimer?.cancel();
