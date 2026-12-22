@@ -460,8 +460,8 @@ class NotificationsService {
     final done = Completer<void>();
     _readTail = done.future;
     return previous.then((_) => _sendReadNow(uuid, owner)).whenComplete(() {
-      _readsQueued--;
-      done.complete();
+      if (owner == _readSession && _readsQueued > 0) _readsQueued--;
+      if (!done.isCompleted) done.complete();
     });
   }
 
@@ -818,6 +818,10 @@ class NotificationsService {
     // очередь остаётся под его логином и вернётся при его входе.
     _pendingRead.clear();
     _readSession++;
+    // Отцепляем очередь нового пользователя от ещё летящих запросов старого:
+    // их результат всё равно отбросится по `_readSession`.
+    _readTail = Future<void>.value();
+    _readsQueued = 0;
     hasMore.value = true;
     settings.value = NotificationSettings.defaults();
     AnnouncementsService.instance.onLogout();

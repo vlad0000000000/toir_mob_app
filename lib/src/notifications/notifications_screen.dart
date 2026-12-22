@@ -682,10 +682,17 @@ class _HeaderRow extends StatelessWidget {
                   );
                 },
               ),
-              const Spacer(),
-              Text(
-                'Скрыть прочитанные',
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    'Скрыть прочитанные',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
               ),
               const SizedBox(width: 4),
               Switch(

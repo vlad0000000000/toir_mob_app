@@ -327,6 +327,9 @@ class FakeSampoBackend {
   /// Активные SSE-подписчики (для доставки событий в E2E-тестах).
   final List<HttpResponse> _sseClients = [];
 
+  /// Количество активных открытых SSE-соединений.
+  int get sseClientCount => _sseClients.length;
+
   FakeSampoBackend._();
 
   String get baseUrl => 'http://127.0.0.1:${_server.port}';
@@ -660,6 +663,76 @@ class FakeSampoBackend {
         if (newStatus != null) 'new_status': newStatus,
       };
 
+  static Map<String, dynamic> notificationJson({
+    required String uuid,
+    required String notificationType,
+    required String title,
+    String description = '',
+    String status = 'new',
+    bool isRead = false,
+    String? readAt,
+    String? createdAt,
+    String? priority,
+    String? priorityDisplay,
+    String? equipmentUuid,
+    String? equipmentName,
+    String? inspectionUuid,
+    String? responsibleUserUuid,
+    String? responsibleUserFullname,
+    Map<String, dynamic> payload = const {},
+  }) =>
+      {
+        'uuid': uuid,
+        'notification_type': notificationType,
+        'title': title,
+        'description': description,
+        'status': status,
+        'is_read': isRead,
+        'read_at': readAt,
+        'created_at': createdAt ?? DateTime.now().toUtc().toIso8601String(),
+        'updated_at': null,
+        'priority': priority,
+        'priority_display': priorityDisplay,
+        'equipment_uuid': equipmentUuid,
+        'equipment_name': equipmentName,
+        'inspection_uuid': inspectionUuid,
+        'responsible_user_uuid': responsibleUserUuid,
+        'responsible_user_fullname': responsibleUserFullname,
+        'target_scope': 'mobile',
+        'can_open_target': true,
+        'payload': payload,
+      };
+
+  static Map<String, dynamic> announcementJson({
+    required String uuid,
+    required String title,
+    required String body,
+    String importance = 'normal',
+    String kind = 'custom',
+    String? visibleFrom,
+    String? visibleUntil,
+    String? targetVersion,
+    String? updateUrl,
+    String? readAt,
+  }) {
+    final now = DateTime.now().toUtc();
+    return {
+      'announcement_uuid': uuid,
+      'title': title,
+      'body': body,
+      'importance': importance,
+      'kind': kind,
+      'visible_from':
+          visibleFrom ?? now.subtract(const Duration(hours: 1)).toIso8601String(),
+      'visible_until':
+          visibleUntil ?? now.add(const Duration(days: 7)).toIso8601String(),
+      if (targetVersion != null)
+        'target_release': {'version_name': targetVersion},
+      'update_url': updateUrl,
+      'read_at': readAt,
+    };
+  }
+
   /// Выдаёт валидную пару токенов для [username] (полезно для быстрого входа
   /// в тестах без прохождения UI логина).
   ({String access, String refresh}) issueTokensFor(String username) {
@@ -704,6 +777,7 @@ class FakeSampoBackend {
     for (final client in List<HttpResponse>.from(_sseClients)) {
       try {
         client.write(payload);
+        unawaited(client.flush().catchError((_) {}));
       } catch (_) {
         _sseClients.remove(client);
       }
@@ -798,6 +872,11 @@ class FakeSampoBackend {
     raw.response.write('event: ping\ndata: {}\n\n');
     await raw.response.flush();
     _sseClients.add(raw.response);
+    unawaited(
+      raw.response.done
+          .catchError((_) {})
+          .whenComplete(() => _sseClients.remove(raw.response)),
+    );
   }
 
   FakeBackendUser? _authenticate(RecordedRequest req) {
@@ -919,11 +998,23 @@ class FakeSampoBackend {
     if (method == 'PUT' &&
         path.startsWith('/v1/system/announcements/') &&
         path.endsWith('/read')) {
+      final uuid = path.substring(
+        '/v1/system/announcements/'.length,
+        path.length - '/read'.length,
+      );
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      for (final item in announcements) {
+        if (item['announcement_uuid'] == uuid || item['uuid'] == uuid) {
+          item['read_at'] ??= nowIso;
+        }
+      }
       return FakeHttpResponse.json(200, {'ok': true}, headers: accessHeaders);
     }
     if (method == 'DELETE' && path.startsWith('/v1/system/announcements/')) {
       final uuid = path.substring('/v1/system/announcements/'.length);
-      announcements.removeWhere((item) => item['uuid'] == uuid);
+      announcements.removeWhere(
+        (item) => item['announcement_uuid'] == uuid || item['uuid'] == uuid,
+      );
       return FakeHttpResponse(statusCode: 204, headers: accessHeaders);
     }
 
@@ -1534,7 +1625,23 @@ class FakeSampoBackend {
         path == '/v1/company/notifications/mobile/settings') {
       final body = req.jsonBody;
       if (body is Map<String, dynamic>) {
-        notificationSettings.addAll(body);
+        for (final entry in body.entries) {
+          if ((entry.key == 'type_preferences' ||
+                  entry.key == 'status_preferences') &&
+              entry.value is Map) {
+            final existing = notificationSettings[entry.key];
+            final merged = <String, bool>{
+              if (existing is Map)
+                for (final e in existing.entries)
+                  e.key.toString(): e.value == true,
+              for (final e in (entry.value as Map).entries)
+                e.key.toString(): e.value == true,
+            };
+            notificationSettings[entry.key] = merged;
+          } else {
+            notificationSettings[entry.key] = entry.value;
+          }
+        }
       }
       return FakeHttpResponse.json(
         200,
@@ -1543,11 +1650,19 @@ class FakeSampoBackend {
       );
     }
     if (method == 'GET' && path == '/v1/company/notifications/mobile') {
+      final skip =
+          int.tryParse(req.queryParametersAll['skip']?.firstOrNull ?? '') ?? 0;
+      final limit =
+          int.tryParse(req.queryParametersAll['limit']?.firstOrNull ?? '') ??
+              50;
+      final safeStart = skip.clamp(0, notifications.length);
+      final safeEnd = (safeStart + limit).clamp(0, notifications.length);
+      final slice = notifications.sublist(safeStart, safeEnd);
       final unread = notifications.where((n) => n['is_read'] != true).length;
       return FakeHttpResponse.json(
         200,
         {
-          'items': notifications,
+          'items': slice,
           'unread_count': unread,
           'total': notifications.length,
         },

@@ -542,6 +542,23 @@ APP_VERSION_NAME=1.0.0
     expect(finder, findsAtLeastNWidgets(1), reason: reason);
   }
 
+  /// Детерминированное ожидание выполнения произвольного условия [predicate]
+  /// с прокачкой реального event loop (`runAsync`) и `FakeAsync` (`pump`).
+  Future<void> waitForCondition(
+    WidgetTester tester,
+    bool Function() predicate, {
+    Duration timeout = const Duration(seconds: 10),
+    Duration step = const Duration(milliseconds: 16),
+    String? reason,
+  }) async {
+    final watch = Stopwatch()..start();
+    while (!predicate() && watch.elapsed < timeout) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(step);
+    }
+    expect(predicate(), isTrue, reason: reason);
+  }
+
   /// Детерминированное ожидание исчезновения [finder].
   Future<void> waitUntilGone(
     WidgetTester tester,
@@ -577,10 +594,11 @@ APP_VERSION_NAME=1.0.0
     API.simulateOffline = true;
     dataProvider.stopSyncing();
     await tester.pumpWidget(const SizedBox.shrink());
-    await waitForNetworkIdle(tester);
     NotificationsService.instance.onLogout();
     NotificationsService.instance.isLoading.value = false;
+    NotificationsService.instance.hasLoadedOnce.value = false;
     AnnouncementsService.instance.onLogout();
+    await waitForNetworkIdle(tester);
     // Дожидаемся завершения цепочки _serialized в синглтоне
     // PushNotificationsController до выхода из FakeAsync-зоны этого теста,
     // иначе следующий тест в том же изоляте повиснет на _lifecycle.
@@ -608,6 +626,7 @@ APP_VERSION_NAME=1.0.0
     dataProvider.stopSyncing();
     NotificationsService.instance.onLogout();
     NotificationsService.instance.isLoading.value = false;
+    NotificationsService.instance.hasLoadedOnce.value = false;
     AnnouncementsService.instance.onLogout();
     await PushNotificationsController.instance.stop();
     if (dataProvider.userBox.isOpen) {
