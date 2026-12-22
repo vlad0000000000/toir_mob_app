@@ -135,6 +135,7 @@ function Resolve-AutoSelection {
             $file -eq 'lib/settings.dart' -or
             $file -eq 'lib/src/http/api.dart' -or
             $file -eq 'lib/src/data/data_provider.dart' -or
+            $file -eq 'lib/src/data/data_provider_sync.dart' -or
             $file -eq 'lib/src/qr/qa_actions.dart' -or
             $file -match '^lib/src/(design|widgets|app_bar|utils)/' -or
             $file -match '^lib/src/data/(account_data_store|hive_storage_location|repair_photo_files|session_server|mobile_installation|inspection_submission_journal)' -or
@@ -190,9 +191,8 @@ function Resolve-AutoSelection {
         }
         if ($file -match '^test/e2e/notifications_and_sync_e2e_test\.dart$' -or
             $file -match '^lib/src/notifications/' -or
-            $file -match '^lib/src/data/(data_provider_sync|sync_window)' -or
-            $file -match '^lib/src/http/(notifications_api|announcements_api|sync_page|mobile_api)' -or
-            $file -match '^lib/src/widgets/support_status_banner') {
+            $file -match '^lib/src/data/sync_window' -or
+            $file -match '^lib/src/http/(notifications_api|announcements_api|sync_page|mobile_api)') {
             [void]$tags.Add('e2e_notifications')
             $matchedKnown = $true
         }
@@ -340,16 +340,17 @@ try {
                 $testSummaries.Add((Invoke-FlutterTestStep -Label "Целевые unit-тесты ($($sel.UnitTargets.Count) файлов)" -Arguments $unitArgs))
             }
 
+            $willRunAndroidAnalyze = $sel.RunAndroidAnalyze -and -not $WithAndroid -and -not $SkipAnalyze
             if ($sel.RunAllE2e) {
                 $testSummaries.Add((Invoke-FlutterTestStep -Label 'E2E (затронуты общие модули -> полный E2E)' -Arguments @('test', 'test/e2e', '-t', 'e2e', $timeoutArg)))
             } elseif ($sel.Tags.Count -gt 0) {
                 $tagExpr = ($sel.Tags | Sort-Object) -join ' || '
                 $testSummaries.Add((Invoke-FlutterTestStep -Label "Целевые E2E ($tagExpr)" -Arguments @('test', 'test/e2e', '-t', $tagExpr, $timeoutArg)))
-            } elseif ($sel.UnitTargets.Count -eq 0 -and -not $sel.RunAndroidAnalyze) {
+            } elseif ($sel.UnitTargets.Count -eq 0 -and -not $willRunAndroidAnalyze) {
                 $testSummaries.Add((Invoke-FlutterTestStep -Label 'Дымовой E2E каркаса (значимых Dart-правок не найдено)' -Arguments @('test', 'test/e2e/smoke_harness_test.dart', $timeoutArg)))
             }
 
-            if ($sel.RunAndroidAnalyze -and -not $WithAndroid -and -not $SkipAnalyze) {
+            if ($willRunAndroidAnalyze) {
                 Write-Host "`n--- Статический анализ integration_test/ (затронуты файлы integration_test/) ---" -ForegroundColor Cyan
                 $runAndroid = Join-Path $projectRoot 'integration_test/run_android.ps1'
                 & $runAndroid -AnalyzeOnly -Offline

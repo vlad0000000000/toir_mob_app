@@ -6,7 +6,9 @@ on:
     branches:
       - toir-prod
       - main
+      - 'feat/**'
       - 'feature/**'
+      - 'fix/**'
       - 'test/**'
   workflow_dispatch:
 

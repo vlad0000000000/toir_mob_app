@@ -120,6 +120,9 @@ void main() {
     await _waitFor(tester, find.text('Компрессор Android Smoke'));
     await tester.tap(find.text('Компрессор Android Smoke'));
     await _waitFor(tester, find.byType(EquipmentDetailScreen));
+    // На EquipmentDetailScreen группы периодичностей по умолчанию свёрнуты.
+    await _waitFor(tester, find.text('Ежедневно'));
+    await tester.tap(find.text('Ежедневно'));
     await _waitFor(tester, find.text('Сменный осмотр компрессора'));
 
     // Возвращаемся на главную и открываем карточку осмотра /qr_result.
@@ -143,8 +146,13 @@ void main() {
     final sendBtn = find.text('Отправить');
     await tester.ensureVisible(sendBtn);
     await tester.tap(sendBtn);
-    await _waitFor(tester, find.text('Отправить осмотр?'));
-    await tester.tap(find.text('Отправить').last);
+    await _waitFor(tester, find.text(DialogStrings.sendInspectionTitle));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(Dialog),
+        matching: find.text(DialogStrings.send),
+      ),
+    );
     await _waitForGone(tester, find.byType(QRResultScreen));
     await _waitFor(tester, find.byType(QRActions));
 
@@ -243,13 +251,28 @@ void main() {
     await tester.tap(find.text('Компрессор Android Smoke'));
     await _waitFor(tester, find.byType(ScanConflictScreen));
 
-    final photoTile = find
+    final photoTiles = find.descendant(
+      of: find.byType(ScanConflictScreen),
+      matching: find.byType(Image),
+    );
+    final conflictScroll = find
         .descendant(
           of: find.byType(ScanConflictScreen),
-          matching: find.byType(Image),
+          matching: find.byWidgetPredicate(
+            (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+          ),
         )
         .first;
+    if (photoTiles.evaluate().isEmpty) {
+      await tester.scrollUntilVisible(
+        photoTiles,
+        240,
+        scrollable: conflictScroll,
+      );
+    }
+    final photoTile = photoTiles.first;
     await tester.ensureVisible(photoTile);
+    await _pumpSteps(tester, count: 2);
     await tester.tap(photoTile);
     await _waitFor(tester, find.byKey(const ValueKey('photo_viewer_sheet')));
     expect(find.byType(Dialog), findsNothing);

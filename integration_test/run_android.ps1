@@ -198,8 +198,15 @@ finally {
             (Split-Path -Leaf $resolvedStage) -match '^sampo-int-[0-9a-f]{32}$') {
             # У Android-плагинов (flutter_inappwebview_android) пути в build/
             # превышают 260 символов, поэтому Remove-Item на Windows PS 5.1
-            # падает без префикса \\?\.
-            cmd /c "rmdir /s /q `"\\?\$resolvedStage`"" 2>$null
+            # падает без префикса \\?\. Оборачиваем в Continue, чтобы stderr от rmdir
+            # при кратковременной блокировке файла не кидал NativeCommandError.
+            $prevCleanupEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                cmd /c "rmdir /s /q `"\\?\$resolvedStage`"" 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevCleanupEap
+            }
             if (Test-Path -LiteralPath $resolvedStage) {
                 Remove-Item -LiteralPath $resolvedStage -Recurse -Force -ErrorAction Continue
             }

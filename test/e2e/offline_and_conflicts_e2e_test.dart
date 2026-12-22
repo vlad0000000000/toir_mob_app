@@ -47,7 +47,7 @@ Future<void> _scrollTo(
       maxScrolls: 15,
     );
   }
-  await tester.ensureVisible(target);
+  await tester.ensureVisible(target.first);
   await tester.pump(const Duration(milliseconds: 50));
 }
 
@@ -347,12 +347,12 @@ void main() {
             );
 
             // Проверяем просмотр фото: тап открывает нижнюю карточку PhotoViewerSheet (НЕ Dialog).
-            final photoTile = find.descendant(
+            final photoTiles = find.descendant(
               of: find.byType(ScanConflictScreen),
               matching: find.byType(Image),
-            ).first;
-            await _scrollTo(tester, photoTile, screen: ScanConflictScreen);
-            await tester.tap(photoTile);
+            );
+            await _scrollTo(tester, photoTiles, screen: ScanConflictScreen);
+            await tester.tap(photoTiles.first);
             await harness.waitUntilFound(
               tester,
               find.byKey(const ValueKey('photo_viewer_sheet')),
