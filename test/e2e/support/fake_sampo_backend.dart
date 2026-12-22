@@ -32,6 +32,87 @@ class RecordedRequest {
   }
 
   String? header(String name) => headers[name.toLowerCase()];
+
+  /// Извлекает текстовые поля из `multipart/form-data` запроса.
+  Map<String, String> get multipartFields => _parseMultipart().fields;
+
+  /// Извлекает загруженные файлы из `multipart/form-data` запроса в порядке передачи.
+  List<({String name, String? filename, List<int> bytes})> get multipartFiles =>
+      _parseMultipart().files;
+
+  ({
+    Map<String, String> fields,
+    List<({String name, String? filename, List<int> bytes})> files,
+  }) _parseMultipart() {
+    final fields = <String, String>{};
+    final files = <({String name, String? filename, List<int> bytes})>[];
+    final ct = header('content-type') ?? '';
+    final match = RegExp(r'boundary=([^;\s]+)').firstMatch(ct);
+    if (match == null || bodyBytes.isEmpty) {
+      return (fields: fields, files: files);
+    }
+    var boundary = match.group(1)!;
+    if (boundary.startsWith('"') && boundary.endsWith('"')) {
+      boundary = boundary.substring(1, boundary.length - 1);
+    }
+    final delimiter = ascii.encode('--$boundary');
+    final headerEnd = [13, 10, 13, 10]; // \r\n\r\n
+
+    int indexOfSeq(List<int> haystack, List<int> needle, int start) {
+      outer:
+      for (var i = start; i <= haystack.length - needle.length; i++) {
+        for (var j = 0; j < needle.length; j++) {
+          if (haystack[i + j] != needle[j]) continue outer;
+        }
+        return i;
+      }
+      return -1;
+    }
+
+    var pos = indexOfSeq(bodyBytes, delimiter, 0);
+    while (pos != -1) {
+      pos += delimiter.length;
+      if (pos + 2 <= bodyBytes.length &&
+          bodyBytes[pos] == 45 &&
+          bodyBytes[pos + 1] == 45) {
+        break; // --boundary--
+      }
+      if (pos + 2 <= bodyBytes.length &&
+          bodyBytes[pos] == 13 &&
+          bodyBytes[pos + 1] == 10) {
+        pos += 2;
+      }
+      final next = indexOfSeq(bodyBytes, delimiter, pos);
+      if (next == -1) break;
+      var partEnd = next;
+      if (partEnd >= 2 &&
+          bodyBytes[partEnd - 2] == 13 &&
+          bodyBytes[partEnd - 1] == 10) {
+        partEnd -= 2;
+      }
+      final hEnd = indexOfSeq(bodyBytes, headerEnd, pos);
+      if (hEnd != -1 && hEnd < partEnd) {
+        final headerText = utf8.decode(bodyBytes.sublist(pos, hEnd));
+        final content = bodyBytes.sublist(hEnd + 4, partEnd);
+        final nameMatch = RegExp(r'name="([^"]+)"').firstMatch(headerText);
+        final fileMatch = RegExp(r'filename="([^"]*)"').firstMatch(headerText);
+        if (nameMatch != null) {
+          final name = nameMatch.group(1)!;
+          if (fileMatch != null) {
+            files.add((
+              name: name,
+              filename: fileMatch.group(1),
+              bytes: content,
+            ));
+          } else {
+            fields[name] = utf8.decode(content, allowMalformed: true);
+          }
+        }
+      }
+      pos = next;
+    }
+    return (fields: fields, files: files);
+  }
 }
 
 /// Программируемый разовый HTTP-ответ для инъекции ошибок/краевых сценариев.
@@ -168,8 +249,8 @@ class FakeSampoBackend {
   };
 
   List<Map<String, dynamic>> usageUnitTypes = [
-    {'id': 1, 'name': 'Моточасы', 'short_name': 'м/ч'},
-    {'id': 2, 'name': 'Циклы', 'short_name': 'цикл'},
+    {'value': 'hours', 'display_name': 'Моточасы', 'short_name': 'м/ч'},
+    {'value': 'cycles', 'display_name': 'Циклы', 'short_name': 'цикл'},
   ];
 
   List<Map<String, dynamic>> periodicityRules = [
@@ -256,6 +337,16 @@ class FakeSampoBackend {
     usersByUsername[user.username] = user;
   }
 
+  /// Минимально валидный PNG 1×1 (красный пиксель) для E2E-проверок фото.
+  static final List<int> validPngBytes = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  );
+
+  /// Вторая отличимая валидная PNG 1×1 (зелёный пиксель) для проверки порядка файлов.
+  static final List<int> validPngBytesAlt = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  );
+
   /// Формирует валидный JSON-элемент справочника оборудования в формате API.
   static Map<String, dynamic> equipmentJson({
     required int id,
@@ -271,6 +362,7 @@ class FakeSampoBackend {
     bool hasOpenRepair = false,
     List<Map<String, dynamic>> usageParameters = const [],
     List<Map<String, dynamic>> photos = const [],
+    List<Map<String, dynamic>>? components,
   }) =>
       {
         'id': id,
@@ -288,6 +380,177 @@ class FakeSampoBackend {
         'has_open_repair': hasOpenRepair,
         'usage_parameters': usageParameters,
         'photos': photos,
+        if (components != null) 'components': components,
+      };
+
+  static Map<String, dynamic> componentJson({
+    required String uuid,
+    required String name,
+    String kind = 'block',
+    String? parentUuid,
+    String? code,
+    int position = 0,
+    bool isActive = true,
+    required List<String> path,
+  }) =>
+      {
+        'uuid': uuid,
+        'parent_uuid': parentUuid,
+        'kind': kind,
+        'name': name,
+        if (code != null) 'code': code,
+        'position': position,
+        'is_active': isActive,
+        'path': path,
+      };
+
+  static Map<String, dynamic> usageParameterJson({
+    required int id,
+    required String uuid,
+    String unitType = 'hours',
+    double currentValue = 100.0,
+    bool prohibitDecrease = true,
+    bool createMaintenanceTasks = false,
+    double? lastMaintenanceValue,
+    double? maintenanceInterval,
+    double? nextMaintenanceValue,
+  }) =>
+      {
+        'id': id,
+        'uuid': uuid,
+        'unit_type': unitType,
+        'current_value': currentValue.toStringAsFixed(2),
+        'prohibit_decrease': prohibitDecrease,
+        'create_maintenance_tasks': createMaintenanceTasks,
+        'last_maintenance_value': lastMaintenanceValue?.toStringAsFixed(2),
+        'maintenance_interval': maintenanceInterval?.toStringAsFixed(2),
+        'next_maintenance_value': nextMaintenanceValue?.toStringAsFixed(2),
+      };
+
+  static Map<String, dynamic> sparePartJson({
+    required String uuid,
+    required String name,
+    double quantity = 10.0,
+    String? supplierCode = 'ART-01',
+    String unitName = 'шт',
+    String unitCode = '796',
+    String warehouseUuid = 'wh-1',
+    String warehouseName = 'Склад 1',
+    double? minimumStock = 2.0,
+    double? stockNorm = 5.0,
+  }) =>
+      {
+        'uuid': uuid,
+        'name': name,
+        'supplier_code': supplierCode,
+        'unit': {'code': unitCode, 'name': unitName},
+        'warehouse': {'uuid': warehouseUuid, 'name': warehouseName},
+        'nomenclature_group': {'uuid': 'grp-1', 'name': 'Расходники'},
+        'quantity': quantity.toStringAsFixed(2),
+        'minimum_stock': minimumStock?.toStringAsFixed(2),
+        'stock_norm': stockNorm?.toStringAsFixed(2),
+      };
+
+  static Map<String, dynamic> typicalProblemJson({
+    required int id,
+    required String uuid,
+    required String title,
+    required String equipmentUuid,
+    String defaultPriority = 'medium',
+  }) =>
+      {
+        'id': id,
+        'uuid': uuid,
+        'title': title,
+        'default_priority': defaultPriority,
+        'equipment': {'uuid': equipmentUuid},
+      };
+
+  static Map<String, dynamic> taskJson({
+    required String uuid,
+    required String periodicTaskUuid,
+    required int periodicTaskId,
+    required String title,
+    required String equipmentUuid,
+    required int equipmentId,
+    required String equipmentName,
+    String? description = 'Проверить узел и уровень масла',
+    String resultStatus = 'scheduled',
+    String targetType = 'periodic_task',
+    String periodicityRule = 'daily',
+    String periodicityRuleDisplay = 'Ежедневно',
+    String? deadlineAt,
+    Map<String, dynamic>? target,
+    Map<String, dynamic>? issuedTarget,
+    List<Map<String, dynamic>> periodicTaskPhotos = const [],
+    Map<String, dynamic>? sparePartUsage,
+    String? inspectorUuid,
+    String directionScope = 'all',
+    List<String> allowedActions = const ['execute', 'take'],
+    bool isMaintenance = false,
+  }) =>
+      {
+        'uuid': uuid,
+        'result_status': resultStatus,
+        'target_type': targetType,
+        'equipment_uuid': equipmentUuid,
+        'equipment': {'uuid': equipmentUuid, 'name': equipmentName},
+        'comment': null,
+        'photos': const <dynamic>[],
+        'custom_roles': const <dynamic>[],
+        'deadline_at': deadlineAt ??
+            DateTime.now().toUtc().add(const Duration(hours: 6)).toIso8601String(),
+        if (target != null) 'target': target,
+        if (issuedTarget != null) 'issued_target': issuedTarget,
+        if (sparePartUsage != null) 'spare_part_usage': sparePartUsage,
+        'inspector': inspectorUuid == null ? null : {'uuid': inspectorUuid},
+        'direction_scope': directionScope,
+        'directions': const <dynamic>[],
+        'allowed_actions': allowedActions,
+        'periodic_task': {
+          'id': periodicTaskId,
+          'uuid': periodicTaskUuid,
+          'equipment': {
+            'id': equipmentId,
+            'uuid': equipmentUuid,
+            'name': equipmentName,
+            'type_model': 'М-100',
+          },
+          'node': null,
+          if (target != null) 'target': target,
+          'title': title,
+          'description': description,
+          'periodicity_rule': periodicityRule,
+          'periodicity_rule_display': periodicityRuleDisplay,
+          'custom_roles': const <dynamic>[],
+          'next_due_at': DateTime.now()
+              .toUtc()
+              .add(const Duration(days: 1))
+              .toIso8601String(),
+          'last_run_at': null,
+          'is_active': true,
+          'created_at': DateTime.now().toUtc().toIso8601String(),
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+          'photos': periodicTaskPhotos,
+          'is_maintenance': isMaintenance,
+          'template_schedule': null,
+        },
+      };
+
+  static Map<String, dynamic> pprJson({
+    required String uuid,
+    required String title,
+    String status = 'IN_PROGRESS',
+    required List<Map<String, dynamic>> tasks,
+  }) =>
+      {
+        'uuid': uuid,
+        'title': title,
+        'status': status,
+        'tasks_count': tasks.length,
+        'completed_tasks_count':
+            tasks.where((t) => t['is_completed'] == true).length,
+        'tasks': tasks,
       };
 
   /// Выдаёт валидную пару токенов для [username] (полезно для быстрого входа
@@ -441,6 +704,16 @@ class FakeSampoBackend {
     final path = req.path;
     final method = req.method;
 
+    // Публичные тестовые изображения (для Image.network в карточках задач/осмотров).
+    if (method == 'GET' && path.startsWith('/test-assets/')) {
+      final bytes = path.contains('alt') ? validPngBytesAlt : validPngBytes;
+      return FakeHttpResponse(
+        statusCode: 200,
+        body: bytes,
+        headers: const {'content-type': 'image/png'},
+      );
+    }
+
     // Публичные системные и auth-ручки.
     if (method == 'GET' && path == '/v1/system/ping') {
       return FakeHttpResponse.json(200, {'status': 'ok'});
@@ -576,6 +849,14 @@ class FakeSampoBackend {
           headers: accessHeaders,
         );
       }
+      final requestedUuids = req.queryParametersAll['equipment_uuids'];
+      if (requestedUuids != null && requestedUuids.isNotEmpty) {
+        final filtered = [
+          for (final item in equipment)
+            if (requestedUuids.contains(item['uuid'])) item,
+        ];
+        return FakeHttpResponse.json(200, filtered, headers: accessHeaders);
+      }
       final isSync = req.queryParametersAll.containsKey('updated_since') ||
           req.queryParametersAll['pagination']?.firstOrNull == 'cursor';
       if (isSync) {
@@ -592,7 +873,8 @@ class FakeSampoBackend {
         !path.contains('/usage-parameters/')) {
       final eqUuid = path.substring('/v1/company/equipment/'.length);
       final body = req.jsonBody;
-      final state = body is Map ? body['state']?.toString() : null;
+      final state = req.multipartFields['state'] ??
+          (body is Map ? body['state']?.toString() : null);
       for (final item in equipment) {
         if (item['uuid'] == eqUuid && state != null) {
           item['state'] = state;
@@ -605,7 +887,31 @@ class FakeSampoBackend {
       );
     }
     if (method == 'PATCH' && path.contains('/usage-parameters/')) {
-      return FakeHttpResponse.json(200, {'ok': true}, headers: accessHeaders);
+      final segments = path.split('/');
+      final eqIdx = segments.indexOf('equipment');
+      final paramIdx = segments.indexOf('usage-parameters');
+      final eqUuid = eqIdx >= 0 && eqIdx + 1 < segments.length
+          ? segments[eqIdx + 1]
+          : null;
+      final paramUuid = paramIdx >= 0 && paramIdx + 1 < segments.length
+          ? segments[paramIdx + 1]
+          : null;
+      final body = req.jsonBody;
+      final rawVal = body is Map ? body['current_value'] : null;
+      final parsedVal = rawVal is num
+          ? rawVal.toDouble()
+          : (rawVal is String ? double.tryParse(rawVal) : null);
+      if (eqUuid != null && paramUuid != null && parsedVal != null) {
+        _applyUsageValue(eqUuid, paramUuid, parsedVal);
+      }
+      return FakeHttpResponse.json(
+        200,
+        {
+          'uuid': paramUuid ?? 'up-unknown',
+          if (parsedVal != null) 'current_value': parsedVal.toStringAsFixed(2),
+        },
+        headers: accessHeaders,
+      );
     }
 
     // --- Задачи, осмотры, ППР, типовые неисправности ---
@@ -660,12 +966,21 @@ class FakeSampoBackend {
       return FakeHttpResponse.json(200, found, headers: accessHeaders);
     }
     if (method == 'GET' && path == '/v1/company/fault_inspections/') {
-      final statuses = req.queryParametersAll['result_status'] ?? const [];
+      final statuses = req.queryParametersAll['status'] ??
+          req.queryParametersAll['result_status'] ??
+          const [];
+      final executableOnly =
+          req.queryParametersAll['executable_only']?.firstOrNull == 'true';
       final filtered = statuses.isEmpty
           ? tasks
           : [
               for (final t in tasks)
-                if (statuses.contains(t['result_status'])) t,
+                if (statuses.contains(t['result_status']) &&
+                    !(executableOnly &&
+                        t['result_status'] == 'closed' &&
+                        (t['review'] is! Map ||
+                            (t['review'] as Map)['state'] != 'returned')))
+                  t,
             ];
       return FakeHttpResponse.json(200, filtered, headers: accessHeaders);
     }
@@ -682,6 +997,8 @@ class FakeSampoBackend {
       return FakeHttpResponse.json(200, found, headers: accessHeaders);
     }
     if (method == 'POST' && path == '/v1/company/fault_inspections/') {
+      final fields = req.multipartFields;
+      _applyInspectionSideEffects(fields);
       final uuid = 'insp-created-${++_createdInspectionSeq}';
       return FakeHttpResponse.json(
         201,
@@ -692,6 +1009,8 @@ class FakeSampoBackend {
     if (method == 'PATCH' &&
         path.startsWith('/v1/company/fault_inspections/')) {
       final uuid = path.substring('/v1/company/fault_inspections/'.length);
+      final fields = req.multipartFields;
+      _applyInspectionSideEffects(fields, taskUuid: uuid);
       for (final task in tasks) {
         if (task['uuid'] == uuid) {
           task['result_status'] = 'closed';
@@ -985,6 +1304,79 @@ class FakeSampoBackend {
           'timezone': companyTimezone,
         },
       };
+
+  void _applyInspectionSideEffects(
+    Map<String, String> fields, {
+    String? taskUuid,
+  }) {
+    final rawConsumptions = fields['actual_consumptions'];
+    if (rawConsumptions != null && rawConsumptions.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawConsumptions);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is! Map) continue;
+            final spUuid = item['spare_part_uuid']?.toString();
+            final qtyRaw = item['quantity'];
+            final qty = qtyRaw is num
+                ? qtyRaw.toDouble()
+                : double.tryParse('$qtyRaw');
+            if (spUuid == null || qty == null) continue;
+            for (final sp in spareParts) {
+              if (sp['uuid'] == spUuid) {
+                final cur = double.tryParse('${sp['quantity']}') ?? 0;
+                final next = (cur - qty).clamp(0, double.infinity);
+                sp['quantity'] = next.toStringAsFixed(2);
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    final rawUsage = fields['usage_updates'];
+    var eqUuid = fields['equipment_uuid'];
+    if ((eqUuid == null || eqUuid.isEmpty) && taskUuid != null) {
+      final task = tasks.where((t) => t['uuid'] == taskUuid).firstOrNull;
+      final pt = task?['periodic_task'];
+      final eq = pt is Map ? pt['equipment'] : null;
+      if (eq is Map) {
+        eqUuid = eq['uuid']?.toString();
+      }
+    }
+    if (rawUsage != null && rawUsage.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawUsage);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is! Map) continue;
+            final paramUuid = item['usage_parameter_uuid']?.toString();
+            final valRaw = item['usage_parameter_value'] ??
+                item['current_value'] ??
+                item['value'];
+            final val = valRaw is num
+                ? valRaw.toDouble()
+                : double.tryParse('$valRaw');
+            if (paramUuid != null && val != null && eqUuid != null) {
+              _applyUsageValue(eqUuid, paramUuid, val);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  void _applyUsageValue(String eqUuid, String paramUuid, double value) {
+    for (final eq in equipment) {
+      if (eq['uuid'] != eqUuid) continue;
+      final params = eq['usage_parameters'];
+      if (params is! List) continue;
+      for (final p in params) {
+        if (p is Map && p['uuid'] == paramUuid) {
+          p['current_value'] = value.toStringAsFixed(2);
+        }
+      }
+    }
+  }
 
   Map<String, dynamic> _syncPage(List<Map<String, dynamic>> items) => {
         'items': items,

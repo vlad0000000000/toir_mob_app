@@ -536,6 +536,7 @@ APP_VERSION_NAME=1.0.0
   Future<void> finish(WidgetTester tester) async {
     _detachListeners();
     _clearApiCallbacks();
+    API.simulateOffline = true;
     dataProvider.stopSyncing();
     await tester.pumpWidget(const SizedBox.shrink());
     await waitForNetworkIdle(tester);
@@ -546,12 +547,18 @@ APP_VERSION_NAME=1.0.0
     // PushNotificationsController до выхода из FakeAsync-зоны этого теста,
     // иначе следующий тест в том же изоляте повиснет на _lifecycle.
     await awaitAsync(tester, PushNotificationsController.instance.stop());
+    // Сдвигаем cacheGeneration и дренируем очередь записей в Hive, чтобы
+    // уже летевший фоновый _mainSyncImpl не писал в закрываемые боксы.
+    if (dataProvider.accountStateBox.isOpen) {
+      await awaitAsync(tester, dataProvider.clearCachedData());
+    }
     // Прокручиваем FakeAsync вперёд на случай, если остался короткий таймер
     // дебаунса/keep-alive или таймаут пинга API.isAlive (5 с), и закрываем
     // боксы с обеих сторон event loop.
     await tester.pump(const Duration(seconds: 6));
     await waitForNetworkIdle(tester);
     await awaitAsync(tester, Hive.close());
+    API.simulateOffline = false;
   }
 
   /// Освобождает ресурсы каркаса (безопасно вызывать в `addTearDown(harness.dispose)`).
