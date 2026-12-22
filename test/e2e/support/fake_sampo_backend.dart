@@ -303,7 +303,23 @@ class FakeSampoBackend {
 
   int _createdRepairId = 1000;
   int _createdInspectionSeq = 0;
+  int _historySeq = 0;
   int _inFlightCount = 0;
+
+  /// История событий по UUID ремонта (`GET /v1/repairs/{uuid}/history`).
+  final Map<String, List<Map<String, dynamic>>> repairHistoryByUuid = {};
+  final Map<String, int> _repairVersions = {};
+  final Map<String, Map<String, dynamic>> _createdRepairsByIdemKey = {};
+  final Map<String, List<Map<String, dynamic>>> _uploadedPhotosByIdemKey = {};
+
+  String repairEtagFor(String uuid) =>
+      '"rep-$uuid-v${_repairVersions[uuid] ?? 1}"';
+
+  int bumpRepairVersion(String uuid) {
+    final next = (_repairVersions[uuid] ?? 1) + 1;
+    _repairVersions[uuid] = next;
+    return next;
+  }
 
   /// Количество обычных HTTP-запросов (без SSE), обрабатываемых сервером прямо сейчас.
   int get inFlightCount => _inFlightCount;
@@ -551,6 +567,97 @@ class FakeSampoBackend {
         'completed_tasks_count':
             tasks.where((t) => t['is_completed'] == true).length,
         'tasks': tasks,
+      };
+
+  static Map<String, dynamic> consumptionNormJson({
+    required String uuid,
+    required String name,
+    required String equipmentUuid,
+    String usageType = 'repair',
+    required List<Map<String, dynamic>> items,
+  }) =>
+      {
+        'uuid': uuid,
+        'name': name,
+        'usage_type': usageType,
+        'equipment': {'uuid': equipmentUuid},
+        'items': items,
+      };
+
+  static Map<String, dynamic> repairJson({
+    required int id,
+    required String uuid,
+    required String equipmentUuid,
+    required String equipmentName,
+    String? equipmentTypeModel = 'М-100',
+    String status = 'open',
+    String? comment,
+    String? startedAt,
+    String? createdAt,
+    String? underReviewAt,
+    String? completedAt,
+    String? responsibleUserUuid,
+    String? responsibleUserFullname,
+    String? responsibleRoleUuid,
+    String? responsibleRoleName,
+    Map<String, dynamic>? consumptionNorm,
+    Map<String, dynamic>? target,
+    List<Map<String, dynamic>> actualConsumptions = const [],
+    List<Map<String, dynamic>> photos = const [],
+    List<String>? allowedActions = const ['execute', 'submit_review'],
+  }) {
+    final now = DateTime.now().toUtc().toIso8601String();
+    return {
+      'id': id,
+      'uuid': uuid,
+      'status': status,
+      'comment': comment,
+      'created_at': createdAt ?? now,
+      'started_at': startedAt ?? now,
+      if (underReviewAt != null) 'under_review_at': underReviewAt,
+      if (completedAt != null) 'completed_at': completedAt,
+      'equipment': {
+        'uuid': equipmentUuid,
+        'name': equipmentName,
+        'type_model': equipmentTypeModel,
+      },
+      'responsible_user': responsibleUserUuid == null
+          ? null
+          : {
+              'uuid': responsibleUserUuid,
+              'fullname': responsibleUserFullname ?? 'Иванов Иван',
+            },
+      'responsible_role': responsibleRoleUuid == null
+          ? null
+          : {
+              'uuid': responsibleRoleUuid,
+              'name': responsibleRoleName ?? 'Обходчик',
+            },
+      if (consumptionNorm != null) 'consumption_norm': consumptionNorm,
+      if (target != null) 'target': target,
+      'actual_consumptions': actualConsumptions,
+      'photos': photos,
+      if (allowedActions != null) 'allowed_actions': allowedActions,
+    };
+  }
+
+  static Map<String, dynamic> repairHistoryEntryJson({
+    required int id,
+    required String action,
+    String source = 'user',
+    String? createdAt,
+    String? actorFullname,
+    String? oldStatus,
+    String? newStatus,
+  }) =>
+      {
+        'id': id,
+        'action': action,
+        'source': source,
+        'created_at': createdAt ?? DateTime.now().toUtc().toIso8601String(),
+        if (actorFullname != null) 'actor_user': {'fullname': actorFullname},
+        if (oldStatus != null) 'old_status': oldStatus,
+        if (newStatus != null) 'new_status': newStatus,
       };
 
   /// Выдаёт валидную пару токенов для [username] (полезно для быстрого входа
@@ -1027,7 +1134,7 @@ class FakeSampoBackend {
     if (method == 'GET' && path == '/v1/company/spare_parts/') {
       return FakeHttpResponse.json(
         200,
-        _syncPage(spareParts),
+        _paginatedSyncPage(spareParts, req),
         headers: accessHeaders,
       );
     }
@@ -1046,16 +1153,38 @@ class FakeSampoBackend {
 
     // --- Нормы расхода и ремонты ---
     if (method == 'GET' && path == '/v1/company/consumption_norms/') {
+      final eqFilter = req.queryParametersAll['equipment_uuid'] ?? const [];
+      final filtered = eqFilter.isEmpty
+          ? consumptionNorms
+          : [
+              for (final norm in consumptionNorms)
+                if (eqFilter.contains(
+                  norm['equipment'] is Map
+                      ? (norm['equipment'] as Map)['uuid']
+                      : norm['equipment_uuid'],
+                ))
+                  norm,
+            ];
       return FakeHttpResponse.json(
         200,
-        consumptionNorms,
+        filtered,
         headers: accessHeaders,
       );
     }
     if (method == 'GET' && path == '/v1/repairs/') {
+      final statuses = req.queryParametersAll['status'] ?? const [];
+      final eqUuid = req.queryParametersAll['equipment_uuid']?.firstOrNull;
+      final filtered = [
+        for (final r in repairs)
+          if ((statuses.isEmpty || statuses.contains(r['status'])) &&
+              (eqUuid == null ||
+                  (r['equipment'] is Map &&
+                      (r['equipment'] as Map)['uuid'] == eqUuid)))
+            r,
+      ];
       return FakeHttpResponse.json(
         200,
-        _syncPage(repairs),
+        _paginatedSyncPage(filtered, req),
         headers: accessHeaders,
       );
     }
@@ -1083,37 +1212,103 @@ class FakeSampoBackend {
       );
     }
     if (method == 'POST' && path == '/v1/repairs/') {
+      final idemKey = req.header('idempotency-key');
+      if (idemKey != null && _createdRepairsByIdemKey.containsKey(idemKey)) {
+        final existing = _createdRepairsByIdemKey[idemKey]!;
+        final existingUuid = existing['uuid'] as String;
+        return FakeHttpResponse.json(
+          200,
+          existing,
+          headers: {
+            ...accessHeaders,
+            'etag': repairEtagFor(existingUuid),
+          },
+        );
+      }
       final body = req.jsonBody;
       final id = ++_createdRepairId;
       final uuid = 'rep-created-$id';
       final eqUuid =
           body is Map ? (body['equipment_uuid']?.toString() ?? '') : '';
+      final componentUuid =
+          body is Map ? body['component_uuid']?.toString() : null;
+      final normUuid =
+          body is Map ? body['consumption_norm_uuid']?.toString() : null;
+      final schedule = body is Map && body['schedule'] == true;
       final eq = equipment.where((e) => e['uuid'] == eqUuid).firstOrNull;
+      Map<String, dynamic>? target;
+      if (componentUuid != null &&
+          componentUuid.isNotEmpty &&
+          eq != null &&
+          eq['components'] is List) {
+        for (final raw in eq['components'] as List) {
+          if (raw is Map && raw['uuid'] == componentUuid) {
+            target = {
+              'kind': raw['kind'] ?? 'node',
+              'equipment_uuid': eqUuid,
+              'component_uuid': componentUuid,
+              'path': raw['path'] ?? <String>[raw['name']?.toString() ?? ''],
+            };
+            break;
+          }
+        }
+      }
+      final norm = normUuid == null || normUuid.isEmpty
+          ? null
+          : consumptionNorms.where((n) => n['uuid'] == normUuid).firstOrNull;
+      final now = DateTime.now().toUtc().toIso8601String();
+      final startedAt =
+          (body is Map ? body['started_at']?.toString() : null) ?? now;
       final created = <String, dynamic>{
         'id': id,
         'uuid': uuid,
-        'status': 'open',
+        'status': schedule ? 'scheduled' : 'open',
         'comment': body is Map ? body['comment'] : null,
-        'started_at': DateTime.now().toUtc().toIso8601String(),
+        'created_at': now,
+        'started_at': startedAt,
         'equipment': {
           'uuid': eqUuid,
           'name': eq?['name'] ?? 'Оборудование',
+          'type_model': eq?['type_model'],
         },
         'responsible_user': {
           'uuid': user.uuid,
           'fullname': user.fullName,
         },
-        'actual_consumptions': const <dynamic>[],
-        'photos': const <dynamic>[],
+        if (norm != null)
+          'consumption_norm': {
+            'uuid': norm['uuid'],
+            'name': norm['name'],
+            'items': norm['items'] ?? const <dynamic>[],
+          },
+        if (target != null) 'target': target,
+        'actual_consumptions': <Map<String, dynamic>>[],
+        'photos': <Map<String, dynamic>>[],
         'allowed_actions': const ['execute', 'submit_review'],
       };
+      if (!schedule && eq != null) {
+        eq['state'] = 'in_repair';
+        eq['has_open_repair'] = true;
+      }
+      _repairVersions[uuid] = 1;
       repairs.add(created);
+      if (idemKey != null && idemKey.isNotEmpty) {
+        _createdRepairsByIdemKey[idemKey] = created;
+      }
+      repairHistoryByUuid[uuid] = [
+        repairHistoryEntryJson(
+          id: ++_historySeq,
+          action: 'created',
+          actorFullname: user.fullName,
+          newStatus: created['status'] as String,
+        ),
+      ];
       return FakeHttpResponse.json(
         201,
         created,
         headers: {
           ...accessHeaders,
-          'etag': '"rep-$uuid-v1"',
+          'etag': repairEtagFor(uuid),
         },
       );
     }
@@ -1125,7 +1320,15 @@ class FakeSampoBackend {
     if (method == 'GET' &&
         path.startsWith('/v1/repairs/') &&
         path.endsWith('/history')) {
-      return FakeHttpResponse.json(200, const [], headers: accessHeaders);
+      final uuid = path.substring(
+        '/v1/repairs/'.length,
+        path.length - '/history'.length,
+      );
+      return FakeHttpResponse.json(
+        200,
+        repairHistoryByUuid[uuid] ?? const [],
+        headers: accessHeaders,
+      );
     }
     if (method == 'GET' &&
         path.startsWith('/v1/repairs/') &&
@@ -1147,10 +1350,11 @@ class FakeSampoBackend {
           'comment': found['comment'],
           'actual_consumptions_count':
               (found['actual_consumptions'] as List?)?.length ?? 0,
+          if (found['target'] != null) 'target': found['target'],
         },
         headers: {
           ...accessHeaders,
-          'etag': '"rep-$uuid-v1"',
+          'etag': repairEtagFor(uuid),
         },
       );
     }
@@ -1169,7 +1373,7 @@ class FakeSampoBackend {
         found,
         headers: {
           ...accessHeaders,
-          'etag': '"rep-$uuid-v1"',
+          'etag': repairEtagFor(uuid),
         },
       );
     }
@@ -1184,30 +1388,135 @@ class FakeSampoBackend {
         );
       }
       final body = req.jsonBody;
-      if (body is Map) {
-        if (body.containsKey('comment')) found['comment'] = body['comment'];
-        if (body.containsKey('status')) found['status'] = body['status'];
+      final isClaim = body is Map &&
+          body.containsKey('responsible_user_uuid') &&
+          body.length == 1;
+      final ifMatch = req.header('if-match');
+      final currentEtag = repairEtagFor(uuid);
+      if (!isClaim &&
+          ifMatch != null &&
+          ifMatch.isNotEmpty &&
+          ifMatch != currentEtag) {
+        return FakeHttpResponse.json(
+          412,
+          {
+            'code': 'stale_revision',
+            'detail': 'Repair was modified on server',
+            'current_state': {
+              'status': found['status'] ?? 'open',
+              'comment': found['comment'],
+              'actual_consumptions_count':
+                  (found['actual_consumptions'] as List?)?.length ?? 0,
+              if (found['target'] != null) 'target': found['target'],
+            },
+          },
+          headers: {
+            ...accessHeaders,
+            'etag': currentEtag,
+          },
+        );
       }
+      if (body is Map) {
+        if (isClaim) {
+          found['responsible_user'] = {
+            'uuid': user.uuid,
+            'fullname': user.fullName,
+          };
+          found['allowed_actions'] = const ['execute', 'submit_review'];
+        } else {
+          if (body.containsKey('comment')) found['comment'] = body['comment'];
+          if (body['actual_consumptions'] is List) {
+            final updatedConsumptions = <Map<String, dynamic>>[];
+            for (final item in body['actual_consumptions'] as List) {
+              if (item is! Map) continue;
+              final spUuid = item['spare_part_uuid']?.toString() ?? '';
+              final sp = spareParts.where((s) => s['uuid'] == spUuid).firstOrNull;
+              final qty = item['quantity'];
+              updatedConsumptions.add({
+                'spare_part': {
+                  'uuid': spUuid,
+                  'name': sp?['name'] ?? spUuid,
+                  if (sp?['unit'] != null) 'unit': sp!['unit'],
+                },
+                'quantity': qty is num ? qty.toStringAsFixed(2) : '$qty',
+              });
+            }
+            found['actual_consumptions'] = updatedConsumptions;
+          }
+          if (body.containsKey('status')) {
+            final oldStatus = found['status']?.toString();
+            final newStatus = body['status']?.toString();
+            found['status'] = newStatus;
+            if (newStatus == 'under_review') {
+              found['under_review_at'] = DateTime.now().toUtc().toIso8601String();
+              found['allowed_actions'] = const <String>[];
+            }
+            if (oldStatus != newStatus && newStatus != null) {
+              (repairHistoryByUuid[uuid] ??= []).add(
+                repairHistoryEntryJson(
+                  id: ++_historySeq,
+                  action: 'status_changed',
+                  actorFullname: user.fullName,
+                  oldStatus: oldStatus,
+                  newStatus: newStatus,
+                ),
+              );
+            }
+          }
+        }
+      }
+      bumpRepairVersion(uuid);
       return FakeHttpResponse.json(
         200,
         found,
         headers: {
           ...accessHeaders,
-          'etag': '"rep-$uuid-v2"',
+          'etag': repairEtagFor(uuid),
         },
       );
     }
     if (method == 'POST' &&
         path.startsWith('/v1/repairs/') &&
         path.endsWith('/photos')) {
+      final uuid = path.substring(
+        '/v1/repairs/'.length,
+        path.length - '/photos'.length,
+      );
+      final idemKey = req.header('idempotency-key');
+      if (idemKey != null && _uploadedPhotosByIdemKey.containsKey(idemKey)) {
+        return FakeHttpResponse.json(
+          200,
+          _uploadedPhotosByIdemKey[idemKey]!,
+          headers: accessHeaders,
+        );
+      }
+      final found = repairs.where((r) => r['uuid'] == uuid).firstOrNull;
+      final existingPhotos = found != null && found['photos'] is List
+          ? List<Map<String, dynamic>>.from(
+              (found['photos'] as List).whereType<Map<String, dynamic>>(),
+            )
+          : <Map<String, dynamic>>[];
+      final fileCount =
+          req.multipartFiles.isEmpty ? 1 : req.multipartFiles.length;
+      final added = <Map<String, dynamic>>[];
+      for (var i = 0; i < fileCount; i++) {
+        final photo = <String, dynamic>{
+          'uuid': 'rp-${++_createdInspectionSeq}',
+          'url': '$baseUrl/test-assets/photo1.png',
+          'order': existingPhotos.length + i,
+        };
+        added.add(photo);
+        existingPhotos.add(photo);
+      }
+      if (found != null) {
+        found['photos'] = existingPhotos;
+      }
+      if (idemKey != null && idemKey.isNotEmpty) {
+        _uploadedPhotosByIdemKey[idemKey] = added;
+      }
       return FakeHttpResponse.json(
         201,
-        [
-          {
-            'uuid': 'rp-${++_createdInspectionSeq}',
-            'url': 'https://cdn.e2e.local/repair_photo.png',
-          },
-        ],
+        added,
         headers: accessHeaders,
       );
     }
@@ -1384,6 +1693,33 @@ class FakeSampoBackend {
         'sync_until': DateTime.now().toUtc().toIso8601String(),
         'next_cursor': null,
       };
+
+  /// Постраничная выдача с честным курсором `offset:<N>` и/или `skip`/`limit`.
+  Map<String, dynamic> _paginatedSyncPage(
+    List<Map<String, dynamic>> all,
+    RecordedRequest req,
+  ) {
+    final limit = int.tryParse(req.queryParametersAll['limit']?.firstOrNull ?? '') ??
+        100;
+    final cursor = req.queryParametersAll['cursor']?.firstOrNull;
+    var start = 0;
+    if (cursor != null && cursor.startsWith('offset:')) {
+      start = int.tryParse(cursor.substring('offset:'.length)) ?? 0;
+    } else {
+      start = int.tryParse(req.queryParametersAll['skip']?.firstOrNull ?? '') ??
+          0;
+    }
+    final safeStart = start.clamp(0, all.length);
+    final safeEnd = (safeStart + limit).clamp(0, all.length);
+    final slice = all.sublist(safeStart, safeEnd);
+    final nextCursor = safeEnd < all.length ? 'offset:$safeEnd' : null;
+    return {
+      'items': slice,
+      'deleted': const <String>[],
+      'sync_until': DateTime.now().toUtc().toIso8601String(),
+      'next_cursor': nextCursor,
+    };
+  }
 
   Future<void> _writeResponse(
     HttpResponse target,

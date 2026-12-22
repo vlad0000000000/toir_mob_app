@@ -7,12 +7,15 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce/hive.dart';
+// ignore: depend_on_referenced_packages
+import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/main.dart';
 import 'package:qr_scan_industry/settings.dart';
 import 'package:qr_scan_industry/src/data/access_session.dart';
 import 'package:qr_scan_industry/src/data/account_data_store.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/data/repair_photo_files.dart';
 import 'package:qr_scan_industry/src/data/session_server.dart';
 import 'package:qr_scan_industry/src/design/app_theme.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
@@ -23,6 +26,8 @@ import 'package:qr_scan_industry/src/model/mobile_build.dart';
 import 'package:qr_scan_industry/src/notifications/announcements_service.dart';
 import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
 import 'package:qr_scan_industry/src/notifications/push/push_notifications_controller.dart';
+import 'package:qr_scan_industry/src/repairs/repairs_list_screen.dart';
+import 'package:qr_scan_industry/src/spare_parts/spare_parts_screen.dart';
 import 'package:qr_scan_industry/src/utils/company_time.dart';
 import 'package:qr_scan_industry/strings.dart';
 
@@ -38,6 +43,23 @@ class _LocalhostOnlyHttpOverrides extends HttpOverrides {
   }
 }
 
+class _FakeImagePickerPlatform extends ImagePickerPlatform {
+  final List<Uint8List> _images;
+  int _index = 0;
+
+  _FakeImagePickerPlatform(this._images);
+
+  @override
+  Future<XFile?> getImageFromSource({
+    required ImageSource source,
+    ImagePickerOptions options = const ImagePickerOptions(),
+  }) async {
+    if (_index >= _images.length) return null;
+    final i = _index++;
+    return XFile.fromData(_images[i], name: 'picked_$i.png');
+  }
+}
+
 /// Полный каркас E2E-тестов уровня 2: поднимает настоящее приложение [MyApp]
 /// с настоящим [GoRouter], настоящим [DataProvider]/Hive во временной папке и
 /// программируемым [FakeSampoBackend] без Android-эмулятора.
@@ -45,6 +67,7 @@ class E2EAppHarness {
   final FakeSampoBackend backend;
   final Directory hiveDir;
   final HttpOverrides? _previousHttpOverrides;
+  ImagePickerPlatform? _previousImagePicker;
   late DataProvider dataProvider;
   late GoRouter router;
   late GlobalKey<NavigatorState> _navigatorKey;
@@ -100,6 +123,8 @@ APP_VERSION_NAME=1.0.0
         versionName: '1.0.0',
       ),
     );
+    RepairPhotoFiles.dirOverrideForTest =
+        Directory('${hiveDir.path}/repair_photos');
 
     final harness = E2EAppHarness._(
       backend: backend,
@@ -530,12 +555,23 @@ APP_VERSION_NAME=1.0.0
     expect(finder, findsNothing, reason: reason);
   }
 
+  /// Подменяет [ImagePickerPlatform.instance], отдавая тестовые PNG-байты
+  /// из памяти через [XFile.fromData] при каждом `ImagePicker().pickImage`.
+  Future<void> mockImagePickerBytes(List<List<int>> images) async {
+    _previousImagePicker ??= ImagePickerPlatform.instance;
+    ImagePickerPlatform.instance = _FakeImagePickerPlatform([
+      for (final img in images) Uint8List.fromList(img),
+    ]);
+  }
+
   /// Останавливает фоновые задачи и ждёт завершения летящих HTTP-запросов
   /// перед выходом из `testWidgets`, чтобы не оставалось незавершённых
   /// FakeTimer'ов (`.timeout()` / keep-alive) и висящих очередей синглтонов.
   Future<void> finish(WidgetTester tester) async {
     _detachListeners();
     _clearApiCallbacks();
+    RepairsListScreen.forgetFilter();
+    SparePartsScreen.forgetFilter();
     API.simulateOffline = true;
     dataProvider.stopSyncing();
     await tester.pumpWidget(const SizedBox.shrink());
@@ -577,6 +613,13 @@ APP_VERSION_NAME=1.0.0
     }
     GlobalState.invalidateConnectionCache();
     MobileBuild.setCurrentForTesting(null);
+    RepairPhotoFiles.dirOverrideForTest = null;
+    RepairsListScreen.forgetFilter();
+    SparePartsScreen.forgetFilter();
+    if (_previousImagePicker != null) {
+      ImagePickerPlatform.instance = _previousImagePicker!;
+      _previousImagePicker = null;
+    }
     API.simulateOffline = false;
     API.retryConnectionNow();
     HttpOverrides.global = _previousHttpOverrides;
