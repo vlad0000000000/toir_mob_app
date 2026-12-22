@@ -1,29 +1,101 @@
 ﻿param(
-    [Parameter(Mandatory)]
-    [ValidatePattern('^emulator-[0-9]+$')]
-    [string] $DeviceId,
+    [string] $DeviceId = '',
 
-    [switch] $Offline
+    # Конкретный файл интеграционного теста (например `integration_test/core_smoke_test.dart`).
+    # Если не указан — запускаются все `integration_test/*_test.dart`.
+    [string] $TestFile = '',
+
+    # Сохраняет и переиспользует временный каталог stage с кэшем Gradle/Dart
+    # (ускоряет повторные прогоны на эмуляторе в 2-3 раза).
+    [switch] $KeepStage,
+
+    [switch] $Offline,
+
+    # Только собрать stage, выполнить `flutter pub get` и `flutter analyze integration_test/`
+    # без запуска эмулятора и сборки APK.
+    [switch] $AnalyzeOnly
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $AnalyzeOnly) {
+    if (-not $DeviceId) {
+        throw 'Укажите -DeviceId emulator-XXXX (или используйте -AnalyzeOnly для статической проверки)'
+    }
+    if ($DeviceId -notmatch '^emulator-[0-9]+$') {
+        throw "Недопустимый DeviceId '$DeviceId': для безопасности допускаются только эмуляторы (emulator-XXXX)"
+    }
+}
+
 $project = Split-Path -Parent $PSScriptRoot
 $temp = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
-$stage = Join-Path $temp ('sampo-int-{0:N}' -f [guid]::NewGuid())
-New-Item -ItemType Directory -Path $stage | Out-Null
-Write-Host "Изолированная сборка: $stage"
 
+if ($KeepStage) {
+    $stage = Join-Path $temp 'sampo-int-stage'
+    if (-not (Test-Path -LiteralPath $stage)) {
+        New-Item -ItemType Directory -Path $stage | Out-Null
+    }
+    Write-Host "Кэшируемая изолированная сборка (-KeepStage): $stage"
+} else {
+    $stage = Join-Path $temp ('sampo-int-{0:N}' -f [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    Write-Host "Изолированная сборка: $stage"
+}
+
+function Sync-StageFolder {
+    param([string] $RelativePath)
+    $src = Join-Path $project $RelativePath
+    $dst = Join-Path $stage $RelativePath
+    $mode = if ($KeepStage) { '/MIR' } else { '/E' }
+    robocopy $src $dst $mode /R:1 /W:1 /NJH /NJS /NDL /NFL /NP /XJ | Out-Host
+    if ($LASTEXITCODE -ge 8) { throw "Не удалось скопировать $RelativePath" }
+}
+
+function Resolve-TestFiles {
+    if ($TestFile) {
+        $normalized = $TestFile.Replace('\', '/')
+        if (-not $normalized.StartsWith('integration_test/')) {
+            $normalized = "integration_test/$normalized"
+        }
+        $fullPath = Join-Path $project $normalized
+        if (-not (Test-Path -LiteralPath $fullPath)) {
+            throw "Файл интеграционного теста не найден: $normalized"
+        }
+        return @($normalized)
+    }
+    $files = Get-ChildItem -LiteralPath (Join-Path $project 'integration_test') -Filter '*_test.dart' |
+        Sort-Object Name |
+        ForEach-Object { "integration_test/$($_.Name)" }
+    if (-not $files -or $files.Count -eq 0) {
+        throw 'В каталоге integration_test/ не найдено файлов *_test.dart'
+    }
+    return @($files)
+}
+
+$testTargets = Resolve-TestFiles
 $passed = $false
 Push-Location $stage
 try {
     foreach ($folder in 'lib', 'assets', 'android/gradle', 'android/app/src', 'integration_test') {
-        robocopy (Join-Path $project $folder) (Join-Path $stage $folder) /E /R:1 /W:1 /NJH /NJS /NDL /NFL /NP /XJ | Out-Host
-        if ($LASTEXITCODE -ge 8) { throw "Не удалось скопировать $folder" }
+        Sync-StageFolder -RelativePath $folder
     }
-    foreach ($file in 'pubspec.yaml', 'pubspec.lock', 'android/build.gradle',
-        'android/settings.gradle', 'android/gradle.properties', 'android/gradlew',
-        'android/gradlew.bat', 'android/app/build.gradle') {
-        Copy-Item -LiteralPath (Join-Path $project $file) -Destination (Join-Path $stage $file)
+    # Копируем FakeSampoBackend без E2EAppHarness (чтобы не тянуть зависимости unit-тестов).
+    $fakeSupportDir = Join-Path $stage 'test/e2e/support'
+    if (-not (Test-Path -LiteralPath $fakeSupportDir)) {
+        New-Item -ItemType Directory -Path $fakeSupportDir -Force | Out-Null
+    }
+    Copy-Item -LiteralPath (Join-Path $project 'test/e2e/support/fake_sampo_backend.dart') `
+        -Destination (Join-Path $fakeSupportDir 'fake_sampo_backend.dart') -Force
+
+    foreach ($file in 'pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml',
+        'android/build.gradle', 'android/settings.gradle', 'android/gradle.properties',
+        'android/gradlew', 'android/gradlew.bat', 'android/app/build.gradle') {
+        $dstFile = Join-Path $stage $file
+        $dstParent = Split-Path -Parent $dstFile
+        if (-not (Test-Path -LiteralPath $dstParent)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath (Join-Path $project $file) -Destination $dstFile -Force
     }
 
     # Подключаем integration_test только в изолированной тестовой сборке:
@@ -38,6 +110,15 @@ try {
             1
         )
         [System.IO.File]::WriteAllText($pubspecPath, $pubspecText, (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    # При -AnalyzeOnly убираем исключение integration_test/** из stage analysis_options.yaml,
+    # чтобы анализатор проверил все файлы в integration_test/.
+    if ($AnalyzeOnly) {
+        $analysisPath = Join-Path $stage 'analysis_options.yaml'
+        $analysisText = Get-Content -LiteralPath $analysisPath -Raw -Encoding UTF8
+        $analysisText = [regex]::Replace($analysisText, '(?m)^\s*-\s*integration_test/\*\*\s*\r?\n?', '')
+        [System.IO.File]::WriteAllText($analysisPath, $analysisText, (New-Object System.Text.UTF8Encoding($false)))
     }
 
     @'
@@ -55,6 +136,15 @@ SIGN_KEY_PASS=unused
 
     if ($Offline) { flutter pub get --offline } else { flutter pub get }
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить зависимости Flutter' }
+
+    if ($AnalyzeOnly) {
+        Write-Host 'Статический анализ integration_test/...'
+        flutter analyze --no-pub --no-fatal-infos integration_test/
+        if ($LASTEXITCODE -ne 0) { throw 'Статический анализ integration_test/ выявил ошибки или предупреждения' }
+        $passed = $true
+        return
+    }
+
     $abi = adb -s $DeviceId shell getprop ro.product.cpu.abi
     if ($LASTEXITCODE -ne 0) { throw "Не удалось подключиться к $DeviceId" }
     $platform = switch ($abi.Trim()) {
@@ -63,17 +153,20 @@ SIGN_KEY_PASS=unused
         default { throw "Неподдерживаемая архитектура эмулятора: $abi" }
     }
 
-    $test = 'integration_test/login_test.dart'
-    # Из готового APK Flutter читает фактический ID для запуска и удаления.
-    flutter build apk --debug --no-pub --target $test --target-platform $platform
-    if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать тестовый APK' }
-    flutter test $test -d $DeviceId --no-pub
-    if ($LASTEXITCODE -ne 0) { throw 'Интеграционный тест Android завершился с ошибкой' }
+    Write-Host "Запуск Android интеграционных тестов ($($testTargets.Count) шт.): $($testTargets -join ', ')"
+    foreach ($test in $testTargets) {
+        Write-Host "`n=== Android integration test: $test ==="
+        # Из готового APK Flutter читает фактический ID для запуска и удаления.
+        flutter build apk --debug --no-pub --target $test --target-platform $platform
+        if ($LASTEXITCODE -ne 0) { throw "Не удалось собрать тестовый APK для $test" }
+        flutter test $test -d $DeviceId --no-pub
+        if ($LASTEXITCODE -ne 0) { throw "Интеграционный тест Android завершился с ошибкой: $test" }
+    }
     $passed = $true
 }
 finally {
     Pop-Location
-    if ($passed) {
+    if ($passed -and -not $KeepStage) {
         $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
         $tempPrefix = $temp.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
         if ($resolvedStage.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase) -and
