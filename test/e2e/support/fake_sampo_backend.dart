@@ -254,9 +254,71 @@ class FakeSampoBackend {
   ];
 
   List<Map<String, dynamic>> periodicityRules = [
-    {'rule': 'daily', 'name': 'Ежедневно', 'description': 'Каждый день'},
-    {'rule': 'weekly', 'name': 'Еженедельно', 'description': 'Раз в неделю'},
-    {'rule': 'once', 'name': 'Разово', 'description': 'Однократно'},
+    {
+      'value': 'eight_hours',
+      'display_name': 'Каждые 8 часов',
+      'value_in_seconds': 28800,
+    },
+    {
+      'value': 'twelve_hours',
+      'display_name': 'Каждые 12 часов',
+      'value_in_seconds': 43200,
+    },
+    {
+      'value': 'daily',
+      'display_name': 'Ежедневно',
+      'value_in_seconds': 86400,
+    },
+    {
+      'value': 'weekly',
+      'display_name': '1 раз в неделю',
+      'value_in_seconds': 604800,
+    },
+    {
+      'value': 'ten_days',
+      'display_name': '1 раз в 10 дней',
+      'value_in_seconds': 864000,
+    },
+    {
+      'value': 'biweekly',
+      'display_name': '1 раз в 2 недели',
+      'value_in_seconds': 1209600,
+    },
+    {
+      'value': 'monthly',
+      'display_name': '1 раз в месяц',
+      'value_in_seconds': 2592000,
+    },
+    {
+      'value': 'bimonthly',
+      'display_name': '1 раз в 2 месяца',
+      'value_in_seconds': 5184000,
+    },
+    {
+      'value': 'quarterly',
+      'display_name': '1 раз в 3 месяца',
+      'value_in_seconds': 7776000,
+    },
+    {
+      'value': 'semi_annually',
+      'display_name': '1 раз в 6 месяцев',
+      'value_in_seconds': 15552000,
+    },
+    {
+      'value': 'annually',
+      'display_name': '1 раз в год',
+      'value_in_seconds': 31536000,
+    },
+    {
+      'value': 'biannually',
+      'display_name': '1 раз в 2 года',
+      'value_in_seconds': 63072000,
+    },
+    {
+      'value': 'once',
+      'display_name': 'Однократно',
+      'value_in_seconds': 0,
+    },
   ];
 
   List<Map<String, dynamic>> equipment = [];
@@ -486,6 +548,46 @@ class FakeSampoBackend {
         'equipment': {'uuid': equipmentUuid},
       };
 
+  /// Серверная подпись периодичности (`backend/constants/periodic_task.py:rule_display`).
+  static String ruleDisplay({
+    required String periodicityRule,
+    String taskKind = 'periodic',
+    int? intervalValue,
+    String? intervalUnit,
+  }) {
+    if (taskKind == 'ppr') return 'Для ППР';
+    if (periodicityRule == 'custom' &&
+        intervalValue != null &&
+        intervalValue > 0) {
+      const units = {
+        'hours': 'ч',
+        'days': 'дн.',
+        'weeks': 'нед.',
+        'months': 'мес.',
+        'years': 'г.',
+      };
+      final unit = intervalUnit == null ? null : units[intervalUnit];
+      if (unit != null) return 'Каждые $intervalValue $unit';
+    }
+    const names = {
+      'eight_hours': 'Каждые 8 часов',
+      'twelve_hours': 'Каждые 12 часов',
+      'daily': 'Ежедневно',
+      'weekly': '1 раз в неделю',
+      'ten_days': '1 раз в 10 дней',
+      'biweekly': '1 раз в 2 недели',
+      'monthly': '1 раз в месяц',
+      'bimonthly': '1 раз в 2 месяца',
+      'quarterly': '1 раз в 3 месяца',
+      'semi_annually': '1 раз в 6 месяцев',
+      'annually': '1 раз в год',
+      'biannually': '1 раз в 2 года',
+      'once': 'Однократно',
+      'custom': 'По интервалу',
+    };
+    return names[periodicityRule] ?? periodicityRule;
+  }
+
   static Map<String, dynamic> taskJson({
     required String uuid,
     required String periodicTaskUuid,
@@ -498,7 +600,13 @@ class FakeSampoBackend {
     String resultStatus = 'scheduled',
     String targetType = 'periodic_task',
     String periodicityRule = 'daily',
-    String periodicityRuleDisplay = 'Ежедневно',
+    String? periodicityRuleDisplay,
+    String taskKind = 'periodic',
+    int? intervalValue,
+    String? intervalUnit,
+    String? scheduleAnchorAt,
+    String? nextDueAt,
+    int scheduleRevision = 0,
     String? deadlineAt,
     Map<String, dynamic>? target,
     Map<String, dynamic>? issuedTarget,
@@ -541,12 +649,24 @@ class FakeSampoBackend {
           'title': title,
           'description': description,
           'periodicity_rule': periodicityRule,
-          'periodicity_rule_display': periodicityRuleDisplay,
+          'periodicity_rule_display': periodicityRuleDisplay ??
+              ruleDisplay(
+                periodicityRule: periodicityRule,
+                taskKind: taskKind,
+                intervalValue: intervalValue,
+                intervalUnit: intervalUnit,
+              ),
+          'task_kind': taskKind,
+          'interval_value': intervalValue,
+          'interval_unit': intervalUnit,
+          'schedule_anchor_at': scheduleAnchorAt,
+          'schedule_revision': scheduleRevision,
           'custom_roles': const <dynamic>[],
-          'next_due_at': DateTime.now()
-              .toUtc()
-              .add(const Duration(days: 1))
-              .toIso8601String(),
+          'next_due_at': nextDueAt ??
+              DateTime.now()
+                  .toUtc()
+                  .add(const Duration(days: 1))
+                  .toIso8601String(),
           'last_run_at': null,
           'is_active': true,
           'created_at': DateTime.now().toUtc().toIso8601String(),
@@ -555,6 +675,50 @@ class FakeSampoBackend {
           'is_maintenance': isMaintenance,
           'template_schedule': null,
         },
+      };
+
+  static Map<String, dynamic> pprTaskJson({
+    required String periodicTaskUuid,
+    required String title,
+    String? equipmentName,
+    String? inspectionUuid,
+    String inspectionStatus = 'scheduled',
+    String taskKind = 'ppr',
+    String periodicityRule = 'once',
+    int? intervalValue,
+    String? intervalUnit,
+    bool activeMembership = true,
+    bool isCompleted = false,
+    bool waitingForEquipment = false,
+    String? equipmentState,
+    Map<String, dynamic>? target,
+  }) =>
+      {
+        'active_membership': activeMembership,
+        'is_completed': isCompleted,
+        'waiting_for_equipment': waitingForEquipment,
+        if (equipmentState != null) 'equipment_state': equipmentState,
+        'periodic_task': {
+          'uuid': periodicTaskUuid,
+          'title': title,
+          if (equipmentName != null) 'equipment_name': equipmentName,
+          if (target != null) 'target': target,
+          'task_kind': taskKind,
+          'periodicity_rule': periodicityRule,
+          'periodicity_rule_display': ruleDisplay(
+            periodicityRule: periodicityRule,
+            taskKind: taskKind,
+            intervalValue: intervalValue,
+            intervalUnit: intervalUnit,
+          ),
+          'interval_value': intervalValue,
+          'interval_unit': intervalUnit,
+        },
+        if (inspectionUuid != null)
+          'inspection': {
+            'uuid': inspectionUuid,
+            'result_status': inspectionStatus,
+          },
       };
 
   static Map<String, dynamic> pprJson({
@@ -1141,6 +1305,50 @@ class FakeSampoBackend {
       );
     }
     if (method == 'POST' && path == '/v1/company/periodic_task/') {
+      final body = req.jsonBody;
+      if (body is Map<String, dynamic>) {
+        final params = body['params'];
+        final isAdHoc = params is Map && params['target_type'] == 'ad_hoc';
+        if (isAdHoc) {
+          const allowedKeys = {
+            'equipment_uuid',
+            'component_uuid',
+            'node',
+            'title',
+            'description',
+            'periodicity_rule',
+            'params',
+            'next_due_at',
+            'next_due_local',
+            'expected_timezone',
+          };
+          final extraKeys = body.keys.where((k) => !allowedKeys.contains(k));
+          final forged = body['periodicity_rule'] != 'once' ||
+              body['custom_role_id'] != null ||
+              body['reviewer_role_id'] != null ||
+              (body['custom_role_ids'] is List &&
+                  (body['custom_role_ids'] as List).isNotEmpty) ||
+              body['interval_value'] != null ||
+              body['interval_unit'] != null ||
+              body['spare_part_usage_mode'] != null ||
+              body['consumption_norm_uuid'] != null ||
+              body['planned_consumptions'] != null ||
+              extraKeys.isNotEmpty;
+          if (forged) {
+            return FakeHttpResponse.json(
+              422,
+              {
+                'error_code': 'invalid_problem_report',
+                'detail':
+                    'Разовая задача сообщения о проблеме создаётся только с '
+                    'периодичностью «Однократно», без направления, роли '
+                    'проверяющего и расхода ЗИП.',
+              },
+              headers: accessHeaders,
+            );
+          }
+        }
+      }
       final uuid = 'pt-created-${++_createdInspectionSeq}';
       return FakeHttpResponse.json(
         201,
@@ -1222,6 +1430,17 @@ class FakeSampoBackend {
         return _inspectionResponsesByIdemKey[cacheKey]!;
       }
       final fields = req.multipartFields;
+      final ptUuid = fields['periodic_task_uuid'];
+      if (ptUuid != null && ptUuid.isNotEmpty) {
+        final isPprTemplate = _isPprTemplateUuid(ptUuid);
+        if (isPprTemplate) {
+          return FakeHttpResponse.json(
+            404,
+            {'detail': 'Periodic task was not found'},
+            headers: accessHeaders,
+          );
+        }
+      }
       _applyInspectionSideEffects(fields);
       final uuid = 'insp-created-${++_createdInspectionSeq}';
       final created = FakeHttpResponse.json(
@@ -1794,6 +2013,31 @@ class FakeSampoBackend {
           'timezone': companyTimezone,
         },
       };
+
+  bool _isPprTemplateUuid(String periodicTaskUuid) {
+    for (final task in tasks) {
+      final pt = task['periodic_task'];
+      if (pt is Map &&
+          pt['uuid'] == periodicTaskUuid &&
+          pt['task_kind'] == 'ppr') {
+        return true;
+      }
+    }
+    for (final ppr in pprs) {
+      final pprTasks = ppr['tasks'];
+      if (pprTasks is! List) continue;
+      for (final item in pprTasks) {
+        if (item is! Map) continue;
+        final pt = item['periodic_task'];
+        if (pt is Map &&
+            pt['uuid'] == periodicTaskUuid &&
+            pt['task_kind'] == 'ppr') {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   void _applyInspectionSideEffects(
     Map<String, String> fields, {

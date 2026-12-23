@@ -8,10 +8,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/data/data_provider.dart';
+import 'package:qr_scan_industry/src/exceptions/app_exceptions.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/model/access_profile.dart';
 import 'package:qr_scan_industry/src/model/inventory_record.dart';
 import 'package:qr_scan_industry/src/model/priority.dart';
+import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
 import 'package:qr_scan_industry/src/qr/qa_actions.dart';
 import 'package:qr_scan_industry/src/qr/qr_result_screen.dart';
@@ -20,6 +22,8 @@ import 'package:qr_scan_industry/src/tasks/equipment_detail_screen.dart';
 import 'package:qr_scan_industry/src/tasks/equipment_list_screen.dart';
 import 'package:qr_scan_industry/src/tasks/ppr_list_screen.dart';
 import 'package:qr_scan_industry/src/tasks/removed_equipment_banner.dart';
+import 'package:qr_scan_industry/src/tasks/task_components.dart';
+import 'package:qr_scan_industry/src/utils/company_time.dart';
 import 'package:qr_scan_industry/strings.dart';
 
 import 'support/e2e_app_harness.dart';
@@ -1239,6 +1243,539 @@ void main() {
               patchReqs.single.multipartFields['comment'],
               'Задача закрыта корректно',
             );
+          },
+        );
+      },
+    );
+
+    testWidgets(
+      '7a. Произвольная периодичность (custom, 3 days): порядок группы, фильтр, карточка, холодный рестарт Hive и осмотр',
+      (tester) async {
+        await E2EAppHarness.run(
+          tester,
+          configureBackend: (backend) {
+            backend.equipment = [
+              FakeSampoBackend.equipmentJson(
+                id: 71,
+                uuid: 'eq-custom-71',
+                name: 'Компрессор винтовой КВ-71',
+                serialNumber: 'KV-71',
+                components: [
+                  FakeSampoBackend.componentJson(
+                    uuid: 'comp-block-71',
+                    name: 'Охлаждение',
+                    kind: 'block',
+                    code: 'ОХ-01',
+                    path: ['Охлаждение'],
+                  ),
+                ],
+              ),
+            ];
+            final wholeTarget = {
+              'kind': 'equipment',
+              'equipment_uuid': 'eq-custom-71',
+              'component_uuid': null,
+              'path': const <String>[],
+              'path_uuids': const <String>[],
+            };
+            backend.tasks = [
+              FakeSampoBackend.taskJson(
+                uuid: 'task-daily-71',
+                periodicTaskUuid: 'pt-daily-71',
+                periodicTaskId: 710,
+                title: 'Ежедневная проверка давления',
+                equipmentUuid: 'eq-custom-71',
+                equipmentId: 71,
+                equipmentName: 'Компрессор винтовой КВ-71',
+                periodicityRule: 'daily',
+                target: wholeTarget,
+                issuedTarget: wholeTarget,
+              ),
+              FakeSampoBackend.taskJson(
+                uuid: 'task-custom-71',
+                periodicTaskUuid: 'pt-custom-71',
+                periodicTaskId: 711,
+                title: 'Продувка теплообменника каждые 3 дня',
+                description: 'Продуть соты сжатым воздухом',
+                equipmentUuid: 'eq-custom-71',
+                equipmentId: 71,
+                equipmentName: 'Компрессор винтовой КВ-71',
+                periodicityRule: 'custom',
+                intervalValue: 3,
+                intervalUnit: 'days',
+                scheduleAnchorAt: '2026-12-14T05:00:00Z',
+                isMaintenance: true,
+                target: wholeTarget,
+                issuedTarget: wholeTarget,
+              ),
+            ];
+          },
+          (harness) async {
+            await harness.signInDirectly(tester);
+            await harness.pumpApp(tester);
+            await harness.waitUntilFound(tester, find.byType(QRActions));
+            await harness.waitForNetworkIdle(tester);
+
+            // Справочник periodicity-rules реально наполнен без 'custom'.
+            expect(harness.dataProvider.periodicityRuleBox.values, isNotEmpty);
+            expect(
+              harness.dataProvider.periodicityRuleBox.values
+                  .any((r) => r.value == 'custom'),
+              isFalse,
+            );
+            expect(
+              harness.dataProvider.periodRealName('custom'),
+              'По интервалу',
+            );
+            expect(harness.dataProvider.periodRealName('daily'), 'Ежедневно');
+
+            // Открываем задачи оборудования: «Ежедневно» выше «Каждые 3 дн.».
+            harness.router.push('/details/71');
+            await harness.waitUntilFound(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            await harness.waitUntilFound(tester, find.text('Ежедневно'));
+            await harness.waitUntilFound(tester, find.text('Каждые 3 дн.'));
+            expect(
+              tester.getTopLeft(find.text('Ежедневно')).dy,
+              lessThan(tester.getTopLeft(find.text('Каждые 3 дн.')).dy),
+              reason:
+                  'Произвольный интервал «Каждые 3 дн.» должен идти после стандартной группы «Ежедневно»',
+            );
+
+            // Проверяем фильтр по периодичности «Каждые 3 дн.».
+            await tester.tap(find.byIcon(Icons.tune_rounded));
+            await harness.waitUntilFound(tester, find.byType(TaskFilterSheet));
+            await tester.pump(const Duration(milliseconds: 400));
+            final customChip = find.descendant(
+              of: find.byType(TaskFilterSheet),
+              matching: find.text('Каждые 3 дн.'),
+            );
+            expect(customChip, findsOneWidget);
+            await tester.tap(customChip);
+            await harness.pumpFrames(tester, count: 2);
+            await tester.tap(
+              find.descendant(
+                of: find.byType(TaskFilterSheet),
+                matching: find.byType(ElevatedButton),
+              ),
+            );
+            await harness.waitUntilGone(tester, find.byType(TaskFilterSheet));
+            await tester.pump(const Duration(milliseconds: 400));
+            expect(find.text('Ежедневно'), findsNothing);
+            expect(
+              find.text('Продувка теплообменника каждые 3 дня'),
+              findsOneWidget,
+            );
+
+            // Открываем карточку задачи и проверяем «Каждые 3 дн.».
+            await tester.tap(find.text('Продувка теплообменника каждые 3 дня'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Продуть соты сжатым воздухом'),
+            );
+            expect(
+              find.descendant(
+                of: find.byKey(const ValueKey('task_sheet_details')),
+                matching: find.text('Каждые 3 дн.'),
+              ),
+              findsOneWidget,
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text(TaskCardStrings.close));
+            await harness.waitUntilGone(
+              tester,
+              find.byKey(const ValueKey('task_sheet_details')),
+            );
+
+            // Холодный рестарт из Hive: scheduleMeta + issued_target + isMaintenance сохранены.
+            await harness.reopenColdStart(tester);
+            await harness.waitUntilFound(tester, find.byType(QRActions));
+            await harness.waitForNetworkIdle(tester);
+
+            final restored = harness.dataProvider.taskBox.get('task-custom-71');
+            expect(restored, isNotNull);
+            expect(restored!.issuedTargetKind, 'equipment');
+            expect(restored.periodicTask!.isMaintenance, isTrue);
+            expect(restored.periodicTask!.intervalValue, 3);
+            expect(restored.periodicTask!.intervalUnit, 'days');
+            expect(
+              restored.periodicTask!.scheduleAnchorAt,
+              DateTime.utc(2026, 12, 14, 5),
+            );
+            expect(
+              restored.periodicTask!.resolvedPeriodicityDisplay,
+              'Каждые 3 дн.',
+            );
+
+            // Проходим осмотр по custom-задаче через QRResultScreen -> PATCH.
+            final machine = harness.dataProvider.inventoryRecords
+                .firstWhere((e) => e.uuid == 'eq-custom-71');
+            harness.router.push('/qr_result', extra: machine);
+            await harness.waitUntilFound(tester, find.byType(QRResultScreen));
+            await tester.tap(find.text('Задачи'));
+            await harness.waitUntilFound(tester, find.text('Каждые 3 дн.'));
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('Каждые 3 дн.'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Продувка теплообменника каждые 3 дня'),
+            );
+            await tester.tap(find.text('Продувка теплообменника каждые 3 дня'));
+            await harness.pumpFrames(tester, count: 2);
+            await tester.tap(find.widgetWithText(FilledButton, 'Выбрать'));
+            await harness.waitUntilGone(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('Отправить'));
+            await harness.waitUntilFound(
+              tester,
+              find.text(DialogStrings.sendInspectionTitle),
+            );
+            await tester.tap(
+              find.descendant(
+                of: find.byType(Dialog),
+                matching: find.text(RepairStrings.send),
+              ),
+            );
+            await harness.waitUntilGone(tester, find.byType(QRResultScreen));
+            await harness.awaitAsync(tester, harness.dataProvider.syncScans());
+            await harness.waitForNetworkIdle(tester);
+
+            expect(
+              harness.backend
+                  .requestsFor(
+                    '/v1/company/fault_inspections/task-custom-71',
+                    method: 'PATCH',
+                  )
+                  .length,
+              1,
+            );
+          },
+        );
+      },
+    );
+
+    testWidgets(
+      '7b. ППР-шаблон (task_kind=ppr, «Для ППР»): скрыт вне активного ППР, виден в активном ППР и закрывается через PATCH',
+      (tester) async {
+        await E2EAppHarness.run(
+          tester,
+          configureBackend: (backend) {
+            backend.equipment = [
+              FakeSampoBackend.equipmentJson(
+                id: 72,
+                uuid: 'eq-ppr-tpl-72',
+                name: 'Станок токарный СТ-72',
+                serialNumber: 'ST-72',
+              ),
+            ];
+            backend.tasks = [
+              FakeSampoBackend.taskJson(
+                uuid: 'task-ppr-orphan-72',
+                periodicTaskUuid: 'pt-ppr-orphan-72',
+                periodicTaskId: 720,
+                title: 'Скрытый шаблон ППР вне активного ППР',
+                equipmentUuid: 'eq-ppr-tpl-72',
+                equipmentId: 72,
+                equipmentName: 'Станок токарный СТ-72',
+                periodicityRule: 'once',
+                taskKind: 'ppr',
+              ),
+              FakeSampoBackend.taskJson(
+                uuid: 'task-ppr-active-72',
+                periodicTaskUuid: 'pt-ppr-active-72',
+                periodicTaskId: 721,
+                title: 'Ревизия шпинделя по шаблону ППР',
+                description: 'Проверить биение шпинделя на холостом ходу',
+                equipmentUuid: 'eq-ppr-tpl-72',
+                equipmentId: 72,
+                equipmentName: 'Станок токарный СТ-72',
+                periodicityRule: 'once',
+                taskKind: 'ppr',
+              ),
+            ];
+            backend.pprs = [
+              FakeSampoBackend.pprJson(
+                uuid: 'ppr-tpl-72',
+                title: 'ППР сменный №1',
+                status: 'IN_PROGRESS',
+                tasks: [
+                  FakeSampoBackend.pprTaskJson(
+                    periodicTaskUuid: 'pt-ppr-active-72',
+                    title: 'Ревизия шпинделя по шаблону ППР',
+                    equipmentName: 'Станок токарный СТ-72',
+                    inspectionUuid: 'task-ppr-active-72',
+                    taskKind: 'ppr',
+                    periodicityRule: 'once',
+                  ),
+                ],
+              ),
+            ];
+          },
+          (harness) async {
+            await harness.signInDirectly(tester);
+            await harness.pumpApp(tester);
+            await harness.waitUntilFound(tester, find.byType(QRActions));
+            await harness.waitForNetworkIdle(tester);
+
+            // Вне активного ППР orphan-шаблон не попадает в доступные задачи.
+            expect(
+              harness.dataProvider
+                  .getTasksForMachine('eq-ppr-tpl-72')
+                  .map((t) => t.uuid)
+                  .toList(),
+              ['task-ppr-active-72'],
+            );
+
+            // В PprListScreen виден только активный ППР-шаблон.
+            await tester.tap(find.text('ППР'));
+            await harness.waitUntilFound(tester, find.byType(PprListScreen));
+            expect(find.text('ППР сменный №1'), findsOneWidget);
+            expect(
+              find.text('Ревизия шпинделя по шаблону ППР'),
+              findsOneWidget,
+            );
+            expect(
+              find.text('Скрытый шаблон ППР вне активного ППР'),
+              findsNothing,
+            );
+
+            // Переходим в оборудование -> группа «ППР · ППР сменный №1» -> карточка показывает «Для ППР».
+            await tester.tap(find.text('Ревизия шпинделя по шаблону ППР'));
+            await harness.waitUntilFound(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            expect(find.text('ППР · ППР сменный №1'), findsOneWidget);
+            expect(find.text('Однократно'), findsNothing);
+            expect(find.text('Для ППР'), findsNothing);
+
+            await tester.tap(find.text('ППР · ППР сменный №1'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Ревизия шпинделя по шаблону ППР'),
+            );
+            await tester.tap(find.text('Ревизия шпинделя по шаблону ППР'));
+            await harness.waitUntilFound(
+              tester,
+              find.byKey(const ValueKey('task_sheet_details')),
+            );
+            expect(
+              find.descendant(
+                of: find.byKey(const ValueKey('task_sheet_details')),
+                matching: find.text('Для ППР'),
+              ),
+              findsOneWidget,
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text(TaskCardStrings.close));
+            await harness.waitUntilGone(
+              tester,
+              find.byKey(const ValueKey('task_sheet_details')),
+            );
+
+            // Закрываем задачу ППР через QRResultScreen -> PATCH.
+            final machine = harness.dataProvider.inventoryRecords
+                .firstWhere((e) => e.uuid == 'eq-ppr-tpl-72');
+            harness.router.push('/qr_result', extra: machine);
+            await harness.waitUntilFound(tester, find.byType(QRResultScreen));
+            await tester.tap(find.text('Задачи'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('ППР · ППР сменный №1'),
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('ППР · ППР сменный №1'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Ревизия шпинделя по шаблону ППР'),
+            );
+            await tester.tap(find.text('Ревизия шпинделя по шаблону ППР'));
+            await harness.pumpFrames(tester, count: 2);
+            await tester.tap(find.widgetWithText(FilledButton, 'Выбрать'));
+            await harness.waitUntilGone(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('Отправить'));
+            await harness.waitUntilFound(
+              tester,
+              find.text(DialogStrings.sendInspectionTitle),
+            );
+            await tester.tap(
+              find.descendant(
+                of: find.byType(Dialog),
+                matching: find.text(RepairStrings.send),
+              ),
+            );
+            await harness.waitUntilGone(tester, find.byType(QRResultScreen));
+            await harness.awaitAsync(tester, harness.dataProvider.syncScans());
+            await harness.waitForNetworkIdle(tester);
+
+            expect(
+              harness.backend
+                  .requestsFor(
+                    '/v1/company/fault_inspections/task-ppr-active-72',
+                    method: 'PATCH',
+                  )
+                  .length,
+              1,
+            );
+
+            // Контракт бэкенда (`crud/fault_inspection.py:924`): прямой POST по
+            // periodic_task_uuid шаблона ППР обязан получать 404.
+            ServerFailureException? pprPostError;
+            try {
+              await harness.awaitAsync(
+                tester,
+                harness.dataProvider.api.sendScan(
+                  Scan(
+                    periodicTaskUuid: 'pt-ppr-orphan-72',
+                    resultStatus: 'closed',
+                    comment: 'Попытка прямого POST по шаблону ППР',
+                  ),
+                ),
+              );
+            } on ServerFailureException catch (e) {
+              pprPostError = e;
+            }
+            expect(pprPostError, isNotNull);
+            expect(pprPostError!.statusCode, 404);
+            expect(pprPostError.message, 'Periodic task was not found');
+          },
+        );
+      },
+    );
+
+    testWidgets(
+      '7c. Сменный deadline_at отображается в поясе компании и обновляется в кэше и UI после syncTasks()',
+      (tester) async {
+        await E2EAppHarness.run(
+          tester,
+          configureBackend: (backend) {
+            backend.companyTimezone = 'Europe/Moscow';
+            backend.equipment = [
+              FakeSampoBackend.equipmentJson(
+                id: 73,
+                uuid: 'eq-shift-73',
+                name: 'Печь термическая ПТ-73',
+                serialNumber: 'PT-73',
+              ),
+            ];
+            final firstDeadline = DateTime.now()
+                .toUtc()
+                .add(const Duration(days: 2))
+                .copyWith(hour: 15, minute: 0, second: 0, millisecond: 0, microsecond: 0);
+            backend.tasks = [
+              FakeSampoBackend.taskJson(
+                uuid: 'task-shift-73',
+                periodicTaskUuid: 'pt-shift-73',
+                periodicTaskId: 730,
+                title: 'Контроль температуры в смену',
+                equipmentUuid: 'eq-shift-73',
+                equipmentId: 73,
+                equipmentName: 'Печь термическая ПТ-73',
+                periodicityRule: 'custom',
+                intervalValue: 4,
+                intervalUnit: 'hours',
+                deadlineAt: firstDeadline.toIso8601String(),
+                nextDueAt: firstDeadline.toIso8601String(),
+              ),
+            ];
+          },
+          (harness) async {
+            await harness.signInDirectly(tester);
+            await harness.pumpApp(tester);
+            await harness.waitUntilFound(tester, find.byType(QRActions));
+            await harness.waitForNetworkIdle(tester);
+
+            final initialDeadlineUtc = DateTime.parse(
+              harness.backend.tasks.single['deadline_at'] as String,
+            );
+            final initialLocal = CompanyTime.of(initialDeadlineUtc);
+            final expectedInitial =
+                '${initialLocal.day.toString().padLeft(2, '0')}.'
+                '${initialLocal.month.toString().padLeft(2, '0')}.'
+                '${initialLocal.year} '
+                '${initialLocal.hour.toString().padLeft(2, '0')}:'
+                '${initialLocal.minute.toString().padLeft(2, '0')}';
+
+            harness.router.push('/details/73');
+            await harness.waitUntilFound(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            await harness.waitUntilFound(tester, find.text('Каждые 4 ч'));
+            await tester.tap(find.text('Каждые 4 ч'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Контроль температуры в смену'),
+            );
+            await tester.tap(find.text('Контроль температуры в смену'));
+            await harness.waitUntilFound(
+              tester,
+              find.byKey(const ValueKey('task_sheet_details')),
+            );
+            expect(find.text(expectedInitial), findsOneWidget);
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text(TaskCardStrings.close));
+            await harness.waitUntilGone(
+              tester,
+              find.byKey(const ValueKey('task_sheet_details')),
+            );
+
+            // Сервер перевыдал/обновил сменный срок (+3 часа) и schedule_revision.
+            final updatedDeadlineUtc =
+                initialDeadlineUtc.add(const Duration(hours: 3));
+            final updatedLocal = CompanyTime.of(updatedDeadlineUtc);
+            final expectedUpdated =
+                '${updatedLocal.day.toString().padLeft(2, '0')}.'
+                '${updatedLocal.month.toString().padLeft(2, '0')}.'
+                '${updatedLocal.year} '
+                '${updatedLocal.hour.toString().padLeft(2, '0')}:'
+                '${updatedLocal.minute.toString().padLeft(2, '0')}';
+
+            harness.backend.tasks.single['deadline_at'] =
+                updatedDeadlineUtc.toIso8601String();
+            final pt = harness.backend.tasks.single['periodic_task']
+                as Map<String, dynamic>;
+            pt['next_due_at'] = updatedDeadlineUtc.toIso8601String();
+            pt['schedule_revision'] = 1;
+
+            final revBefore = harness.dataProvider.tasksRevision.value;
+            await harness.awaitAsync(tester, harness.dataProvider.syncTasks());
+            await harness.waitForNetworkIdle(tester);
+            await harness.pumpFrames(tester, count: 3);
+
+            expect(
+              harness.dataProvider.tasksRevision.value,
+              greaterThan(revBefore),
+            );
+            expect(
+              harness.dataProvider.taskBox.get('task-shift-73')!.deadlineAt,
+              updatedDeadlineUtc,
+            );
+            expect(
+              harness.dataProvider.taskBox
+                  .get('task-shift-73')!
+                  .periodicTask!
+                  .nextDueAt,
+              updatedDeadlineUtc,
+            );
+
+            // Повторно открываем карточку задачи -> UI показывает новый срок смены.
+            await tester.tap(find.text('Контроль температуры в смену'));
+            await harness.waitUntilFound(
+              tester,
+              find.byKey(const ValueKey('task_sheet_details')),
+            );
+            expect(find.text(expectedUpdated), findsOneWidget);
+            expect(find.text(expectedInitial), findsNothing);
           },
         );
       },
