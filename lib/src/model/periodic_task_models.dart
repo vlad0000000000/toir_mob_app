@@ -181,6 +181,37 @@ class PeriodicTaskPhotoAdapter extends TypeAdapter<PeriodicTaskPhoto> {
   }
 }
 
+/// Подпись периодичности для UI: приоритет у серверного
+/// `periodicity_rule_display` (`rule_display` в `feat/shifts`), кроме сырого
+/// значения `'custom'`; при отсутствии — безопасный расчёт по `taskKind`,
+/// `intervalValue` и `intervalUnit`.
+String formatPeriodicityDisplay({
+  required String periodicityRule,
+  String? periodicityRuleDisplay,
+  String taskKind = 'periodic',
+  int? intervalValue,
+  String? intervalUnit,
+}) {
+  final server = periodicityRuleDisplay?.trim() ?? '';
+  if (server.isNotEmpty && server != 'custom') return server;
+  if (taskKind == 'ppr') return 'Для ППР';
+  if (periodicityRule == 'custom') {
+    const units = {
+      'hours': 'ч',
+      'days': 'дн.',
+      'weeks': 'нед.',
+      'months': 'мес.',
+      'years': 'г.',
+    };
+    final unit = intervalUnit == null ? null : units[intervalUnit];
+    if (intervalValue != null && intervalValue > 0 && unit != null) {
+      return 'Каждые $intervalValue $unit';
+    }
+    return 'По интервалу';
+  }
+  return periodicityRule;
+}
+
 class PeriodicTask {
   final int id;
   final String uuid;
@@ -221,6 +252,36 @@ class PeriodicTask {
   /// работает прежний разбор по заголовку (`DataProvider.isMaintenanceTask`).
   final bool maintenanceKnown;
 
+  /// Вид шаблона (`feat/shifts`): `'periodic'` — обычная периодическая задача,
+  /// `'ppr'` — разовый шаблон каталога ППР (`periodicity_rule == 'once'`,
+  /// подпись «Для ППР»). В `PeriodicTaskAdapter` (typeId = 11) не пишется —
+  /// хранится в trailing-JSON верхнеуровневого `TaskAdapter`.
+  final String taskKind;
+
+  /// Значение произвольного интервала (`periodicity_rule == 'custom'`).
+  final int? intervalValue;
+
+  /// Единица произвольного интервала (`hours | days | weeks | months | years`).
+  final String? intervalUnit;
+
+  /// Якорь расписания (`schedule_anchor_at`, `feat/shifts`).
+  final DateTime? scheduleAnchorAt;
+
+  /// Шаблон каталога ППР: вне активного ППР не должен показываться как обычная
+  /// разовая задача (и на бэке `create_inspection_record` запрещён).
+  bool get isPprTemplate => taskKind == 'ppr';
+
+  /// Безопасная подпись периодичности: сначала серверное
+  /// [periodicityRuleDisplay], при пустом значении или сыром `'custom'` —
+  /// расчёт по полям расписания.
+  String get resolvedPeriodicityDisplay => formatPeriodicityDisplay(
+        periodicityRule: periodicityRule,
+        periodicityRuleDisplay: periodicityRuleDisplay,
+        taskKind: taskKind,
+        intervalValue: intervalValue,
+        intervalUnit: intervalUnit,
+      );
+
   PeriodicTask({
     required this.id,
     required this.uuid,
@@ -239,6 +300,10 @@ class PeriodicTask {
     this.photos = const [],
     this.isMaintenance = false,
     this.maintenanceKnown = false,
+    this.taskKind = 'periodic',
+    this.intervalValue,
+    this.intervalUnit,
+    this.scheduleAnchorAt,
   });
 
   /// Возвращает копию с восстановленным флагом [isMaintenance] из
@@ -264,7 +329,66 @@ class PeriodicTask {
           photos: photos,
           isMaintenance: value,
           maintenanceKnown: true,
+          taskKind: taskKind,
+          intervalValue: intervalValue,
+          intervalUnit: intervalUnit,
+          scheduleAnchorAt: scheduleAnchorAt,
         );
+
+  /// Возвращает копию с восстановленными метаданными расписания (`feat/shifts`)
+  /// из trailing-поля `TaskAdapter`, не затирая [isMaintenance]/[maintenanceKnown].
+  PeriodicTask withScheduleMeta({
+    String? taskKind,
+    int? intervalValue,
+    String? intervalUnit,
+    DateTime? scheduleAnchorAt,
+  }) {
+    final nextKind = (taskKind != null && taskKind.isNotEmpty)
+        ? taskKind
+        : this.taskKind;
+    final nextValue = intervalValue ?? this.intervalValue;
+    final nextUnit = (intervalUnit != null && intervalUnit.isNotEmpty)
+        ? intervalUnit
+        : this.intervalUnit;
+    final nextAnchor = scheduleAnchorAt ?? this.scheduleAnchorAt;
+    final nextDisplay = formatPeriodicityDisplay(
+      periodicityRule: periodicityRule,
+      periodicityRuleDisplay: periodicityRuleDisplay,
+      taskKind: nextKind,
+      intervalValue: nextValue,
+      intervalUnit: nextUnit,
+    );
+    if (nextKind == this.taskKind &&
+        nextValue == this.intervalValue &&
+        nextUnit == this.intervalUnit &&
+        nextAnchor == this.scheduleAnchorAt &&
+        nextDisplay == periodicityRuleDisplay) {
+      return this;
+    }
+    return PeriodicTask(
+      id: id,
+      uuid: uuid,
+      equipment: equipment,
+      node: node,
+      title: title,
+      description: description,
+      periodicityRule: periodicityRule,
+      periodicityRuleDisplay: nextDisplay,
+      customRoles: customRoles,
+      nextDueAt: nextDueAt,
+      lastRunAt: lastRunAt,
+      isActive: isActive,
+      createdAt: createdAt,
+      updatedAt: updatedAt,
+      photos: photos,
+      isMaintenance: isMaintenance,
+      maintenanceKnown: maintenanceKnown,
+      taskKind: nextKind,
+      intervalValue: nextValue,
+      intervalUnit: nextUnit,
+      scheduleAnchorAt: nextAnchor,
+    );
+  }
 
   factory PeriodicTask.fromJson(Map<String, dynamic> json) {
     // Бэкенд `f4ed865` / `b424d9a` для задач, привязанных к компоненту
@@ -276,6 +400,28 @@ class PeriodicTask {
     final resolvedNode = target == null
         ? json['node'] as String?
         : target.pathLabel;
+    final periodicityRule = json['periodicity_rule'] as String;
+    final rawTaskKind = json['task_kind'];
+    final taskKind = (rawTaskKind is String && rawTaskKind.isNotEmpty)
+        ? rawTaskKind
+        : 'periodic';
+    final rawIntervalValue = json['interval_value'];
+    final intervalValue = rawIntervalValue is int ? rawIntervalValue : null;
+    final rawIntervalUnit = json['interval_unit'];
+    final intervalUnit =
+        (rawIntervalUnit is String && rawIntervalUnit.isNotEmpty)
+            ? rawIntervalUnit
+            : null;
+    final scheduleAnchorAt = DateTime.tryParse(
+      json['schedule_anchor_at'] as String? ?? '',
+    );
+    final periodicityRuleDisplay = formatPeriodicityDisplay(
+      periodicityRule: periodicityRule,
+      periodicityRuleDisplay: json['periodicity_rule_display'] as String?,
+      taskKind: taskKind,
+      intervalValue: intervalValue,
+      intervalUnit: intervalUnit,
+    );
     return PeriodicTask(
       id: json['id'] as int,
       uuid: json['uuid'] as String,
@@ -283,11 +429,12 @@ class PeriodicTask {
       node: resolvedNode,
       title: json['title'] as String,
       description: json['description'] as String?,
-      periodicityRule: json['periodicity_rule'] as String,
-      periodicityRuleDisplay: json['periodicity_rule_display'] as String,
-      customRoles: (json['custom_roles'] as List<dynamic>)
-          .map((e) => CustomRole.fromJson(e as Map<String, dynamic>))
-          .toList(),
+      periodicityRule: periodicityRule,
+      periodicityRuleDisplay: periodicityRuleDisplay,
+      customRoles: (json['custom_roles'] as List<dynamic>?)
+              ?.map((e) => CustomRole.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
       nextDueAt: json['next_due_at'] != null
           ? DateTime.parse(json['next_due_at'] as String)
           : null,
@@ -310,6 +457,10 @@ class PeriodicTask {
       // остаётся прежний разбор по заголовку.
       isMaintenance: json['is_maintenance'] as bool? ?? false,
       maintenanceKnown: json['is_maintenance'] is bool,
+      taskKind: taskKind,
+      intervalValue: intervalValue,
+      intervalUnit: intervalUnit,
+      scheduleAnchorAt: scheduleAnchorAt,
     );
   }
 }

@@ -527,6 +527,33 @@ class TaskAdapter extends TypeAdapter<Task> {
     } catch (_) {
       issuedTargetPathUuids = null;
     }
+    // Метаданные расписания шаблона (`feat/shifts`: `task_kind`,
+    // `interval_value`, `interval_unit`, `schedule_anchor_at`) — отдельным
+    // trailing-JSON строго после `issuedTargetPathUuids` в самом конце
+    // верхнеуровневого `TaskAdapter`: вложенный `PeriodicTaskAdapter`
+    // (typeId = 11) менять нельзя.
+    try {
+      final rawMeta = reader.read() as String?;
+      if (periodicTask is PeriodicTask &&
+          rawMeta != null &&
+          rawMeta.isNotEmpty) {
+        final meta = jsonDecode(rawMeta);
+        if (meta is Map<String, dynamic>) {
+          final rawIntervalValue = meta['interval_value'];
+          periodicTask = periodicTask.withScheduleMeta(
+            taskKind: meta['task_kind'] as String?,
+            intervalValue: rawIntervalValue is int ? rawIntervalValue : null,
+            intervalUnit: meta['interval_unit'] as String?,
+            scheduleAnchorAt: DateTime.tryParse(
+              meta['schedule_anchor_at'] as String? ?? '',
+            ),
+          );
+        }
+      }
+    } catch (_) {
+      // Записи кэша прошлых версий (до и после `d14b079` без scheduleMeta):
+      // остаются дефолтные `taskKind = 'periodic'` и пустые поля интервала.
+    }
     return Task(
       uuid: uuid,
       resultStatus: resultStatus,
@@ -594,5 +621,24 @@ class TaskAdapter extends TypeAdapter<Task> {
     writer.write(obj.issuedTargetKind);
     writer.write(obj.issuedTargetPath);
     writer.write(obj.issuedTargetPathUuids);
+    final hasScheduleMeta = periodic != null &&
+        (periodic.taskKind != 'periodic' ||
+            periodic.intervalValue != null ||
+            periodic.intervalUnit != null ||
+            periodic.scheduleAnchorAt != null);
+    writer.write(
+      hasScheduleMeta
+          ? jsonEncode({
+              'task_kind': periodic.taskKind,
+              if (periodic.intervalValue != null)
+                'interval_value': periodic.intervalValue,
+              if (periodic.intervalUnit != null)
+                'interval_unit': periodic.intervalUnit,
+              if (periodic.scheduleAnchorAt != null)
+                'schedule_anchor_at':
+                    periodic.scheduleAnchorAt!.toUtc().toIso8601String(),
+            })
+          : null,
+    );
   }
 }
