@@ -357,30 +357,6 @@ extension EquipmentApi on API {
       'Failed to load inventory',
     );
   }
-  Future<List<InventoryRecord>> getInventoryRecords(
-      {limit = 10, offset = 0}) async {
-    _guardOffline();
-    if (API.jwtToken == null) {
-      throw Exception('Not authenticated');
-    }
-
-    final response = await _client.get(
-      Uri.parse(
-          '${API.baseUrl}/v1/inventory_record/list?limit=${limit}&offset=${offset}'),
-      headers: {
-        'Authorization': 'Bearer ${API.jwtToken}',
-      },
-    ).timeout(API._readTimeout);
-
-    if (response.statusCode == 200 || response.statusCode == 201) {
-      const utf8Decoder = Utf8Decoder(allowMalformed: true);
-      final decodedBytes = utf8Decoder.convert(response.bodyBytes);
-      final List<dynamic> data = jsonDecode(decodedBytes);
-      return data.map((json) => InventoryRecord.fromJson(json)).toList();
-    } else {
-      throw Exception('Failed to load inventory: ${response.statusCode}');
-    }
-  }
 
   /// Состояния оборудования. [ifNoneMatch] — ETag сохранённых: не менялись —
   /// 304 без тела ([Conditional.notModified]).
@@ -542,7 +518,7 @@ extension EquipmentApi on API {
       throw Exception('Not authenticated');
     }
 
-    var request = http.MultipartRequest(
+    final request = http.MultipartRequest(
       'PATCH',
       Uri.parse('${API.baseUrl}/v1/company/equipment/$equipmentUuid'),
     );
@@ -554,20 +530,21 @@ extension EquipmentApi on API {
     }
     request.fields['state'] = state;
 
-    try {
-      final response = await _client.send(request).timeout(API._readTimeout);
+    final streamed = await _client.send(request).timeout(API._readTimeout);
+    final bodyBytes =
+        await streamed.stream.toBytes().timeout(API._readTimeout);
 
-      final responseBody =
-          await response.stream.bytesToString().timeout(API._readTimeout);
-
-      if (response.statusCode != 200 && response.statusCode != 201) {
-        throw Exception(
-            'Failed to update equipment state: ${response.statusCode} - $responseBody');
-      }
-
-      return true;
-    } catch (e) {
-      throw Exception('Failed to update equipment state: $e');
+    if (streamed.statusCode != 200 && streamed.statusCode != 201) {
+      _throwServerError(
+        http.Response.bytes(
+          bodyBytes,
+          streamed.statusCode,
+          headers: streamed.headers,
+        ),
+        'Не удалось изменить состояние оборудования: ${streamed.statusCode}',
+      );
     }
+
+    return true;
   }
 }

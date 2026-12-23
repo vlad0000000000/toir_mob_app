@@ -12,6 +12,7 @@ import 'package:qr_scan_industry/src/exceptions/app_exceptions.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/model/access_profile.dart';
 import 'package:qr_scan_industry/src/model/inventory_record.dart';
+import 'package:qr_scan_industry/src/model/periodic_task_request.dart';
 import 'package:qr_scan_industry/src/model/priority.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
@@ -1080,6 +1081,7 @@ void main() {
             // Даём анимации нижней шторки доехать в пределы экрана перед тапом.
             await harness.pumpFrames(tester, count: 15);
             await tester.tap(find.text('Остановлено'));
+            await harness.waitUntilGone(tester, find.text('В работе'));
             await harness.waitUntilFound(tester, find.text('Остановлено'));
             await harness.waitForNetworkIdle(tester);
 
@@ -1089,6 +1091,30 @@ void main() {
             );
             expect(patchReqs.length, 1);
             expect(patchReqs.single.multipartFields['state'], 'stopped');
+
+            // Серверный отказ 403 при смене состояния пробрасывается
+            // типизированно и показывает русский detail от сервера, а не
+            // заглатывается в общий Exception.
+            await E2EAppHarness.dismissSnackBars(tester);
+            await tester.pump(const Duration(milliseconds: 400));
+            harness.backend.enqueueResponse(
+              '/v1/company/equipment/eq-state-60',
+              FakeHttpResponse.json(403, {
+                'code': 'permission_denied',
+                'detail': 'Смена состояния запрещена администратором',
+              }),
+              method: 'PATCH',
+            );
+            await tester.tap(find.text('Остановлено'));
+            await harness.waitUntilFound(tester, find.text('В работе'));
+            await harness.pumpFrames(tester, count: 15);
+            await tester.tap(find.text('В работе'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Смена состояния запрещена администратором'),
+            );
+            await harness.waitUntilGone(tester, find.text('В работе'));
+            expect(find.text('Остановлено'), findsOneWidget);
           },
         );
 
@@ -1328,6 +1354,50 @@ void main() {
               'По интервалу',
             );
             expect(harness.dataProvider.periodRealName('daily'), 'Ежедневно');
+
+            // Повторный syncPeriodicityRules отправляет If-None-Match (ETag) и
+            // корректно принимает 304 Not Modified, сохраняя справочник.
+            await harness.awaitAsync(
+              tester,
+              harness.dataProvider.syncPeriodicityRules(),
+            );
+            final rulesReqs = harness.backend.requestsFor(
+              '/v1/company/periodic_task/periodicity-rules',
+              method: 'GET',
+            );
+            expect(rulesReqs.length, greaterThanOrEqualTo(2));
+            expect(
+              rulesReqs.last.header('if-none-match'),
+              isNotNull,
+              reason: 'Повторный запрос правил должен нести If-None-Match',
+            );
+            expect(harness.dataProvider.periodicityRules, hasLength(13));
+
+            // Контракт 422 invalid_problem_report: сервер отдаёт code в теле,
+            // клиент разбирает его в ServerFailureException.errorCode.
+            ServerFailureException? forgedProblemError;
+            try {
+              await harness.awaitAsync(
+                tester,
+                harness.dataProvider.api.createPeriodicTask(
+                  PeriodicTaskRequest(
+                    equipmentUuid: 'eq-custom-71',
+                    title: 'Проблема',
+                    description: 'Подделка под custom',
+                    periodicityRule: 'custom',
+                    nextDueAt: '2026-12-23T08:00:00Z',
+                    params: const {'target_type': 'ad_hoc', 'priority': 'high'},
+                    photos: null,
+                    eventId: 'ev-forged-71',
+                  ),
+                ),
+              );
+            } on ServerFailureException catch (e) {
+              forgedProblemError = e;
+            }
+            expect(forgedProblemError, isNotNull);
+            expect(forgedProblemError!.statusCode, 422);
+            expect(forgedProblemError.errorCode, 'invalid_problem_report');
 
             // Открываем задачи оборудования: «Ежедневно» выше «Каждые 3 дн.».
             harness.router.push('/details/71');
@@ -1776,6 +1846,156 @@ void main() {
             );
             expect(find.text(expectedUpdated), findsOneWidget);
             expect(find.text(expectedInitial), findsNothing);
+          },
+        );
+      },
+    );
+
+    testWidgets(
+      '7d. Обходчик без права ppr.view видит и закрывает выданную задачу ППР («Для ППР» выше «Каждые 8 часов» и custom)',
+      (tester) async {
+        await E2EAppHarness.run(
+          tester,
+          configureBackend: (backend) {
+            backend.usersByUsername['walker1']!.permissions.remove(Perm.pprView);
+            backend.equipment = [
+              FakeSampoBackend.equipmentJson(
+                id: 74,
+                uuid: 'eq-ppr-no-view-74',
+                name: 'Компрессор КП-74',
+                serialNumber: 'KP-74',
+              ),
+            ];
+            backend.tasks = [
+              FakeSampoBackend.taskJson(
+                uuid: 'task-2h-74',
+                periodicTaskUuid: 'pt-2h-74',
+                periodicTaskId: 740,
+                title: 'Контроль давления каждые 2 часа',
+                equipmentUuid: 'eq-ppr-no-view-74',
+                equipmentId: 74,
+                equipmentName: 'Компрессор КП-74',
+                periodicityRule: 'custom',
+                intervalValue: 2,
+                intervalUnit: 'hours',
+              ),
+              FakeSampoBackend.taskJson(
+                uuid: 'task-8h-74',
+                periodicTaskUuid: 'pt-8h-74',
+                periodicTaskId: 741,
+                title: 'Проверка масла каждые 8 часов',
+                equipmentUuid: 'eq-ppr-no-view-74',
+                equipmentId: 74,
+                equipmentName: 'Компрессор КП-74',
+                periodicityRule: 'eight_hours',
+              ),
+              FakeSampoBackend.taskJson(
+                uuid: 'task-ppr-no-view-74',
+                periodicTaskUuid: 'pt-ppr-no-view-74',
+                periodicTaskId: 742,
+                title: 'Протяжка крепежа по ППР',
+                equipmentUuid: 'eq-ppr-no-view-74',
+                equipmentId: 74,
+                equipmentName: 'Компрессор КП-74',
+                periodicityRule: 'once',
+                taskKind: 'ppr',
+              ),
+            ];
+            backend.pprs = [
+              FakeSampoBackend.pprJson(
+                uuid: 'ppr-no-view-74',
+                title: 'ППР без ppr.view',
+                status: 'IN_PROGRESS',
+                tasks: [
+                  FakeSampoBackend.pprTaskJson(
+                    periodicTaskUuid: 'pt-ppr-no-view-74',
+                    title: 'Протяжка крепежа по ППР',
+                    equipmentName: 'Компрессор КП-74',
+                    inspectionUuid: 'task-ppr-no-view-74',
+                    taskKind: 'ppr',
+                    periodicityRule: 'once',
+                  ),
+                ],
+              ),
+            ];
+          },
+          (harness) async {
+            await harness.signInDirectly(tester);
+            await harness.pumpApp(tester);
+            await harness.waitUntilFound(tester, find.byType(QRActions));
+            await harness.waitForNetworkIdle(tester);
+
+            // Раздел ППР скрыт и `/v1/company/ppr/` не запрашивался.
+            expect(harness.dataProvider.activePprs, isEmpty);
+            expect(
+              harness.backend.requestsFor('/v1/company/ppr/', method: 'GET'),
+              isEmpty,
+            );
+            expect(find.text('ППР'), findsNothing);
+
+            // Но выданная задача ППР видна в оборудовании, и порядок групп
+            // соблюдён: «Для ППР» < «Каждые 8 часов» < «Каждые 2 ч».
+            harness.router.push('/details/74');
+            await harness.waitUntilFound(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            await harness.waitUntilFound(tester, find.text('Для ППР'));
+            await harness.waitUntilFound(tester, find.text('Каждые 8 часов'));
+            await harness.waitUntilFound(tester, find.text('Каждые 2 ч'));
+
+            final pprY = tester.getTopLeft(find.text('Для ППР')).dy;
+            final eightHoursY =
+                tester.getTopLeft(find.text('Каждые 8 часов')).dy;
+            final custom2hY = tester.getTopLeft(find.text('Каждые 2 ч')).dy;
+            expect(pprY, lessThan(eightHoursY));
+            expect(eightHoursY, lessThan(custom2hY));
+
+            // Задача ППР выбирается в QRResultScreen и закрывается через PATCH.
+            final machine = harness.dataProvider.inventoryRecords
+                .firstWhere((e) => e.uuid == 'eq-ppr-no-view-74');
+            harness.router.push('/qr_result', extra: machine);
+            await harness.waitUntilFound(tester, find.byType(QRResultScreen));
+            await tester.tap(find.text('Задачи'));
+            await harness.waitUntilFound(tester, find.text('Для ППР'));
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('Для ППР'));
+            await harness.waitUntilFound(
+              tester,
+              find.text('Протяжка крепежа по ППР'),
+            );
+            await tester.tap(find.text('Протяжка крепежа по ППР'));
+            await harness.pumpFrames(tester, count: 2);
+            await tester.tap(find.widgetWithText(FilledButton, 'Выбрать'));
+            await harness.waitUntilGone(
+              tester,
+              find.byType(EquipmentDetailScreen),
+            );
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('Отправить'));
+            await harness.waitUntilFound(
+              tester,
+              find.text(DialogStrings.sendInspectionTitle),
+            );
+            await tester.tap(
+              find.descendant(
+                of: find.byType(Dialog),
+                matching: find.text(RepairStrings.send),
+              ),
+            );
+            await harness.waitUntilGone(tester, find.byType(QRResultScreen));
+            await harness.awaitAsync(tester, harness.dataProvider.syncScans());
+            await harness.waitForNetworkIdle(tester);
+
+            expect(
+              harness.backend
+                  .requestsFor(
+                    '/v1/company/fault_inspections/task-ppr-no-view-74',
+                    method: 'PATCH',
+                  )
+                  .length,
+              1,
+            );
           },
         );
       },

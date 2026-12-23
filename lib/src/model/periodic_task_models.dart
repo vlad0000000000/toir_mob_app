@@ -193,9 +193,14 @@ String formatPeriodicityDisplay({
   String? intervalUnit,
 }) {
   final server = periodicityRuleDisplay?.trim() ?? '';
-  final isGenericCustom =
-      periodicityRule == 'custom' && (server == 'custom' || server == 'По интервалу');
-  if (server.isNotEmpty && server != 'custom' && !isGenericCustom) {
+  final isGenericCustom = periodicityRule == 'custom' &&
+      (server == 'custom' || server == 'По интервалу');
+  final isGenericPpr =
+      taskKind == 'ppr' && (server == 'once' || server == 'Однократно');
+  if (server.isNotEmpty &&
+      server != 'custom' &&
+      !isGenericCustom &&
+      !isGenericPpr) {
     return server;
   }
   if (taskKind == 'ppr') return 'Для ППР';

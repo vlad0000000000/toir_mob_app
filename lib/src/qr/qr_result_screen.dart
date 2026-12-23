@@ -23,6 +23,7 @@ import '../../src/widgets/controller_listener_mixin.dart';
 import '../../src/widgets/select_image_button.dart';
 import '../../src/widgets/spare_part_consumption.dart';
 import '../../strings.dart';
+import '../exceptions/app_exceptions.dart';
 import '../model/component_target.dart';
 import '../model/repair.dart';
 import '../model/typical_problem.dart';
@@ -342,8 +343,13 @@ class _QRResultScreenState extends State<QRResultScreen>
       }
       if (!mounted) return;
       stateController.value = _previousState;
+      final serverMessage = e is ServerFailureException &&
+              !e.isTransient &&
+              RegExp(r'[А-Яа-яЁё]').hasMatch(e.message)
+          ? e.message
+          : null;
       _showStateSnack(
-        message: _isOfflineError(e) ? offlineMsg : otherMsg,
+        message: _isOfflineError(e) ? offlineMsg : (serverMessage ?? otherMsg),
         ok: false,
       );
     }

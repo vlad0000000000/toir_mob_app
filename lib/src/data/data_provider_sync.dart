@@ -1376,6 +1376,7 @@ extension DataProviderSync on DataProvider {
         profile.hasBusinessAccess &&
         !profile.permissions.contains(Perm.pprView)) {
       return _commit(generation, 'ППР', () async {
+        pprSyncFailed = false;
         setActivePprs(const []);
         await accountStateBox.delete(DataProvider.pprCacheKey);
       });
@@ -1397,6 +1398,7 @@ extension DataProviderSync on DataProvider {
         // Сервер отдаёт в ППР только задачи области обходчика
         // (`ppr_waiting.dart`): ждущие можно показывать.
         _pprAccessStale = false;
+        pprSyncFailed = false;
         // В составе появились осмотры, которых нет в кэше, — готовность к
         // работе без связи снимается до записи нового списка (ревью
         // 01.12.2026): не догрузятся или оборвётся процесс — предупреждение
@@ -1416,6 +1418,7 @@ extension DataProviderSync on DataProvider {
       await syncPprCompletedByMe(generation: generation);
       return true;
     } catch (e) {
+      if (!isStaleCacheGeneration(generation)) pprSyncFailed = true;
       _syncLog.warning('Failed sync PPR: $e');
       return false;
     } finally {

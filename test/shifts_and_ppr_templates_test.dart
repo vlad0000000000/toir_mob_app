@@ -6,6 +6,7 @@ import 'package:hive_ce/hive.dart';
 import 'package:qr_scan_industry/global_state.dart';
 import 'package:qr_scan_industry/src/data/inspection_submission_journal.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
+import 'package:qr_scan_industry/src/model/access_profile.dart';
 import 'package:qr_scan_industry/src/model/equipment_fault.dart';
 import 'package:qr_scan_industry/src/model/inventory_record.dart';
 import 'package:qr_scan_industry/src/model/periodic_task_models.dart';
@@ -56,7 +57,9 @@ Map<String, dynamic> _taskJson({
       if (review != null) 'review': review,
       if (inspectorUuid != null) 'inspector': {'uuid': inspectorUuid},
       'direction_scope': 'single',
-      'directions': const <dynamic>[],
+      'directions': const [
+        {'id': 10, 'uuid': 'dir-1', 'name': 'Механика'},
+      ],
       'allowed_actions': allowedActions,
       'periodic_task': {
         'id': uuid.hashCode.abs() % 100000 + 1,
@@ -223,6 +226,22 @@ void main() {
         formatPeriodicityDisplay(
           periodicityRule: 'once',
           periodicityRuleDisplay: null,
+          taskKind: 'ppr',
+        ),
+        'Для ППР',
+      );
+      expect(
+        formatPeriodicityDisplay(
+          periodicityRule: 'once',
+          periodicityRuleDisplay: 'Однократно',
+          taskKind: 'ppr',
+        ),
+        'Для ППР',
+      );
+      expect(
+        formatPeriodicityDisplay(
+          periodicityRule: 'once',
+          periodicityRuleDisplay: 'once',
           taskKind: 'ppr',
         ),
         'Для ППР',
@@ -628,35 +647,106 @@ void main() {
       expect(provider.periodRealName('daily'), 'Ежедневно');
       expect(provider.periodRealName('custom'), 'По интервалу');
       expect(provider.periodRealName('unknown_rule'), 'unknown_rule');
+
+      // Без права `ppr.view` список активных ППР пуст, но выданные сервером
+      // задачи ППР (`task_kind == 'ppr'`) скрывать нельзя.
+      provider.setActivePprs(const []);
+      provider.accessProfile.value = const AccessProfile(
+        permissions: {
+          Perm.tasksView,
+          Perm.tasksExecute,
+        },
+        role: AccessRef(uuid: 'role-no-ppr', name: 'Обходчик без ППР'),
+        roleActive: true,
+        direction: AccessRef(id: 10, uuid: 'dir-1', name: 'Механика'),
+        companyId: '1',
+      );
+      expect(
+        provider.getTasksForMachine('eq-1').map((t) => t.uuid).toSet(),
+        {'insp-custom', 'insp-ppr-orphan', 'insp-ppr-active', 'insp-ppr-rework'},
+      );
+
+      // С правом `ppr.view`, но после сбоя `syncPpr` (`pprSyncFailed == true`),
+      // локальный список ППР не авторитетен — новые задачи ППР тоже не скрыты.
+      provider.accessProfile.value = const AccessProfile(
+        permissions: {
+          Perm.tasksView,
+          Perm.tasksExecute,
+          Perm.pprView,
+        },
+        role: AccessRef(uuid: 'role-ppr', name: 'Обходчик с ППР'),
+        roleActive: true,
+        direction: AccessRef(id: 10, uuid: 'dir-1', name: 'Механика'),
+        companyId: '1',
+      );
+      provider.pprSyncFailed = true;
+      expect(
+        provider.getTasksForMachine('eq-1').map((t) => t.uuid).toSet(),
+        {'insp-custom', 'insp-ppr-orphan', 'insp-ppr-active', 'insp-ppr-rework'},
+      );
+
+      // Как только `syncPpr` успешен (`pprSyncFailed == false`), orphan вне
+      // активного ППР снова скрыт.
+      provider.pprSyncFailed = false;
+      expect(
+        provider.getTasksForMachine('eq-1').map((t) => t.uuid).toSet(),
+        {'insp-custom', 'insp-ppr-rework'},
+      );
     });
 
     test(
-        'compareTaskGroups ставит произвольные периодичности после стандартных '
-        'и сортирует их по интервалу', () {
+        'compareTaskGroups сохраняет порядок всех стандартных правил (включая '
+        '8 ч, 10 дн., 2 мес., Для ППР) выше произвольных интервалов', () {
       final groups = [
+        'По интервалу',
+        'Каждые 1 г.',
         'Каждые 1 мес.',
         'Каждые 2 нед.',
+        '1 раз в 2 месяца',
         'Ежедневно',
         'Каждые 2 ч',
+        'Каждые 8 часов',
+        '1 раз в 10 дней',
         'ППР · Зимний',
+        'Для ППР',
         'Назначенные задачи',
         'Каждые 3 дн.',
         'На доработку',
         'Однократно',
+        'Каждые 12 часов',
+        '1 раз в неделю',
+        '1 раз в 2 недели',
+        '1 раз в месяц',
+        '1 раз в 3 месяца',
+        'Автоматический счетчик обслуживания',
       ]..sort(compareTaskGroups);
 
       expect(groups, [
         'На доработку',
         'ППР · Зимний',
+        'Для ППР',
         'Назначенные задачи',
         'Однократно',
+        'Каждые 8 часов',
+        'Каждые 12 часов',
         'Ежедневно',
+        '1 раз в неделю',
+        '1 раз в 10 дней',
+        '1 раз в 2 недели',
+        '1 раз в месяц',
+        '1 раз в 2 месяца',
+        '1 раз в 3 месяца',
+        'Автоматический счетчик обслуживания',
         'Каждые 2 ч',
         'Каждые 3 дн.',
         'Каждые 2 нед.',
         'Каждые 1 мес.',
+        'Каждые 1 г.',
+        'По интервалу',
       ]);
+      expect(periodColorFor('Каждые 8 часов'), isNull);
       expect(periodColorFor('Каждые 3 дн.'), isNull);
+      expect(periodColorFor('Для ППР'), pprGroupColor);
     });
 
     test('сменный deadline_at форматируется в поясе компании (актуальный и просроченный)',

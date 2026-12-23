@@ -702,6 +702,22 @@ class DataProvider {
     return null;
   }
 
+  /// Локальный список активных ППР авторитетен для текущего пользователя:
+  /// раздел ППР включён, у роли есть `ppr.view` (или профиль доступа
+  /// неизвестен на legacy-сервере), права ППР не устарели и последний проход
+  /// [syncPpr] не падал.
+  bool get _isPprListAuthoritative {
+    if (!FeatureFlags.pprEnabled) return false;
+    if (_pprAccessStale || pprSyncFailed) return false;
+    final profile = accessProfile.value;
+    if (profile != null &&
+        profile.hasBusinessAccess &&
+        !profile.permissions.contains(Perm.pprView)) {
+      return false;
+    }
+    return true;
+  }
+
   /// Прогресс ППР для текущего пользователя: сколько его задач выполнено
   /// из скольких. Общий счётчик ППР обходчику бесполезен — задачи чужих
   /// ролей он не увидит никогда.
@@ -2297,6 +2313,7 @@ class DataProvider {
     _repairsCursor = null;
     equipmentSyncFailed = false;
     tasksSyncFailed = false;
+    pprSyncFailed = false;
     sparePartsSyncFailed = false;
     repairsSyncFailed = false;
     _usageFailureState.clear();
@@ -5861,6 +5878,7 @@ class DataProvider {
   /// уходом без связи.
   bool equipmentSyncFailed = false;
   bool tasksSyncFailed = false;
+  bool pprSyncFailed = false;
   bool sparePartsSyncFailed = false;
   bool repairsSyncFailed = false;
 
@@ -6409,7 +6427,13 @@ class DataProvider {
       // Шаблон каталога ППР (`task_kind == 'ppr'`, `feat/shifts`) имеет
       // `periodicity_rule == 'once'`, но вне активного ППР как обычная
       // периодическая задача не показывается (и сервер запрещает POST по нему).
-      if (periodicTask.isPprTemplate && pprForTask(task) == null) {
+      // Проверяем принадлежность к активному ППР только когда локальный список
+      // ППР авторитетен: у роли без `ppr.view` или после сбоя `syncPpr` список
+      // ППР пуст/устарел, хотя сервер выдал задачу по `tasks.view` +
+      // `tasks.execute`.
+      if (periodicTask.isPprTemplate &&
+          _isPprListAuthoritative &&
+          pprForTask(task) == null) {
         return false;
       }
       if (access != null) {

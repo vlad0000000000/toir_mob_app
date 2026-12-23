@@ -1298,11 +1298,17 @@ class FakeSampoBackend {
     // --- Задачи, осмотры, ППР, типовые неисправности ---
     if (method == 'GET' &&
         path == '/v1/company/periodic_task/periodicity-rules') {
-      return FakeHttpResponse.json(
-        200,
-        {'rules': periodicityRules},
-        headers: accessHeaders,
-      );
+      final payload = {'rules': periodicityRules};
+      final etag = _strongEtagOf(jsonEncode(payload));
+      final headers = {
+        ...accessHeaders,
+        'etag': etag,
+        'cache-control': 'private, no-cache',
+      };
+      if (_matchesIfNoneMatch(req.header('if-none-match'), etag)) {
+        return FakeHttpResponse(statusCode: 304, headers: headers);
+      }
+      return FakeHttpResponse.json(200, payload, headers: headers);
     }
     if (method == 'POST' && path == '/v1/company/periodic_task/') {
       final body = req.jsonBody;
@@ -1338,7 +1344,7 @@ class FakeSampoBackend {
             return FakeHttpResponse.json(
               422,
               {
-                'error_code': 'invalid_problem_report',
+                'code': 'invalid_problem_report',
                 'detail':
                     'Разовая задача сообщения о проблеме создаётся только с '
                     'периодичностью «Однократно», без направления, роли '
@@ -1369,6 +1375,16 @@ class FakeSampoBackend {
       );
     }
     if (method == 'GET' && path == '/v1/company/ppr/') {
+      if (!user.permissions.contains(Perm.pprView)) {
+        return FakeHttpResponse.json(
+          403,
+          {
+            'code': 'permission_denied',
+            'detail': 'Недостаточно прав для выполнения операции.',
+          },
+          headers: accessHeaders,
+        );
+      }
       return FakeHttpResponse.json(
         200,
         pprs,
@@ -1379,6 +1395,16 @@ class FakeSampoBackend {
       );
     }
     if (method == 'GET' && path.startsWith('/v1/company/ppr/')) {
+      if (!user.permissions.contains(Perm.pprView)) {
+        return FakeHttpResponse.json(
+          403,
+          {
+            'code': 'permission_denied',
+            'detail': 'Недостаточно прав для выполнения операции.',
+          },
+          headers: accessHeaders,
+        );
+      }
       final pprUuid = path.substring('/v1/company/ppr/'.length);
       final found = pprs.where((p) => p['uuid'] == pprUuid).firstOrNull;
       if (found == null) {
@@ -2144,6 +2170,30 @@ class FakeSampoBackend {
       'sync_until': DateTime.now().toUtc().toIso8601String(),
       'next_cursor': nextCursor,
     };
+  }
+
+  String _strongEtagOf(String content) {
+    // Детерминированный сильный ETag для условных справочников (`If-None-Match`).
+    var hash = 0x811c9dc5;
+    for (final byte in utf8.encode(content)) {
+      hash ^= byte;
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    return '"${hash.toRadixString(16).padLeft(8, '0')}"';
+  }
+
+  bool _matchesIfNoneMatch(String? header, String etag) {
+    if (header == null || header.trim().isEmpty) return false;
+    final trimmed = header.trim();
+    if (trimmed == '*') return true;
+    for (final raw in trimmed.split(',')) {
+      var candidate = raw.trim();
+      if (candidate.startsWith('W/') || candidate.startsWith('w/')) {
+        candidate = candidate.substring(2).trim();
+      }
+      if (candidate == etag) return true;
+    }
+    return false;
   }
 
   Future<void> _writeResponse(

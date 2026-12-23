@@ -47,7 +47,33 @@ final Map<String, Color> periodColors = {
   'Автоматический счетчик обслуживания': const Color(0xFF71B738),
 };
 
-final List<String> _periodOrderNames = periodColors.keys.toList();
+/// Порядок стандартных групп в списке. Вынесен отдельно от [periodColors],
+/// чтобы все стандартные правила бэкенда (`Каждые 8 часов`, `1 раз в 10 дней`,
+/// `1 раз в 2 месяца`) и группа `Для ППР` (для ролей без `ppr.view`) стояли на
+/// своих местах, не меняя цвет полосы для правил без собственного цвета.
+const List<String> _periodOrderNames = [
+  kPprGroupName,
+  'Для ППР',
+  'Назначенные задачи',
+  'Однократно',
+  'Ежедневно (каждые 2.5 часа)',
+  'Каждые 8 часов',
+  'Каждые 12 часов',
+  'Ежедневно',
+  'Еженедельно',
+  '1 раз в неделю',
+  '1 раз в 10 дней',
+  '1 раз в 2 недели',
+  'Ежемесячно',
+  '1 раз в месяц',
+  '1 раз в 2 месяца',
+  '1 раз в 3 месяца',
+  '1 раз в 6 месяцев',
+  '1 раз в год',
+  '1 раз в 2 года',
+  '1 раз в 3 года',
+  'Автоматический счетчик обслуживания',
+];
 
 /// Порядок групп в списке. Группы ППР («ППР» и «ППР · Название») всегда
 /// наверху: имена конкретных ППР заранее не известны и в [periodColors] их нет.
@@ -102,7 +128,7 @@ int compareTaskGroups(String a, String b) {
 /// Цвет полосы группы — с поправкой на доработку и именованные группы ППР.
 Color? periodColorFor(String period) {
   if (period == ReworkStrings.group) return reworkGroupColor;
-  return period.startsWith(kPprGroupName)
+  return (period == 'Для ППР' || period.startsWith(kPprGroupName))
       ? pprGroupColor
       : periodColors[period];
 }
