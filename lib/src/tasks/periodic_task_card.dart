@@ -258,7 +258,7 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
         ? null
         : NotificationFormatters.formatDateTime(pt.lastRunAt!);
     final description = pt.description?.trim() ?? '';
-    final periodicity = pt.periodicityRuleDisplay.trim();
+    final periodicity = pt.resolvedPeriodicityDisplay;
     final equipmentName = (task?.equipmentName?.trim().isNotEmpty == true)
         ? task!.equipmentName!.trim()
         : pt.equipment.name.trim();

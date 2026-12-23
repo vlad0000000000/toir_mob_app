@@ -16,7 +16,7 @@ bool isCurrentScheduledTask(Map<String, dynamic> json, DateTime now) {
   final task = json['periodic_task'];
   if (task is! Map) return false;
   if (task.containsKey('template_schedule')) return true;
-  if (task['periodicity_rule'] == 'once') return true;
+  if (task['periodicity_rule'] == 'once') return task['task_kind'] != 'ppr';
   final lastRun = task['last_run_at'];
   if (lastRun == null) return false;
   final created = DateTime.parse(json['created_at'] as String);

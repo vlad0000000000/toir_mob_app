@@ -485,8 +485,9 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       if (pt.description != null && pt.description!.isNotEmpty) {
         widgets.add(_kv('Описание', pt.description!));
       }
-      if (pt.periodicityRuleDisplay.isNotEmpty) {
-        widgets.add(_kv('Периодичность', pt.periodicityRuleDisplay));
+      final periodicity = pt.resolvedPeriodicityDisplay;
+      if (periodicity.isNotEmpty) {
+        widgets.add(_kv('Периодичность', periodicity));
       }
       // Срок задания — по тому же правилу, что в карточке задачи
       // ([taskDeadlineValue]): замороженный `deadline_at`, у доработки срока

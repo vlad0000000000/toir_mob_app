@@ -52,16 +52,50 @@ final List<String> _periodOrderNames = periodColors.keys.toList();
 /// Порядок групп в списке. Группы ППР («ППР» и «ППР · Название») всегда
 /// наверху: имена конкретных ППР заранее не известны и в [periodColors] их нет.
 /// Задачи, возвращённые на доработку, — ещё выше ППР: их ждёт проверяющий.
+/// Произвольные интервалы (`Каждые N ч/дн./нед./мес./г.`) и прочие неизвестные
+/// подписи идут после стандартных групп (а не на уровне ППР, как раньше давал
+/// `indexOf == -1`).
 int _periodOrder(String period) {
   if (period == ReworkStrings.group) return -2;
-  return period.startsWith(kPprGroupName)
-      ? -1
-      : _periodOrderNames.indexOf(period);
+  if (period.startsWith(kPprGroupName)) return -1;
+  final index = _periodOrderNames.indexOf(period);
+  return index == -1 ? _periodOrderNames.length : index;
+}
+
+final RegExp _customIntervalLabelPattern =
+    RegExp(r'^Каждые\s+(\d+)\s+(ч|дн\.|нед\.|мес\.|г\.)$');
+
+/// Длительность произвольной подписи периодичности в часах для упорядочивания
+/// между собой (`Каждые 2 ч` < `Каждые 3 дн.` < `Каждые 2 нед.`).
+int? _customIntervalHours(String period) {
+  final match = _customIntervalLabelPattern.firstMatch(period.trim());
+  if (match == null) return null;
+  final value = int.tryParse(match.group(1) ?? '');
+  if (value == null || value <= 0) return null;
+  const multiplier = {
+    'ч': 1,
+    'дн.': 24,
+    'нед.': 24 * 7,
+    'мес.': 24 * 30,
+    'г.': 24 * 365,
+  };
+  final unitHours = multiplier[match.group(2)];
+  return unitHours == null ? null : value * unitHours;
 }
 
 int compareTaskGroups(String a, String b) {
   final byOrder = _periodOrder(a).compareTo(_periodOrder(b));
   if (byOrder != 0) return byOrder;
+  final leftHours = _customIntervalHours(a);
+  final rightHours = _customIntervalHours(b);
+  if (leftHours != null && rightHours != null) {
+    final byDuration = leftHours.compareTo(rightHours);
+    if (byDuration != 0) return byDuration;
+  } else if (leftHours != null) {
+    return -1;
+  } else if (rightHours != null) {
+    return 1;
+  }
   return a.compareTo(b);
 }
 

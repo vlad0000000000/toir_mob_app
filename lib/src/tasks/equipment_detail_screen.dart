@@ -243,7 +243,8 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
       return ppr.groupTitle;
     }
     if (task.resultStatus == 'open') return TaskFilterStrings.assignedGroup;
-    return task.periodicTask?.periodicityRuleDisplay ?? '';
+    return task.periodicTask?.resolvedPeriodicityDisplay ??
+        TaskFilterStrings.assignedGroup;
   }
 
   Equipment createEquipment(InventoryRecord machine) {

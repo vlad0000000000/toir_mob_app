@@ -6192,10 +6192,11 @@ class DataProvider {
   final ValueNotifier<int> equipmentEvents = ValueNotifier<int>(0);
 
   String periodRealName(String periodName) {
-    return periodicityRuleBox.values
-        .where((x) => x.value == periodName)
-        .toList()[0]
-        .displayName;
+    for (final rule in periodicityRuleBox.values) {
+      if (rule.value == periodName) return rule.displayName;
+    }
+    if (periodName == 'custom') return 'По интервалу';
+    return periodName;
   }
 
   List<TypicalProblem> getTypicalProblemsForMachine(String machineUUID) {
@@ -6405,6 +6406,12 @@ class DataProvider {
       // показывать его некому. Раньше здесь падал `!`.
       final periodicTask = task.periodicTask;
       if (periodicTask == null) return false;
+      // Шаблон каталога ППР (`task_kind == 'ppr'`, `feat/shifts`) имеет
+      // `periodicity_rule == 'once'`, но вне активного ППР как обычная
+      // периодическая задача не показывается (и сервер запрещает POST по нему).
+      if (periodicTask.isPprTemplate && pprForTask(task) == null) {
+        return false;
+      }
       if (access != null) {
         return isScheduledTaskAvailable(
           access,
