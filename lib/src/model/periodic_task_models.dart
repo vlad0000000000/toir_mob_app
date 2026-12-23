@@ -193,7 +193,11 @@ String formatPeriodicityDisplay({
   String? intervalUnit,
 }) {
   final server = periodicityRuleDisplay?.trim() ?? '';
-  if (server.isNotEmpty && server != 'custom') return server;
+  final isGenericCustom =
+      periodicityRule == 'custom' && (server == 'custom' || server == 'По интервалу');
+  if (server.isNotEmpty && server != 'custom' && !isGenericCustom) {
+    return server;
+  }
   if (taskKind == 'ppr') return 'Для ППР';
   if (periodicityRule == 'custom') {
     const units = {
