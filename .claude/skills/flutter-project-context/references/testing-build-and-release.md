@@ -121,7 +121,7 @@ hot reload не поможет. Это же касается APK: `.env` леж�
 flutter analyze --no-pub --no-fatal-infos
 ```
 
-**Эталон — 87 замечаний уровня `info`, ни одного `warning` или `error`.**
+**Эталон — 85 замечаний уровня `info`, ни одного `warning` или `error`.**
 
 До августа 2026 эталоном было «ровно 1 предупреждение» — `include_file_not_found`
 на пакет `analysis_defaults`, которого не было в зависимостях. Пока оно висело,
@@ -168,8 +168,8 @@ dart format lib/src/путь/к/файлу.dart      # только файлы, 
 
 ### Тесты
 
-`flutter test --timeout=30s` **зелёный: 1277 тестов в 122 файлах** (1228 unit/widget
-в 116 файлах + 49 сквозных E2E-тестов Уровня 2 в 6 файлах `test/e2e/`).
+`flutter test --timeout=30s` **зелёный: 1294 теста в 124 файлах** (1241 unit/widget
+в 118 файлах + 53 сквозных E2E-теста Уровня 2 в 6 файлах `test/e2e/`).
 
 #### Уровень 1 — Unit и widget тесты (`test/*_test.dart`)
 
@@ -264,9 +264,10 @@ adb logcat | grep -iE "flutter|Push|NotifTask"
 JDK 17). В раннере создаются синтетический `.env` и временный `keytool` keystore
 (без реальных секретов), после чего выполняются:
 1. `flutter analyze --no-pub --no-fatal-infos` (0 `warning`/`error`);
-2. `flutter test --timeout=30s` (все unit/widget + все E2E Уровня 2);
-3. `flutter build apk --debug --no-pub`;
-4. `cd android && ./gradlew verifyReleaseRuntimeClasspath`.
+2. статический анализ `integration_test/` в изолированной временной копии `/tmp/sampo-int-analyze` (без правки `pubspec.yaml`);
+3. `flutter test --timeout=30s` (все unit/widget + все E2E Уровня 2);
+4. `flutter build apk --debug --no-pub`;
+5. `cd android && ./gradlew verifyReleaseRuntimeClasspath`.
 
 **Ветка** — `toir-prod` (она же `origin/HEAD`); работа по фичам ведётся в
 `feature/*`.
@@ -298,7 +299,7 @@ JDK 17). В раннере создаются синтетический `.env` 
 
 ## Ограничения инструментария
 
-1. **Линтер применяется** (`flutter_lints`), но 87 замечаний `info` — это
+1. **Линтер применяется** (`flutter_lints`), но 85 замечаний `info` — это
    наследство кода, написанного до его включения; ориентир для нового кода —
    форма соседнего плюс отсутствие новых `warning` и `error`.
 2. **Форматирование не соблюдено** примерно в пятой части файлов.

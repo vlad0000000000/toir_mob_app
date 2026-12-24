@@ -70,6 +70,36 @@ jobs:
       - name: Static analysis (fail on warnings and errors)
         run: flutter analyze --no-pub --no-fatal-infos
 
+      - name: Static analysis of integration_test/ in isolated stage
+        run: |
+          set -euo pipefail
+          STAGE="/tmp/sampo-int-analyze"
+          trap 'rm -rf "$STAGE"' EXIT
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/test/e2e/support"
+          cp -r lib assets integration_test "$STAGE/"
+          cp test/e2e/support/fake_sampo_backend.dart "$STAGE/test/e2e/support/"
+          cp pubspec.yaml pubspec.lock analysis_options.yaml .env "$STAGE/"
+          python3 - "$STAGE" <<'PY'
+          import pathlib, re, sys
+          stage = pathlib.Path(sys.argv[1])
+          pubspec = (stage / "pubspec.yaml").read_text(encoding="utf-8")
+          if not re.search(r"(?m)^\s*integration_test\s*:", pubspec):
+              pubspec = re.sub(
+                  r"(?m)^(dev_dependencies:\s*\r?\n)",
+                  r"\1  integration_test:\n    sdk: flutter\n",
+                  pubspec,
+                  count=1,
+              )
+              (stage / "pubspec.yaml").write_text(pubspec, encoding="utf-8")
+          analysis = (stage / "analysis_options.yaml").read_text(encoding="utf-8")
+          analysis = re.sub(r"(?m)^\s*-\s*integration_test/\*\*\s*\r?\n?", "", analysis)
+          (stage / "analysis_options.yaml").write_text(analysis, encoding="utf-8")
+          PY
+          cd "$STAGE"
+          flutter pub get
+          flutter analyze --no-pub --no-fatal-infos integration_test/
+
       - name: Run full test suite (unit, widget, and Level 2 E2E)
         run: flutter test --timeout=30s
 

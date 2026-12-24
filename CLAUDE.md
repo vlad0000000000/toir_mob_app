@@ -59,7 +59,7 @@ These break user data or the build if ignored. Full detail lives in the skill.
 ```bash
 flutter pub get
 flutter analyze --no-pub --no-fatal-infos   # baseline: 85 infos, 0 warnings/errors; any warning/error is a regression
-flutter test --timeout=30s                  # baseline: green, 1292 tests in 123 files (1239 unit/widget + 53 E2E)
+flutter test --timeout=30s                  # baseline: green, 1294 tests in 124 files (1241 unit/widget + 53 E2E)
 flutter run -d <device>
 ```
 
@@ -68,7 +68,7 @@ Unified verification runner (Windows PowerShell, mirrors backend `scripts/e54.py
 ```powershell
 .\scripts\mobile_check.ps1 -Area auto                              # analyze + tests for files changed vs origin/toir-prod
 .\scripts\mobile_check.ps1 -Area e2e                               # analyze + all 53 Level-2 E2E tests (~15–20s)
-.\scripts\mobile_check.ps1 -Area all                               # analyze + full 1292-test suite
+.\scripts\mobile_check.ps1 -Area all                               # analyze + full 1294-test suite
 .\scripts\mobile_check.ps1 -Area e2e -WithAndroid -DeviceId emulator-5554  # + Android emulator smoke
 ```
 
@@ -80,12 +80,12 @@ Android emulator smoke tests (isolated staging copy so `integration_test` / `kxm
 .\integration_test\run_android.ps1 -AnalyzeOnly -Offline
 ```
 
-`flutter test` is green and must stay green — **123 suites** under `test/` (117 unit/widget suites + 6 full-app Level-2 E2E suites under `test/e2e/`):
+`flutter test` is green and must stay green — **124 suites** under `test/` (118 unit/widget suites + 6 full-app Level-2 E2E suites under `test/e2e/`):
 
 - **Unit & widget suites (`test/*_test.dart`)**: symmetry of the `Repair`, `PendingRepair`, `Scan`, and other Hive adapters, outbox error classification, spare-part consumption/write-off, insufficient-stock payloads, catalogue sorting/stock levels, PPR rules, notifications/announcements, and responsive modal/dialog widgets.
 - **Level-2 full-app E2E suites (`test/e2e/*_test.dart`, tags `e2e`, `e2e_auth`, `e2e_access`, `e2e_inspections`, `e2e_tasks`, `e2e_repairs`, `e2e_spare_parts`, `e2e_offline`, `e2e_notifications`)**: run real `MyApp`, `GoRouter`, `DataProvider` + temp-dir Hive, and stateful `FakeSampoBackend` (`127.0.0.1:0`) via `E2EAppHarness` without needing an Android emulator — covering auth/RBAC/multi-account/blocks, tasks/PPR/inspections/components/usage, repairs/photos/ETag/spare parts, offline outbox queues/cold restart/all send-conflict screens/M2 stock recovery, and notifications/announcements/SSE M4/manual sync/repairs reconcile.
 - **Level-3 Android emulator smoke (`integration_test/login_test.dart`, `integration_test/core_smoke_test.dart`)**: runs real Android APK, `.env`, `PackageInfo`, `HiveStorageLocation`, and `repair_photos/` filesystem.
-- **GitHub Actions CI (`.github/workflows/mobile-checks.yml`)**: runs `flutter analyze --no-pub --no-fatal-infos`, `flutter test --timeout=30s`, `flutter build apk --debug`, and `./gradlew verifyReleaseRuntimeClasspath` on `ubuntu-latest` (Flutter 3.29.0, JDK 17) with synthetic CI `.env` and temporary `keytool` keystore.
+- **GitHub Actions CI (`.github/workflows/mobile-checks.yml`)**: runs `flutter analyze --no-pub --no-fatal-infos`, isolated `integration_test/` analysis, `flutter test --timeout=30s`, `flutter build apk --debug`, and `./gradlew verifyReleaseRuntimeClasspath` on `ubuntu-latest` (Flutter 3.29.0, JDK 17) with synthetic CI `.env` and temporary `keytool` keystore.
 
 **Development rule for new features & bug fixes:**
 1. During development, run `.\scripts\mobile_check.ps1 -Area <domain> -SkipAnalyze` (or `-Area auto`) for fast regression checks.

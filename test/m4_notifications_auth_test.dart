@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,6 +11,7 @@ import 'package:qr_scan_industry/src/exceptions/app_exceptions.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/http/token_refresher.dart';
 import 'package:qr_scan_industry/src/model/user.dart';
+import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
 import 'package:qr_scan_industry/src/notifications/push/notifications_task_handler.dart';
 import 'package:qr_scan_industry/src/notifications/push/push_notifications_controller.dart';
 
@@ -65,7 +67,8 @@ void main() {
   });
 
   group('M4: openNotificationStream обновляет токен при 401', () {
-    test('обменивает refresh_token, повторяет запрос 1 раз и открывает поток', () async {
+    test('обменивает refresh_token, повторяет запрос 1 раз и открывает поток',
+        () async {
       final seenAuth = <String?>[];
       final reportedStatuses = <int>[];
       var refreshCalls = 0;
@@ -114,7 +117,9 @@ void main() {
       expect(body, contains('event: ping'));
     });
 
-    test('при RefreshRejected уведомляет onAuthResponse(401) и бросает AuthExpiredException', () async {
+    test(
+        'при RefreshRejected уведомляет onAuthResponse(401) и бросает AuthExpiredException',
+        () async {
       final reported = <(int, String?)>[];
       API.onAuthResponse = (status, token, session) {
         reported.add((status, token));
@@ -141,7 +146,9 @@ void main() {
       expect(reported, [(401, 'old-access')]);
     });
 
-    test('при временной недоступности refresh бросает RefreshUnavailableException без разлогина', () async {
+    test(
+        'при временной недоступности refresh бросает RefreshUnavailableException без разлогина',
+        () async {
       final reported = <int>[];
       API.onAuthResponse = (status, token, session) => reported.add(status);
       API.tokenRefresher = TokenRefresher(
@@ -165,8 +172,12 @@ void main() {
     });
   });
 
-  group('M4: горячее обновление токена и защита от шторма 401 в фоновом изоляте', () {
-    test('pushServiceOnlyJwtChanged отличает смену токена от смены URL/установки', () {
+  group(
+      'M4: горячее обновление токена и защита от шторма 401 в фоновом изоляте',
+      () {
+    test(
+        'pushServiceOnlyJwtChanged отличает смену токена от смены URL/установки',
+        () {
       expect(
         pushServiceOnlyJwtChanged(
           savedUrl: 'https://api.example.com',
@@ -202,7 +213,9 @@ void main() {
       );
     });
 
-    test('decideBackground401Action покрывает logout, свежий токен и лимит попыток', () {
+    test(
+        'decideBackground401Action покрывает logout, свежий токен и лимит попыток',
+        () {
       // 1. Пользователь вышел (sse_jwt очищен) -> немедленная остановка.
       expect(
         decideBackground401Action(
@@ -257,7 +270,9 @@ void main() {
       expect(third.retryDelay, isNull);
     });
 
-    test('decidePushTokenUpdateAction поднимает остановленный сервис при живой сессии', () {
+    test(
+        'decidePushTokenUpdateAction поднимает остановленный сервис при живой сессии',
+        () {
       expect(
         decidePushTokenUpdateAction(
           isServiceRunning: true,
@@ -291,5 +306,100 @@ void main() {
         PushTokenUpdateAction.noop,
       );
     });
+  });
+
+  group('NotificationsService.bootstrap isLoading при смене аккаунта', () {
+    test(
+      'поздний ответ getNotificationSettings прежней сессии не сбрасывает isLoading новой сессии',
+      () async {
+        final service = NotificationsService.instance;
+        addTearDown(() => service.onLogout());
+
+        final sessionASettingsStarted = Completer<void>();
+        final releaseSessionA = Completer<void>();
+        final sessionBSettingsStarted = Completer<void>();
+        final releaseSessionB = Completer<void>();
+
+        handler = (req) async {
+          final auth = req.headers.value('authorization');
+          if (req.uri.path == '/v1/company/notifications/mobile/settings') {
+            if (auth == 'Bearer token-a') {
+              if (!sessionASettingsStarted.isCompleted) {
+                sessionASettingsStarted.complete();
+              }
+              await releaseSessionA.future;
+            } else if (auth == 'Bearer token-b') {
+              if (!sessionBSettingsStarted.isCompleted) {
+                sessionBSettingsStarted.complete();
+              }
+              await releaseSessionB.future;
+            }
+            req.response
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode({
+                'notifications_enabled': true,
+                'realtime_enabled': false,
+                'type_preferences': <String, bool>{},
+                'status_preferences': <String, bool>{},
+              }));
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/company/notifications/mobile') {
+            req.response
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode({
+                'items': <Object>[],
+                'unread_count': 0,
+                'total': 0,
+              }));
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/system/announcements') {
+            req.response
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write('[]');
+            await req.response.close();
+            return;
+          }
+          req.response.statusCode = 404;
+          await req.response.close();
+        };
+
+        // 1. Пользователь A запускает bootstrap(); запрос настроек ещё в полёте.
+        GlobalState.authUser = User(username: 'user-a', role: 'user')
+          ..uuid = 'u-a'
+          ..JWTToken = 'token-a';
+        final bootA = service.bootstrap();
+        await sessionASettingsStarted.future;
+        expect(service.isLoading.value, isTrue);
+
+        // 2. Выход A сбрасывает isLoading.
+        service.onLogout();
+        expect(service.isLoading.value, isFalse);
+
+        // 3. Пользователь B сразу входит и начинает свой bootstrap().
+        GlobalState.authUser = User(username: 'user-b', role: 'user')
+          ..uuid = 'u-b'
+          ..JWTToken = 'token-b';
+        final bootB = service.bootstrap();
+        await sessionBSettingsStarted.future;
+        expect(service.isLoading.value, isTrue);
+
+        // 4. Запоздалый ответ A приходит во время загрузки B — isLoading у B остаётся true.
+        releaseSessionA.complete();
+        await bootA;
+        expect(service.isLoading.value, isTrue);
+
+        // 5. Завершаем загрузку B — isLoading корректно снимается.
+        releaseSessionB.complete();
+        await bootB;
+        expect(service.isLoading.value, isFalse);
+      },
+    );
   });
 }

@@ -94,19 +94,19 @@ class NotificationsService {
     try {
       final s = await _api.getNotificationSettings();
       if (_disposed || session != _readSession || !GlobalState.isAuthorized) {
-        isLoading.value = false;
+        if (session == _readSession) isLoading.value = false;
         return;
       }
       settings.value = s;
     } catch (e) {
       if (_disposed || session != _readSession || !GlobalState.isAuthorized) {
-        isLoading.value = false;
+        if (session == _readSession) isLoading.value = false;
         return;
       }
       debugPrint('Failed to load notification settings: $e');
     }
     if (_disposed || session != _readSession || !GlobalState.isAuthorized) {
-      isLoading.value = false;
+      if (session == _readSession) isLoading.value = false;
       return;
     }
     await refreshList();
@@ -827,6 +827,7 @@ class NotificationsService {
 
   void onLogout() {
     dispose();
+    isLoading.value = false;
     notifications.value = const [];
     unreadCount.value = 0;
     _locallyRead.clear();
