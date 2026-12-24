@@ -45,6 +45,7 @@ class _NotificationsSettingsScreenState
   PushDiagnostics? _push;
   bool _pushEnabled = true;
   bool _togglingPush = false;
+  bool _requestingBattery = false;
 
   @override
   void initState() {
@@ -176,69 +177,6 @@ class _NotificationsSettingsScreenState
     final p = _push;
     final notifGranted = p?.notificationPermission.contains('granted') ?? false;
 
-    Widget statusRow({
-      required bool ok,
-      required String title,
-      required String subtitle,
-      bool warning = false,
-      Widget? trailing,
-    }) {
-      final color = ok
-          ? cs.success
-          : warning
-              ? cs.warning
-              : cs.error;
-      return Container(
-        margin: const EdgeInsets.only(bottom: AppConstants.spacingSM),
-        padding: const EdgeInsets.all(AppConstants.spacingMD),
-        decoration: BoxDecoration(
-          color: cs.surfaceContainerLow,
-          border: Border.all(color: cs.outlineVariant, width: 0.5),
-          borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 36,
-              height: 36,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: color.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(AppConstants.radiusSM),
-              ),
-              child: Icon(
-                ok
-                    ? Icons.check_circle_rounded
-                    : (warning
-                        ? Icons.warning_amber_rounded
-                        : Icons.cancel_rounded),
-                color: color,
-                size: 22,
-              ),
-            ),
-            const SizedBox(width: AppConstants.spacingMD),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, style: tt.bodyLarge),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                ],
-              ),
-            ),
-            if (trailing != null) ...[
-              const SizedBox(width: 8),
-              trailing,
-            ],
-          ],
-        ),
-      );
-    }
-
     return [
       Padding(
         padding: const EdgeInsets.fromLTRB(
@@ -298,27 +236,34 @@ class _NotificationsSettingsScreenState
           ),
         )
       else ...[
-        statusRow(
+        NotificationStatusCard(
           ok: p.serviceRunning,
           title: 'Фоновый сервис',
           subtitle: p.serviceRunning ? 'Запущен' : 'Остановлен',
         ),
-        statusRow(
+        NotificationStatusCard(
           ok: notifGranted,
           title: 'Разрешение на уведомления',
           subtitle: _permissionLabel(p.notificationPermission),
         ),
-        statusRow(
+        NotificationStatusCard(
           ok: p.batteryOptIgnored,
           warning: !p.batteryOptIgnored,
           title: 'Игнорировать оптимизацию батареи',
           subtitle: p.batteryOptIgnored
               ? 'Разрешено'
               : 'Система может убивать сервис',
-          trailing: p.batteryOptIgnored
+          action: p.batteryOptIgnored
               ? null
               : FilledButton.tonal(
-                  onPressed: _requestBattery,
+                  onPressed: _requestingBattery ? null : _requestBattery,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppConstants.spacingMD,
+                      vertical: 10,
+                    ),
+                  ),
                   child: const Text('Разрешить'),
                 ),
         ),
@@ -409,14 +354,21 @@ class _NotificationsSettingsScreenState
   }
 
   Future<void> _requestBattery() async {
-    final ok = await PushNotificationsController.instance
-        .requestBatteryOptimizationException();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(
-          ok ? 'Разрешение получено' : 'Разрешение не выдано — попробуйте ещё'),
-    ));
-    _refreshPushStatus();
+    if (_requestingBattery) return;
+    setState(() => _requestingBattery = true);
+    try {
+      final ok = await PushNotificationsController.instance
+          .requestBatteryOptimizationException();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(
+          ok ? 'Разрешение получено' : 'Разрешение не выдано — попробуйте ещё',
+        ),
+      ));
+      await _refreshPushStatus();
+    } finally {
+      if (mounted) setState(() => _requestingBattery = false);
+    }
   }
 
   Future<void> _restartPush() async {
@@ -539,5 +491,98 @@ class _NotificationsSettingsScreenState
     // а отказ, как «Отмена». Раньше такое закрытие сбрасывало горизонт.
     if (result == -1 || !saved) return;
     await _patch({'max_future_days': result});
+  }
+}
+
+/// Карточка диагностического статуса в настройках push-уведомлений.
+///
+/// Опциональная кнопка [action] выносится отдельной строкой под текстом,
+/// чтобы длинный кириллический заголовок (например «Игнорировать оптимизацию
+/// батареи») не сжимался до обрыва слова на узких экранах и при увеличенном
+/// системном шрифте.
+class NotificationStatusCard extends StatelessWidget {
+  final bool ok;
+  final bool warning;
+  final String title;
+  final String subtitle;
+  final Widget? action;
+
+  const NotificationStatusCard({
+    super.key,
+    required this.ok,
+    required this.title,
+    required this.subtitle,
+    this.warning = false,
+    this.action,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final color = ok
+        ? cs.success
+        : warning
+            ? cs.warning
+            : cs.error;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: AppConstants.spacingSM),
+      padding: const EdgeInsets.all(AppConstants.spacingMD),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        border: Border.all(color: cs.outlineVariant, width: 0.5),
+        borderRadius: BorderRadius.circular(AppConstants.radiusMD),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(AppConstants.radiusSM),
+                ),
+                child: Icon(
+                  ok
+                      ? Icons.check_circle_rounded
+                      : (warning
+                          ? Icons.warning_amber_rounded
+                          : Icons.cancel_rounded),
+                  color: color,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: AppConstants.spacingMD),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: tt.bodyLarge),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (action != null) ...[
+            const SizedBox(height: AppConstants.spacingSM + 4),
+            SizedBox(
+              width: double.infinity,
+              child: action,
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
