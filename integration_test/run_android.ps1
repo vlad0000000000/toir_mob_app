@@ -120,6 +120,33 @@ try {
         [System.IO.File]::WriteAllText($pubspecPath, $pubspecText, (New-Object System.Text.UTF8Encoding($false)))
     }
 
+    # Фиксируем динамические версии (1.2+, 3.2+) из Flutter-плагина integration_test
+    # только в копии android/build.gradle внутри stage: иначе Gradle на каждой сборке
+    # запрашивает maven-metadata.xml с dl.google.com и падает при недоступности сети
+    # даже когда артефакты уже есть в локальном кэше.
+    $stageBuildGradle = Join-Path $stage 'android/build.gradle'
+    $gradlePinBlock = @'
+
+// Added by integration_test/run_android.ps1 (stage only): avoid dynamic '+' metadata lookups.
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy.eachDependency { details ->
+            if (details.requested.group == 'androidx.test' &&
+                (details.requested.name == 'runner' || details.requested.name == 'rules') &&
+                details.requested.version == '1.2+') {
+                details.useVersion('1.2.0')
+            }
+            if (details.requested.group == 'androidx.test.espresso' &&
+                details.requested.name == 'espresso-core' &&
+                details.requested.version == '3.2+') {
+                details.useVersion('3.2.0')
+            }
+        }
+    }
+}
+'@
+    Add-Content -LiteralPath $stageBuildGradle -Value $gradlePinBlock -Encoding ascii
+
     # При -AnalyzeOnly убираем исключение integration_test/** из stage analysis_options.yaml,
     # чтобы анализатор проверил все файлы в integration_test/.
     if ($AnalyzeOnly) {
@@ -175,15 +202,20 @@ SIGN_KEY_PASS=unused
         }
     }
 
+    $bootstrapApk = Join-Path $stage 'build/app/outputs/flutter-apk/app-debug.apk'
     Write-Host "Запуск Android интеграционных тестов ($($testTargets.Count) шт.): $($testTargets -join ', ')"
     foreach ($test in $testTargets) {
         Write-Host "`n=== Android integration test: $test ==="
         # Очищаем Hive/SharedPreferences пакета перед каждым тестом, чтобы предыдущий
         # тест (например, core_smoke_test) не оставил авторизованную сессию следующему.
         Clear-IntegrationAppData
-        # Из готового APK Flutter читает фактический ID для запуска и удаления.
-        flutter build apk --debug --no-pub --target $test --target-platform $platform
-        if ($LASTEXITCODE -ne 0) { throw "Не удалось собрать тестовый APK для $test" }
+        # Из готового APK Flutter читает фактический APP_ID (из .env) для запуска и удаления.
+        # Если APK уже собран в -KeepStage или на предыдущем тесте, повторно собирать его
+        # перед `flutter test` не нужно (`flutter test` всё равно пересоберёт target).
+        if (-not (Test-Path -LiteralPath $bootstrapApk)) {
+            flutter build apk --debug --no-pub --target $test --target-platform $platform
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось собрать тестовый APK для $test" }
+        }
         flutter test $test -d $DeviceId --no-pub
         if ($LASTEXITCODE -ne 0) { throw "Интеграционный тест Android завершился с ошибкой: $test" }
     }

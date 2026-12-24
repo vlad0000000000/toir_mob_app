@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,7 +39,8 @@ import '../test/e2e/support/fake_sampo_backend.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('Android core smoke: 5 ключевых сценариев на реальном окружении', (
+  testWidgets('Android core smoke: 5 ключевых сценариев на реальном окружении',
+      (
     tester,
   ) async {
     // 1. Проверка .env, PackageInfo и стабильного каталога HiveStorageLocation.
@@ -71,6 +72,9 @@ void main() {
         equipmentName: 'Компрессор Android Smoke',
       ),
     ];
+    final savedErrorWidgetBuilder = ErrorWidget.builder;
+    final savedOnError = FlutterError.onError;
+    final savedPlatformOnError = PlatformDispatcher.instance.onError;
     addTearDown(() async {
       API.simulateOffline = false;
       GlobalState.dataProvider.stopSyncing();
@@ -79,203 +83,213 @@ void main() {
       await backend.close();
     });
 
-    API.baseUrl = backend.baseUrl;
-    API.simulateOffline = false;
-    API.retryConnectionNow();
+    try {
+      API.baseUrl = backend.baseUrl;
+      API.simulateOffline = false;
+      API.retryConnectionNow();
 
-    await app.main();
-    await _waitFor(tester, find.byType(LoginScreen));
+      await app.main();
+      await _waitFor(tester, find.byType(LoginScreen));
 
-    // Пропускаем онбординг именно в персональном accountStateBox учётки walker-1
-    // и отключаем фоновый push-сервис (чтобы Android 13+ не поднял системный диалог).
-    await GlobalState.dataProvider.ensureAccountScope(
-      'walker-1',
-      username: 'walker1',
-    );
-    Settings.onboardingCompleted = true;
-    await GlobalState.dataProvider.ensureAccountScope(null);
-    Settings.pushEnabled = false;
-
-    // Выполняем вход через настоящий UI LoginScreen.
-    final loginScreen = find.byType(LoginScreen);
-    expect(loginScreen, findsOneWidget);
-    final fields = find.descendant(
-      of: loginScreen,
-      matching: find.byType(TextFormField),
-    );
-    await tester.enterText(fields.first, 'walker1');
-    await tester.enterText(fields.last, 'password123');
-    final submit = find.widgetWithText(ElevatedButton, Strings.login);
-    await tester.ensureVisible(submit);
-    await tester.tap(submit);
-    await _waitFor(
-      tester,
-      find.byType(QRActions),
-      timeout: const Duration(seconds: 20),
-    );
-
-    // 2. Просмотр задач -> карточка оборудования -> открытие осмотра /qr_result -> отправка.
-    await tester.tap(find.text(Strings.tasks));
-    await _waitFor(tester, find.byType(EquipmentListScreen));
-    await _waitFor(tester, find.text('Компрессор Android Smoke'));
-    await tester.tap(find.text('Компрессор Android Smoke'));
-    await _waitFor(tester, find.byType(EquipmentDetailScreen));
-    // На EquipmentDetailScreen группы периодичностей по умолчанию свёрнуты.
-    await _waitFor(tester, find.text('Ежедневно'));
-    await tester.tap(find.text('Ежедневно'));
-    await _waitFor(tester, find.text('Сменный осмотр компрессора'));
-
-    // Возвращаемся на главную и открываем карточку осмотра /qr_result.
-    await tester.tap(find.byType(BackButton));
-    await _waitFor(tester, find.byType(EquipmentListScreen));
-    await tester.tap(find.byType(BackButton));
-    await _waitFor(tester, find.byType(QRActions));
-
-    final machine = GlobalState.dataProvider.inventoryRecords.firstWhere(
-      (e) => e.uuid == 'eq-smoke-1',
-    );
-    GoRouter.of(tester.element(find.byType(QRActions))).push(
-      '/qr_result',
-      extra: machine,
-    );
-    await _waitFor(tester, find.byType(QRResultScreen));
-
-    final commentField = find.byType(TextField).last;
-    await tester.ensureVisible(commentField);
-    await tester.enterText(commentField, 'Android smoke осмотр');
-    final sendBtn = find.text('Отправить');
-    await tester.ensureVisible(sendBtn);
-    await tester.tap(sendBtn);
-    await _waitFor(tester, find.text(DialogStrings.sendInspectionTitle));
-    await tester.tap(
-      find.descendant(
-        of: find.byType(Dialog),
-        matching: find.text(DialogStrings.send),
-      ),
-    );
-    await _waitForGone(tester, find.byType(QRResultScreen));
-    await _waitFor(tester, find.byType(QRActions));
-
-    await GlobalState.dataProvider.syncScansFresh(requeuePendingNow: true);
-    await _waitForCondition(
-      tester,
-      () => backend
-          .requestsFor('/v1/company/fault_inspections/', method: 'POST')
-          .isNotEmpty,
-      reason: 'Ожидалась отправка осмотра на локальный сервер',
-    );
-
-    // 3. Реальная ФС Android: сохранение фото в repair_photos/ + отправка ремонта с фото.
-    final dp = GlobalState.dataProvider;
-    final savedPhotoPath = await RepairPhotoFiles.save(
-      Uint8List.fromList(FakeSampoBackend.validPngBytes),
-    );
-    expect(savedPhotoPath, contains('repair_photos'));
-    final savedPhotoFile = File(savedPhotoPath);
-    expect(savedPhotoFile.existsSync(), isTrue);
-    expect(savedPhotoFile.lengthSync(), greaterThan(0));
-
-    final smokeRepair = PendingRepair(
-      localId: 'smoke-repair-${DateTime.now().microsecondsSinceEpoch}',
-      equipmentUuid: 'eq-smoke-1',
-      equipmentName: 'Компрессор Android Smoke',
-      startedAt: DateTime.now().toUtc(),
-      createdAt: DateTime.now().toUtc(),
-      comment: 'Android smoke ремонт с фото',
-      createComment: 'Android smoke ремонт с фото',
-      photoPaths: [savedPhotoPath],
-      ownerUuid: GlobalState.authUser?.uuid,
-      ownerServer: backend.baseUrl,
-    );
-    await dp.addPendingRepair(smokeRepair);
-    await dp.syncPendingRepairsFresh();
-    await _waitForCondition(
-      tester,
-      () =>
-          backend.requestsFor('/v1/repairs/', method: 'POST').isNotEmpty &&
-          backend.requests
-              .any((r) => r.method == 'POST' && r.path.endsWith('/photos')) &&
-          !dp.pendingRepairs.any((r) => r.localId == smokeRepair.localId),
-      reason: 'Ожидалось создание ремонта и загрузка фото из repair_photos/',
-    );
-    await RepairPhotoFiles.delete(savedPhotoPath);
-
-    // 4. Офлайн-осмотр -> сохранение в Hive -> возврат связи -> досылка очереди.
-    final postsBeforeOffline = backend
-        .requestsFor('/v1/company/fault_inspections/', method: 'POST')
-        .length;
-    API.simulateOffline = true;
-    final offlineScan = Scan(
-      equipmentUuid: 'eq-smoke-1',
-      resultStatus: 'closed',
-      comment: 'Офлайн-осмотр на Android',
-      ownerUuid: GlobalState.authUser?.uuid,
-      ownerServer: backend.baseUrl,
-      equipmentName: 'Компрессор Android Smoke',
-    );
-    await dp.addScan(offlineScan);
-    expect(dp.scanBox.containsKey(offlineScan.key()), isTrue);
-
-    API.simulateOffline = false;
-    API.retryConnectionNow();
-    await dp.syncScansFresh(requeuePendingNow: true);
-    await _waitForCondition(
-      tester,
-      () =>
-          backend
-                  .requestsFor('/v1/company/fault_inspections/', method: 'POST')
-                  .length >
-              postsBeforeOffline &&
-          !dp.scanBox.containsKey(offlineScan.key()),
-      reason: 'Офлайн-осмотр должен уйти на сервер и очиститься из scanBox',
-    );
-
-    // 5. Экран «Ошибки отправки» -> ScanConflictScreen -> PhotoViewerSheet.
-    final rejectedScan = Scan(
-      equipmentUuid: 'eq-smoke-1',
-      resultStatus: 'closed',
-      comment: 'Отклонённый осмотр с фото',
-      files: [base64Encode(FakeSampoBackend.validPngBytes)],
-      lastError: 'Осмотр отклонён сервером',
-      ownerUuid: GlobalState.authUser?.uuid,
-      ownerServer: backend.baseUrl,
-      equipmentName: 'Компрессор Android Smoke',
-    );
-    await dp.scanBox.put(rejectedScan.key(), rejectedScan);
-    dp.refreshRejectedScansCount();
-    await _pumpSteps(tester);
-
-    await _waitFor(tester, find.text(RejectedQueueStrings.bannerTitle));
-    await tester.tap(find.text(RejectedQueueStrings.bannerTitle));
-    await _waitFor(tester, find.byType(RejectedQueueScreen));
-    await tester.tap(find.text('Компрессор Android Smoke'));
-    await _waitFor(tester, find.byType(ScanConflictScreen));
-
-    final photoTiles = find.descendant(
-      of: find.byType(ScanConflictScreen),
-      matching: find.byType(Image),
-    );
-    final conflictScroll = find
-        .descendant(
-          of: find.byType(ScanConflictScreen),
-          matching: find.byWidgetPredicate(
-            (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
-          ),
-        )
-        .first;
-    if (photoTiles.evaluate().isEmpty) {
-      await tester.scrollUntilVisible(
-        photoTiles,
-        240,
-        scrollable: conflictScroll,
+      // Пропускаем онбординг именно в персональном accountStateBox учётки walker-1
+      // и отключаем фоновый push-сервис (чтобы Android 13+ не поднял системный диалог).
+      await GlobalState.dataProvider.ensureAccountScope(
+        'walker-1',
+        username: 'walker1',
       );
+      Settings.onboardingCompleted = true;
+      await GlobalState.dataProvider.ensureAccountScope(null);
+      Settings.pushEnabled = false;
+
+      // Выполняем вход через настоящий UI LoginScreen.
+      final loginScreen = find.byType(LoginScreen);
+      expect(loginScreen, findsOneWidget);
+      final fields = find.descendant(
+        of: loginScreen,
+        matching: find.byType(TextFormField),
+      );
+      await tester.enterText(fields.first, 'walker1');
+      await tester.enterText(fields.last, 'password123');
+      final submit = find.widgetWithText(ElevatedButton, Strings.login);
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await _waitFor(
+        tester,
+        find.byType(QRActions),
+        timeout: const Duration(seconds: 20),
+      );
+
+      // 2. Просмотр задач -> карточка оборудования -> открытие осмотра /qr_result -> отправка.
+      await tester.tap(find.text(Strings.tasks));
+      await _waitFor(tester, find.byType(EquipmentListScreen));
+      await _waitFor(tester, find.text('Компрессор Android Smoke'));
+      await tester.tap(find.text('Компрессор Android Smoke'));
+      await _waitFor(tester, find.byType(EquipmentDetailScreen));
+      // На EquipmentDetailScreen группы периодичностей по умолчанию свёрнуты.
+      await _waitFor(tester, find.text('Ежедневно'));
+      await tester.tap(find.text('Ежедневно'));
+      await _waitFor(tester, find.text('Сменный осмотр компрессора'));
+
+      // Возвращаемся на главную и открываем карточку осмотра /qr_result.
+      await tester.tap(find.byType(BackButton));
+      await _waitFor(tester, find.byType(EquipmentListScreen));
+      await tester.tap(find.byType(BackButton));
+      await _waitFor(tester, find.byType(QRActions));
+
+      final machine = GlobalState.dataProvider.inventoryRecords.firstWhere(
+        (e) => e.uuid == 'eq-smoke-1',
+      );
+      GoRouter.of(tester.element(find.byType(QRActions))).push(
+        '/qr_result',
+        extra: machine,
+      );
+      await _waitFor(tester, find.byType(QRResultScreen));
+
+      final commentField = find.byType(TextField).last;
+      await tester.ensureVisible(commentField);
+      await tester.enterText(commentField, 'Android smoke осмотр');
+      final sendBtn = find.text('Отправить');
+      await tester.ensureVisible(sendBtn);
+      await tester.tap(sendBtn);
+      await _waitFor(tester, find.text(DialogStrings.sendInspectionTitle));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(Dialog),
+          matching: find.text(DialogStrings.send),
+        ),
+      );
+      await _waitForGone(tester, find.byType(QRResultScreen));
+      await _waitFor(tester, find.byType(QRActions));
+
+      await GlobalState.dataProvider.syncScansFresh(requeuePendingNow: true);
+      await _waitForCondition(
+        tester,
+        () => backend
+            .requestsFor('/v1/company/fault_inspections/', method: 'POST')
+            .isNotEmpty,
+        reason: 'Ожидалась отправка осмотра на локальный сервер',
+      );
+
+      // 3. Реальная ФС Android: сохранение фото в repair_photos/ + отправка ремонта с фото.
+      final dp = GlobalState.dataProvider;
+      final savedPhotoPath = await RepairPhotoFiles.save(
+        Uint8List.fromList(FakeSampoBackend.validPngBytes),
+      );
+      expect(savedPhotoPath, contains('repair_photos'));
+      final savedPhotoFile = File(savedPhotoPath);
+      expect(savedPhotoFile.existsSync(), isTrue);
+      expect(savedPhotoFile.lengthSync(), greaterThan(0));
+
+      final smokeRepair = PendingRepair(
+        localId: 'smoke-repair-${DateTime.now().microsecondsSinceEpoch}',
+        equipmentUuid: 'eq-smoke-1',
+        equipmentName: 'Компрессор Android Smoke',
+        startedAt: DateTime.now().toUtc(),
+        createdAt: DateTime.now().toUtc(),
+        comment: 'Android smoke ремонт с фото',
+        createComment: 'Android smoke ремонт с фото',
+        photoPaths: [savedPhotoPath],
+        ownerUuid: GlobalState.authUser?.uuid,
+        ownerServer: backend.baseUrl,
+      );
+      await dp.addPendingRepair(smokeRepair);
+      await dp.syncPendingRepairsFresh();
+      await _waitForCondition(
+        tester,
+        () =>
+            backend.requestsFor('/v1/repairs/', method: 'POST').isNotEmpty &&
+            backend.requests
+                .any((r) => r.method == 'POST' && r.path.endsWith('/photos')) &&
+            !dp.pendingRepairs.any((r) => r.localId == smokeRepair.localId),
+        reason: 'Ожидалось создание ремонта и загрузка фото из repair_photos/',
+      );
+      await RepairPhotoFiles.delete(savedPhotoPath);
+
+      // 4. Офлайн-осмотр -> сохранение в Hive -> возврат связи -> досылка очереди.
+      final postsBeforeOffline = backend
+          .requestsFor('/v1/company/fault_inspections/', method: 'POST')
+          .length;
+      API.simulateOffline = true;
+      final offlineScan = Scan(
+        equipmentUuid: 'eq-smoke-1',
+        resultStatus: 'closed',
+        comment: 'Офлайн-осмотр на Android',
+        ownerUuid: GlobalState.authUser?.uuid,
+        ownerServer: backend.baseUrl,
+        equipmentName: 'Компрессор Android Smoke',
+      );
+      await dp.addScan(offlineScan);
+      expect(dp.scanBox.containsKey(offlineScan.key()), isTrue);
+
+      API.simulateOffline = false;
+      API.retryConnectionNow();
+      await dp.syncScansFresh(requeuePendingNow: true);
+      await _waitForCondition(
+        tester,
+        () =>
+            backend
+                    .requestsFor('/v1/company/fault_inspections/',
+                        method: 'POST')
+                    .length >
+                postsBeforeOffline &&
+            !dp.scanBox.containsKey(offlineScan.key()),
+        reason: 'Офлайн-осмотр должен уйти на сервер и очиститься из scanBox',
+      );
+
+      // 5. Экран «Ошибки отправки» -> ScanConflictScreen -> PhotoViewerSheet.
+      final rejectedScan = Scan(
+        equipmentUuid: 'eq-smoke-1',
+        resultStatus: 'closed',
+        comment: 'Отклонённый осмотр с фото',
+        files: [base64Encode(FakeSampoBackend.validPngBytes)],
+        lastError: 'Осмотр отклонён сервером',
+        ownerUuid: GlobalState.authUser?.uuid,
+        ownerServer: backend.baseUrl,
+        equipmentName: 'Компрессор Android Smoke',
+      );
+      await dp.scanBox.put(rejectedScan.key(), rejectedScan);
+      dp.refreshRejectedScansCount();
+      await _pumpSteps(tester);
+
+      await _waitFor(tester, find.text(RejectedQueueStrings.bannerTitle));
+      await tester.tap(find.text(RejectedQueueStrings.bannerTitle));
+      await _waitFor(tester, find.byType(RejectedQueueScreen));
+      await tester.tap(find.text('Компрессор Android Smoke'));
+      await _waitFor(tester, find.byType(ScanConflictScreen));
+
+      final photoTiles = find.descendant(
+        of: find.byType(ScanConflictScreen),
+        matching: find.byType(Image),
+      );
+      final conflictScroll = find
+          .descendant(
+            of: find.byType(ScanConflictScreen),
+            matching: find.byWidgetPredicate(
+              (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+            ),
+          )
+          .first;
+      if (photoTiles.evaluate().isEmpty) {
+        await tester.scrollUntilVisible(
+          photoTiles,
+          240,
+          scrollable: conflictScroll,
+        );
+      }
+      final photoTile = photoTiles.first;
+      await tester.ensureVisible(photoTile);
+      await _pumpSteps(tester, count: 2);
+      await tester.tap(photoTile);
+      await _waitFor(tester, find.byKey(const ValueKey('photo_viewer_sheet')));
+      expect(find.byType(Dialog), findsNothing);
+    } finally {
+      // `app.main()` вызывает `_installErrorHandlers()`, меняя `ErrorWidget.builder`
+      // и обработчики ошибок. Восстанавливаем их внутри тела теста (до
+      // `_verifyErrorWidgetBuilderUnset`, который выполняется раньше `addTearDown`).
+      ErrorWidget.builder = savedErrorWidgetBuilder;
+      FlutterError.onError = savedOnError;
+      PlatformDispatcher.instance.onError = savedPlatformOnError;
     }
-    final photoTile = photoTiles.first;
-    await tester.ensureVisible(photoTile);
-    await _pumpSteps(tester, count: 2);
-    await tester.tap(photoTile);
-    await _waitFor(tester, find.byKey(const ValueKey('photo_viewer_sheet')));
-    expect(find.byType(Dialog), findsNothing);
   });
 }
 
