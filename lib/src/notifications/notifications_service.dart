@@ -55,6 +55,30 @@ class NotificationsService {
   static const Duration _keepaliveCheckInterval = Duration(seconds: 60);
 
   bool _disposed = false;
+  bool _hadStreamDisconnect = false;
+
+  /// Интервал склейки сигналов на обновление задач (переопределяется в тестах).
+  @visibleForTesting
+  static Duration taskSyncDebounceDuration = const Duration(seconds: 1);
+
+  /// Событие `notification` в SSE затрагивает очередь задач обходчика
+  /// (бэкенд `04a8858`): `new_task` (включая `action == 'delete'` без
+  /// `notification_uuid`), `assigned_inspection` (назначение и снятие
+  /// `problem_unassigned`) и `inspection_high_priority`.
+  ///
+  /// Служебные отметки прочтения (`read`, `read_all`, `clear_all`) список
+  /// задач не меняют и лишний `syncTasks()` не запускают.
+  static bool shouldSyncTasksForNotificationEvent(Object? raw) {
+    if (raw is! Map) return false;
+    final action = raw['action']?.toString();
+    if (action == 'read' || action == 'read_all' || action == 'clear_all') {
+      return false;
+    }
+    final type = raw['notification_type']?.toString();
+    return type == NotificationTypes.newTask ||
+        type == NotificationTypes.assignedInspection ||
+        type == NotificationTypes.inspectionHighPriority;
+  }
 
   /// Координация перечитываний списка. Список перечитывают сразу несколько
   /// источников: in-app SSE, foreground-сервис (через sendDataToMain),
@@ -137,6 +161,13 @@ class NotificationsService {
 
   void _onForegroundData(Object data) {
     if (data is Map && data['type'] == 'sse_event') {
+      if (shouldSyncTasksForNotificationEvent(data['data'])) {
+        _syncTasksOnSignal();
+      }
+      refreshList();
+    }
+    if (data is Map && data['type'] == 'sse_reconnected') {
+      _syncTasksOnSignal();
       refreshList();
     }
     if (data is Map && data['type'] == 'repair_changed') {
@@ -602,6 +633,14 @@ class NotificationsService {
       _streamHandle = handle;
       _lastSseActivity = DateTime.now();
       _ensureKeepalive();
+      final isReconnect = _hadStreamDisconnect;
+      _hadStreamDisconnect = false;
+      if (isReconnect) {
+        // Поток восстановился после обрыва: перечитываем ленту и очередь
+        // задач целиком (не трогая локальные неотправленные очереди и фото).
+        unawaited(refreshList());
+        _syncTasksOnSignal();
+      }
       _streamSubscription = handle.response.stream
           .transform(utf8.decoder)
           .transform(const LineSplitter())
@@ -690,8 +729,33 @@ class NotificationsService {
     // справочники. Поток переподключится сам — уже с новой областью.
     if (_isAccessChanged(dataStr)) {
       GlobalState.dataProvider.refreshAccess();
+    } else if (_shouldSyncTasksFromDataStr(dataStr)) {
+      _syncTasksOnSignal();
     }
     refreshList();
+  }
+
+  static bool _shouldSyncTasksFromDataStr(String dataStr) {
+    try {
+      return shouldSyncTasksForNotificationEvent(jsonDecode(dataStr));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Прогоняет одно SSE-событие в тестах без поднятия сокета.
+  @visibleForTesting
+  void handleSseEventForTest(String event, String dataStr) =>
+      _dispatchSseEvent(event, dataStr);
+
+  /// Прогоняет сообщение от фонового изолята в тестах.
+  @visibleForTesting
+  void handleForegroundDataForTest(Object data) => _onForegroundData(data);
+
+  /// Помечает, что поток уже обрывался (для проверки логики переподключения).
+  @visibleForTesting
+  void markStreamDisconnectedForTest() {
+    _hadStreamDisconnect = true;
   }
 
   /// Событие — «доступ изменился» (`action: access_changed`).
@@ -731,6 +795,28 @@ class NotificationsService {
 
   Timer? _repairSyncDebounce;
   Timer? _pprSyncDebounce;
+  Timer? _taskSyncDebounce;
+
+  /// Обновляет очередь задач целиком (`syncTasks`) при событиях SSE
+  /// (`new_task`, `assigned_inspection`, `inspection_high_priority`) и после
+  /// переподключения потока, со склейкой серии событий.
+  ///
+  /// Локальные очереди отправки (`scanBox`, `periodicTaskBox`,
+  /// `pendingRepairBox`, `scanUsageBox`) и черновики камеры не затрагиваются.
+  void _syncTasksOnSignal() {
+    if (!GlobalState.isAuthorized) return;
+    _taskSyncDebounce?.cancel();
+    _taskSyncDebounce = Timer(taskSyncDebounceDuration, () async {
+      if (_disposed || !GlobalState.isAuthorized) return;
+      try {
+        final provider = GlobalState.dataProvider;
+        final generation = provider.cacheGeneration;
+        await provider.syncTasks(generation: generation);
+      } catch (e) {
+        debugPrint('Failed to sync tasks on SSE signal: $e');
+      }
+    });
+  }
 
   /// `ppr_changed` — перечитать ППР, затем задачи: их осмотры догружает
   /// [DataProvider.syncTasks]. Склейка в 1 с, как у ремонтов: закрытие
@@ -790,6 +876,7 @@ class NotificationsService {
   }
 
   void _scheduleReconnect({Duration delay = const Duration(seconds: 5)}) {
+    _hadStreamDisconnect = true;
     _disconnectStream();
     if (_disposed || !GlobalState.isAuthorized) return;
     if (!settings.value.realtimeEnabled ||
@@ -821,12 +908,15 @@ class NotificationsService {
     _repairSyncDebounce = null;
     _pprSyncDebounce?.cancel();
     _pprSyncDebounce = null;
+    _taskSyncDebounce?.cancel();
+    _taskSyncDebounce = null;
     _disconnectStream();
     _detachForegroundListener();
   }
 
   void onLogout() {
     dispose();
+    _hadStreamDisconnect = false;
     isLoading.value = false;
     notifications.value = const [];
     unreadCount.value = 0;

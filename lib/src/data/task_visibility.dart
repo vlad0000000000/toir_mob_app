@@ -27,9 +27,14 @@ bool isTaskInMyScope(
   if (profile == null) return true;
   if (access.isShared) return true;
   if (access.inspectorUuid == userUuid) return true;
+  if (access.problemDirectionMode == TaskAccess.problemModeNone) return false;
+  final hasDirections =
+      access.directions.isNotEmpty || access.direction != null;
+  if (profile.allDirections && hasDirections) return true;
   final myDirection = profile.direction?.uuid;
   if (myDirection == null) return false;
-  return access.directions.any((ref) => ref.uuid == myDirection);
+  return access.directions.any((ref) => ref.uuid == myDirection) ||
+      access.direction?.uuid == myDirection;
 }
 
 /// Плановую задачу можно выполнить: она в моей области и сервер разрешает
@@ -90,18 +95,32 @@ bool? isTaskDoneByMe(TaskAccess? access, String userUuid) {
   return inspector == userUuid;
 }
 
-/// Подпись к задаче в списке, если она не очевидна: общая задача или чужое
-/// направление (видно при праве «Все направления» или после смены
-/// направления у взятой задачи). Своё направление не подписываем — это
-/// каждая вторая строка, шум.
-///
-/// `null` — подписывать нечего.
+/// Подпись к задаче в списке:
+/// - для разовой задачи «Проблема» без направления (`problem_direction_mode ==
+///   'none'`) — [notSelectedLabel] («Не выбрано»);
+/// - для разовой задачи «Проблема» с направлением (`problem_direction_mode ==
+///   'single'`) — всегда имя направления (или `null`, если имя пусто);
+/// - для обычных плановых задач (`problem_direction_mode == null`) — «Общая
+///   задача» либо чужое направление (`null` для своего направления).
 String? taskScopeLabel(
   TaskAccess? access, {
   required AccessProfile? profile,
   required String sharedLabel,
+  String notSelectedLabel = 'Не выбрано',
 }) {
   if (access == null || access.directionScope == null) return null;
+  if (access.problemDirectionMode == TaskAccess.problemModeNone) {
+    return notSelectedLabel;
+  }
+  if (access.problemDirectionMode == TaskAccess.problemModeSingle) {
+    final directName = access.direction?.name.trim() ?? '';
+    if (directName.isNotEmpty) return directName;
+    for (final ref in access.directions) {
+      final name = ref.name.trim();
+      if (name.isNotEmpty) return name;
+    }
+    return null;
+  }
   if (access.isShared) return sharedLabel;
   final myDirection = profile?.direction?.uuid;
   if (access.directions.any((ref) => ref.uuid == myDirection)) return null;

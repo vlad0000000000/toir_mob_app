@@ -77,17 +77,33 @@ class NotificationFormatters {
     return 'Новых: $newTasks${sep}Назначенных: $assigned${sep}Просроченных: $overdue';
   }
 
+  /// Показывать ли строку «Исполнитель» в карточке и деталях уведомления.
+  ///
+  /// Скрываем у сводки по задачам и у отцеплённого уведомления о снятии
+  /// назначения по проблеме (`problem_unassigned`, бэкенд `04a8858`), где
+  /// подстановка собственного направления обходчика вводила бы в заблуждение.
+  static bool shouldShowExecutor(AppNotification n) =>
+      n.notificationType != NotificationTypes.summaryTask &&
+      !n.isDetachedUnassigned;
+
   static String executorLabel(AppNotification n) {
+    if (!shouldShowExecutor(n)) return '';
     // 1) Конкретный человек (исполнитель/ответственный) — топ-приоритет.
     if (n.responsibleUserFullname != null &&
         n.responsibleUserFullname!.isNotEmpty) {
       return 'Исполнитель: ${n.responsibleUserFullname}';
     }
-    // 2) Роль из payload. Сервер может класть её в несколько мест в
-    // зависимости от типа уведомления — обходим все известные.
+    // 2) Роль / направление из payload. Сервер может класть её в несколько
+    // мест в зависимости от типа уведомления — обходим все известные.
     final role = _extractRoleName(n.payload);
     if (role != null && role.isNotEmpty) {
       return 'Исполнитель: $role';
+    }
+    // Для снятия назначения без явного исполнителя/роли в payload никогда не
+    // подставляем собственное направление текущего пользователя.
+    if (n.status == NotificationStatuses.unassigned ||
+        n.payload['unassigned'] is Map) {
+      return '';
     }
     // 3) Фоллбэк — направление текущего пользователя. По ТЗ для «Новой
     // задачи» исполнитель = направление, которому адресовано уведомление;
@@ -113,7 +129,8 @@ class NotificationFormatters {
     // Прямые ключи
     final direct = _readName(payload['role']) ??
         _readName(payload['target_role']) ??
-        _readName(payload['custom_role']);
+        _readName(payload['custom_role']) ??
+        _readName(payload['direction']);
     if (direct != null) return direct;
 
     // Внутри task / inspection
@@ -122,7 +139,8 @@ class NotificationFormatters {
       if (nested is Map<String, dynamic>) {
         final r = _readName(nested['role']) ??
             _readName(nested['custom_role']) ??
-            _readName(nested['target_role']);
+            _readName(nested['target_role']) ??
+            _readName(nested['direction']);
         if (r != null) return r;
         // Список custom_roles — берём первую с name
         final list = nested['custom_roles'];

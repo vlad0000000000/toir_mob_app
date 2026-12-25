@@ -46,6 +46,18 @@ class AppNotification {
     return uuid == null || (uuid is String && uuid.isEmpty);
   }
 
+  /// Отцеплённое системное уведомление «С вас снято назначение по задаче
+  /// «Проблема».» (бэкенд `04a8858`, `entity_type = problem_unassigned`):
+  /// без оборудования, без осмотра и без права перехода — при тапе только
+  /// отмечается прочитанным, карточка деталей не открывается.
+  bool get isDetachedUnassigned =>
+      notificationType == NotificationTypes.assignedInspection &&
+      (status == NotificationStatuses.unassigned ||
+          payload['unassigned'] is Map) &&
+      (equipmentUuid == null || equipmentUuid!.isEmpty) &&
+      (inspectionUuid == null || inspectionUuid!.isEmpty) &&
+      !canOpenTarget;
+
   AppNotification({
     required this.uuid,
     required this.notificationType,

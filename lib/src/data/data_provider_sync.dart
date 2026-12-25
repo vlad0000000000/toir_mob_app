@@ -195,7 +195,7 @@ extension DataProviderSync on DataProvider {
           since: since,
           fullPass: fullPass,
           guard: _guardPagingLimit,
-          onAccessChanged: syncAccessProfile,
+          onAccessChanged: _onSyncAccessChanged,
         );
         return (
           window: (
@@ -218,7 +218,7 @@ extension DataProviderSync on DataProvider {
       since: since,
       fullPass: fullPass,
       guard: _guardPagingLimit,
-      onAccessChanged: syncAccessProfile,
+      onAccessChanged: _onSyncAccessChanged,
     );
     return (window: window, components: null);
   }
@@ -332,7 +332,7 @@ extension DataProviderSync on DataProvider {
       since: DateTime.utc(1970),
       fullPass: true,
       guard: _guardPagingLimit,
-      onAccessChanged: syncAccessProfile,
+      onAccessChanged: _onSyncAccessChanged,
     );
     final all = window.items;
     await _commit(generation, 'Неисправности', () async {
@@ -366,7 +366,7 @@ extension DataProviderSync on DataProvider {
         since: cursor.subtract(DataProvider.syncOverlap),
         fullPass: false,
         guard: _guardPagingLimit,
-        onAccessChanged: syncAccessProfile,
+        onAccessChanged: _onSyncAccessChanged,
       );
     } on SyncWindowRejected {
       _syncLog.warning(
@@ -559,7 +559,7 @@ extension DataProviderSync on DataProvider {
       since: DateTime.utc(1970),
       fullPass: true,
       guard: _guardPagingLimit,
-      onAccessChanged: syncAccessProfile,
+      onAccessChanged: _onSyncAccessChanged,
     );
     final all = window.items;
     return _commit(generation, 'ЗИП', () async {
@@ -636,7 +636,7 @@ extension DataProviderSync on DataProvider {
         since: cursor.subtract(DataProvider.syncOverlap),
         fullPass: false,
         guard: _guardPagingLimit,
-        onAccessChanged: syncAccessProfile,
+        onAccessChanged: _onSyncAccessChanged,
       );
     } on SyncWindowRejected {
       // Курсор из будущего или часы сервера сдвинулись назад — сбрасываем
@@ -843,7 +843,7 @@ extension DataProviderSync on DataProvider {
       since: DateTime.utc(1970),
       fullPass: true,
       guard: _guardPagingLimit,
-      onAccessChanged: syncAccessProfile,
+      onAccessChanged: _onSyncAccessChanged,
     );
     return (window.items, window.syncUntil);
   }
@@ -883,7 +883,7 @@ extension DataProviderSync on DataProvider {
         since: cursor,
         fullPass: false,
         guard: _guardPagingLimit,
-        onAccessChanged: syncAccessProfile,
+        onAccessChanged: _onSyncAccessChanged,
       );
       if (window.syncUntil == null) {
         if (!isStaleCacheGeneration(generation)) _repairsCursor = null;
@@ -1245,7 +1245,22 @@ extension DataProviderSync on DataProvider {
   /// [generation] — поколение кэша всего вызова «ППР → задачи» (ревью
   /// 01.12.2026): учётка сменилась после ППР — проход задач не начинается,
   /// иначе итог ППР прежней учётки снял бы готовность у новой.
-  Future<void> syncTasks({bool? pprLoaded, int? generation}) async {
+  /// Реакция на `resync_required` (`access_changed`) при синхронизации
+  /// справочников: перечитывает профиль доступа и целиком обновляет очередь
+  /// задач (`taskBox`), не затрагивая локальные неотправленные очереди и фото.
+  Future<void> _onSyncAccessChanged() async {
+    final generation = cacheGeneration;
+    await syncAccessProfile();
+    if (!isStaleCacheGeneration(generation)) {
+      unawaited(syncTasks(generation: generation));
+    }
+  }
+
+  Future<void> syncTasks({
+    bool? pprLoaded,
+    int? generation,
+    int resyncAttempt = 0,
+  }) async {
     final passGeneration = generation ?? cacheGeneration;
     if (isStaleCacheGeneration(passGeneration)) return;
     _isLoading = true;
@@ -1342,6 +1357,20 @@ extension DataProviderSync on DataProvider {
         tasksSyncFailed = partial;
         tasksRevision.value++;
       }
+    } on SyncAccessChanged catch (e) {
+      if (resyncAttempt < 1 && !isStaleCacheGeneration(passGeneration)) {
+        if (e.isAccessChanged) {
+          await syncAccessProfile();
+        }
+        await syncTasks(
+          pprLoaded: pprLoaded,
+          generation: passGeneration,
+          resyncAttempt: resyncAttempt + 1,
+        );
+        return;
+      }
+      if (!isStaleCacheGeneration(passGeneration)) tasksSyncFailed = true;
+      _syncLog.warning('Tasks sync resync_required retry exhausted: $e');
     } catch (e, stack) {
       if (!isStaleCacheGeneration(passGeneration)) tasksSyncFailed = true;
       _syncLog.severe('Error syncing tasks: $e\n$stack');

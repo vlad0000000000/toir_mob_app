@@ -237,6 +237,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     // ответа — до 8 секунд при плохой связи, — а неудача терялась молча.
     if (!n.isRead) unawaited(_service.markRead(n.uuid));
     if (!mounted) return;
+    // Отцеплённое уведомление «С вас снято назначение по задаче «Проблема».»
+    // (бэкенд `04a8858`): не привязано ни к оборудованию, ни к осмотру —
+    // только отмечаем прочитанным, карточку деталей не открываем.
+    if (n.isDetachedUnassigned) return;
     // Уведомление про ремонт ведёт прямо в карточку ремонта: показывать
     // вместо неё сводку было бы лишним шагом — обходчику нужно доработать
     // ремонт, а не прочитать о нём.
@@ -341,11 +345,16 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                         ],
                       ),
                       const SizedBox(height: AppConstants.spacingMD),
-                      // «Исполнитель» в сводке по задачам не имеет смысла —
-                      // скрываем по просьбе заказчика.
-                      if (n.notificationType != NotificationTypes.summaryTask)
-                        _metaRow(Icons.person_outline,
-                            NotificationFormatters.executorLabel(n)),
+                      // «Исполнитель» в сводке по задачам и в отцеплённом
+                      // уведомлении о снятии с проблемы не имеет смысла —
+                      // скрываем.
+                      if (NotificationFormatters.shouldShowExecutor(n))
+                        Builder(builder: (_) {
+                          final executor =
+                              NotificationFormatters.executorLabel(n);
+                          if (executor.isEmpty) return const SizedBox.shrink();
+                          return _metaRow(Icons.person_outline, executor);
+                        }),
                       Builder(builder: (_) {
                         // Для уведомлений о назначении осмотра: показываем дату
                         // создания самого осмотра (приходит в payload), а ниже

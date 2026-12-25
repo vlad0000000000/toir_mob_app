@@ -28,6 +28,20 @@ bool isCurrentScheduledTask(Map<String, dynamic> json, DateTime now) {
   return now.isBefore(created.add(period));
 }
 
+/// Безопасно разбирает список задач из ответа `GET /v1/company/fault_inspections/`.
+/// Если сервер вернул объект `{resync_required: true}` вместо массива —
+/// переводим в [SyncAccessChanged], а не падаем с `TypeError`.
+List<dynamic> _decodeTaskListResponse(
+  dynamic decoded, {
+  required String endpointName,
+}) {
+  if (decoded is List<dynamic>) return decoded;
+  if (parseResyncRequired(decoded)) {
+    throw SyncAccessChanged(reason: parseResyncReason(decoded));
+  }
+  throw FormatException('Unexpected task list response for $endpointName');
+}
+
 extension TaskApi on API {
   /// Открытые задачи текущего обходчика — одним из двух видов назначения.
   ///
@@ -78,13 +92,17 @@ extension TaskApi on API {
     if (response.statusCode == 200 || response.statusCode == 201) {
       const utf8Decoder = Utf8Decoder(allowMalformed: true);
       final decodedBytes = utf8Decoder.convert(response.bodyBytes);
-      final List<dynamic> data = jsonDecode(decodedBytes);
+      final data = _decodeTaskListResponse(
+        jsonDecode(decodedBytes),
+        endpointName: 'open tasks',
+      );
       var scheduled = data
           .where((json) {
-            return (json['result_status'] as String) == 'open' &&
+            return json is Map<String, dynamic> &&
+                json['result_status'] == 'open' &&
                 json[byInspector ? 'inspector' : 'responsible_user'] != null;
           })
-          .map((json) => Task.fromJson(json))
+          .map((json) => Task.fromJson(json as Map<String, dynamic>))
           .toList();
       return scheduled;
     } else {
@@ -140,7 +158,10 @@ extension TaskApi on API {
       final now = DateTime.now().toUtc();
       const utf8Decoder = Utf8Decoder(allowMalformed: true);
       final decodedBytes = utf8Decoder.convert(response.bodyBytes);
-      final List<dynamic> data = jsonDecode(decodedBytes);
+      final data = _decodeTaskListResponse(
+        jsonDecode(decodedBytes),
+        endpointName: 'scheduled tasks',
+      );
       final scheduled = [
         for (final json in data)
           if (json is Map<String, dynamic> && isCurrentScheduledTask(json, now))
@@ -193,8 +214,10 @@ extension TaskApi on API {
     }
 
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
-    final List<dynamic> data =
-        jsonDecode(utf8Decoder.convert(response.bodyBytes));
+    final data = _decodeTaskListResponse(
+      jsonDecode(utf8Decoder.convert(response.bodyBytes)),
+      endpointName: 'returned tasks',
+    );
     final tasks = <Task>[];
     for (final json in data) {
       if (json is! Map<String, dynamic>) continue;

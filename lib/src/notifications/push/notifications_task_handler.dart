@@ -201,6 +201,7 @@ class NotificationsTaskHandler extends TaskHandler {
   String _installationId = '';
 
   bool _stopped = false;
+  bool _hasConnectedOnce = false;
   int _nextNotificationId = 1000;
 
   /// Окно дедупа по ключу `notification_uuid|status`. SSE может слать один и
@@ -216,6 +217,7 @@ class NotificationsTaskHandler extends TaskHandler {
 
   @override
   Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
+    _hasConnectedOnce = false;
     _baseUrl =
         (await FlutterForegroundTask.getData<String>(key: 'sse_base_url') ?? '')
             .trim();
@@ -244,6 +246,7 @@ class NotificationsTaskHandler extends TaskHandler {
   @override
   Future<void> onDestroy(DateTime timestamp) async {
     _stopped = true;
+    _hasConnectedOnce = false;
     _reconnectTimer?.cancel();
     _announcementTimer?.cancel();
     _announcementTimer = null;
@@ -422,6 +425,13 @@ class NotificationsTaskHandler extends TaskHandler {
       _unauthorizedAttempts = 0;
       _lastSseActivity = DateTime.now();
       _ensureKeepalive();
+      final isReconnect = _hasConnectedOnce;
+      _hasConnectedOnce = true;
+      if (isReconnect) {
+        try {
+          FlutterForegroundTask.sendDataToMain({'type': 'sse_reconnected'});
+        } catch (_) {}
+      }
       // Важное объявление, вышедшее, пока потока не было, — тоже пушем.
       unawaited(_pushImportantAnnouncements());
       _sseSub = response.stream

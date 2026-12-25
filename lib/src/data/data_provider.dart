@@ -806,6 +806,7 @@ class DataProvider {
         task.access,
         profile: accessProfile.value,
         sharedLabel: TaskScopeStrings.shared,
+        notSelectedLabel: TaskScopeStrings.notSelected,
       );
 
   /// Задача текущего пользователя. В отличие от [_isTaskAvailable] работает

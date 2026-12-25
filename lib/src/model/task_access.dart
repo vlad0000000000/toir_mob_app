@@ -48,6 +48,17 @@ class TaskAccess {
   /// осмотре полем `review_revision` (`Scan.reviewRevision`).
   final int reviewRevision;
 
+  /// Режим направления для разовой задачи «Проблема» (`'none'` | `'single'`,
+  /// бэкенд `04a8858`). `null` — обычная периодическая/плановая задача.
+  ///
+  /// Сервер намеренно сохраняет `direction_scope: 'all'` при `'none'` ради
+  /// старых клиентов, поэтому [problemDirectionMode] имеет приоритет над
+  /// [directionScope] при определении [isShared] и подписи списка задач.
+  final String? problemDirectionMode;
+
+  /// Основное направление экземпляра (`json['direction']`, бэкенд `04a8858`).
+  final AccessRef? direction;
+
   const TaskAccess({
     this.inspectorUuid,
     this.directionScope,
@@ -57,14 +68,21 @@ class TaskAccess {
     this.returnComment,
     this.returnedBy,
     this.reviewRevision = 0,
+    this.problemDirectionMode,
+    this.direction,
   });
 
   static const String scopeAll = 'all';
+  static const String problemModeNone = 'none';
+  static const String problemModeSingle = 'single';
   static const String actionExecute = 'execute';
   static const String actionEdit = 'edit';
 
   /// Общая задача компании — её выполняет любой, у кого есть право.
-  bool get isShared => directionScope == scopeAll;
+  /// Разовая задача «Проблема» (`problemDirectionMode != null`) никогда не
+  /// считается общей, даже если старое поле `directionScope` равно `'all'`.
+  bool get isShared =>
+      problemDirectionMode == null && directionScope == scopeAll;
 
   /// Экземпляр периодической задачи, а не прямой осмотр. Сервер отдаёт
   /// `direction_scope` только экземплярам (`is_task_instance`), и смысл
@@ -94,6 +112,11 @@ class TaskAccess {
     final review = json['review'];
     final returnedBy = review is Map ? review['returned_by'] : null;
     final revision = review is Map ? review['revision'] : null;
+    final rawProblemMode = json['problem_direction_mode'];
+    final problemMode =
+        rawProblemMode is String && rawProblemMode.trim().isNotEmpty
+            ? rawProblemMode.trim()
+            : null;
     return TaskAccess(
       inspectorUuid: uuid is String && uuid.isNotEmpty ? uuid : null,
       directionScope: json['direction_scope'] as String?,
@@ -106,6 +129,8 @@ class TaskAccess {
       returnComment: review is Map ? review['return_comment'] as String? : null,
       returnedBy: returnedBy is Map ? returnedBy['fullname'] as String? : null,
       reviewRevision: revision is int ? revision : 0,
+      problemDirectionMode: problemMode,
+      direction: AccessRef.fromJson(json['direction']),
     );
   }
 
@@ -118,12 +143,16 @@ class TaskAccess {
         if (returnComment != null) 'return_comment': returnComment,
         if (returnedBy != null) 'returned_by': returnedBy,
         if (reviewRevision != 0) 'review_revision': reviewRevision,
+        if (problemDirectionMode != null)
+          'problem_direction_mode': problemDirectionMode,
+        if (direction != null) 'direction': direction!.toJson(),
       };
 
   /// Разбор строки из Hive ([encode]). Поля возврата у записей прошлой
   /// версии отсутствуют — значит «не возвращено», как и было.
   factory TaskAccess.fromJson(Map<String, dynamic> json) {
     final revision = json['review_revision'];
+    final rawProblemMode = json['problem_direction_mode'];
     return TaskAccess(
       inspectorUuid: json['inspector_uuid'] as String?,
       directionScope: json['direction_scope'] as String?,
@@ -136,6 +165,11 @@ class TaskAccess {
       returnComment: json['return_comment'] as String?,
       returnedBy: json['returned_by'] as String?,
       reviewRevision: revision is int ? revision : 0,
+      problemDirectionMode:
+          rawProblemMode is String && rawProblemMode.trim().isNotEmpty
+              ? rawProblemMode.trim()
+              : null,
+      direction: AccessRef.fromJson(json['direction']),
     );
   }
 

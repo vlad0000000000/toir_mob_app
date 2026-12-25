@@ -177,10 +177,11 @@ class NotificationCard extends StatelessWidget {
   String _executorOrCreated(AppNotification n) {
     final created =
         DateFormat('dd.MM.yyyy HH:mm').format(CompanyTime.of(n.createdAt));
-    if (n.notificationType == NotificationTypes.summaryTask) {
+    if (!NotificationFormatters.shouldShowExecutor(n)) {
       return created;
     }
     final executor = NotificationFormatters.executorLabel(n);
+    if (executor.isEmpty) return created;
     return '$executor  •  $created';
   }
 }
