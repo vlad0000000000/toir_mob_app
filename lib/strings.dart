@@ -1429,6 +1429,9 @@ class TaskScopeStrings {
   /// Задача без направления: её может выполнить любой обходчик компании, и
   /// первым её закроет кто-то один — подпись нужна, чтобы это было понятно.
   static const String shared = 'Общая задача';
+
+  /// Разовая задача «Проблема» без направления (`problem_direction_mode == 'none'`).
+  static const String notSelected = 'Не выбрано';
 }
 
 /// Предупреждение при скане QR оборудования не из подразделений обходчика.
@@ -2227,4 +2230,46 @@ class RejectedQueueStrings {
       'Не удалось удалить черновик. Попробуйте ещё раз.';
   static const String repairDiscardUpdateFailed =
       'Не удалось отменить правку. Попробуйте ещё раз.';
+}
+
+/// Подписи и сообщения выбора направления и разрешения конфликтов задач по
+/// проблеме (бэкенд `04a8858`).
+class ProblemDirectionStrings {
+  ProblemDirectionStrings._();
+
+  static const String title = 'Направление';
+  static const String notSelected = 'Не выбрано';
+  static const String notSelectedOption = 'Не выбрано (без направления)';
+  static const String noAvailable = 'Нет доступных';
+  static const String searchHint = 'Поиск по направлению';
+  static const String nothingFound = 'Ничего не найдено';
+
+  static const String directionChangedTitle = 'Направление больше недоступно';
+  static String directionChangedBody(String name) =>
+      'Направление «$name» отключили или удалили. Выберите другое направление '
+      'или отправьте проблему без направления.';
+
+  static const String faultChangedTitle = 'Неисправность больше недоступна';
+  static String faultChangedBody(String title) =>
+      'Типовую неисправность «$title» отключили или удалили. Выберите другую '
+      'неисправность или укажите «Другое».';
+
+  static const String invalidDirectionError =
+      'Выбранное направление больше недоступно';
+  static const String invalidDirectionHint =
+      'Направление отключили или удалили. Выберите другое направление или '
+      'отправьте проблему без направления — администратор распределит её сам.';
+  static const String pickAnotherDirection = 'Выбрать другое направление';
+
+  static const String invalidProblemReportError =
+      'Выбранная неисправность больше недоступна';
+  static const String invalidProblemReportHint =
+      'Типовую неисправность отключили или удалили. Выберите другую активную '
+      'неисправность этого оборудования или переоформите проблему как «Другое» '
+      '— комментарий и фото сохранятся.';
+  static const String replaceProblem = 'Заменить неисправность';
+  static const String replaceProblemOtherTitle = 'Переоформить как «Другое»';
+  static const String replaceProblemSaveAndSend = 'Сохранить и отправить';
+  static const String taskPhotoLimitExceededError =
+      'К задаче можно прикрепить не более 3 фотографий';
 }

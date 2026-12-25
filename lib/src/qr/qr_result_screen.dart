@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -25,6 +26,7 @@ import '../../src/widgets/spare_part_consumption.dart';
 import '../../strings.dart';
 import '../exceptions/app_exceptions.dart';
 import '../model/component_target.dart';
+import '../model/problem_direction_option.dart';
 import '../model/repair.dart';
 import '../model/typical_problem.dart';
 import '../model/usage_update.dart';
@@ -85,6 +87,9 @@ class _QRResultScreenState extends State<QRResultScreen>
   /// Компонент осмотра на весь пакет (бэкенд `c5d685d`). `null` — всё
   /// оборудование или цель задачи без уточнения.
   final componentController = AnyController<EquipmentComponentItem>();
+
+  /// Направление для задачи «Проблема» (бэкенд `04a8858`). `null` — «Не выбрано».
+  final directionController = AnyController<ProblemDirectionOption>();
   final equipmentController = EquipmentDetailController();
   final usageController = AnyController<List<UsageUpdate>>();
   final usageCommitter = UsageDraftCommitter();
@@ -696,29 +701,41 @@ class _QRResultScreenState extends State<QRResultScreen>
 
     final canCreateDirectInspection =
         GlobalState.dataProvider.sectionAccess.inspection;
+    final useUnifiedProblemTask =
+        GlobalState.dataProvider.problemDirectionsSupported;
+    final chosenDirection =
+        useUnifiedProblemTask ? directionController.value : null;
+    final createsProblem =
+        (hasDesc && hasOtherProblem && hasPriority) || hasTypicalProblem;
     if (canCreateDirectInspection &&
-        ((hasDesc && hasOtherProblem && hasPriority) ||
-            (hasTypicalProblem) ||
+        (createsProblem ||
             ((hasDesc || (images.isNotEmpty && maintenanceUsage == null)) &&
                 !hasOtherProblem &&
                 !hasPriority &&
                 !hasTypicalProblem &&
                 !hasTasks))) {
+      final unified = useUnifiedProblemTask && createsProblem;
       result.add(Scan(
-          taskUuid: '',
-          equipmentName: widget.machine.name,
-          resultStatus:
-              (hasOtherProblem && faultUUID.length == 0) ? 'open' : 'closed',
-          files: images,
-          comment: trimmedDesc,
-          priority: priority,
-          equipmentUuid: widget.machine.uuid,
-          closedAt: GlobalState.nowUTCDate,
-          createdAt: widget.openDateTime,
-          faultUuid: faultUUID,
-          isOtherFault: hasOtherProblem,
-          periodicTaskUuid: '',
-          eventId: Scan.newEventId()));
+        taskUuid: '',
+        equipmentName: widget.machine.name,
+        resultStatus: (!unified && hasOtherProblem && faultUUID.isEmpty)
+            ? 'open'
+            : 'closed',
+        files: images,
+        comment: trimmedDesc,
+        priority: hasOtherProblem ? priority : (unified ? '' : priority),
+        equipmentUuid: widget.machine.uuid,
+        closedAt: GlobalState.nowUTCDate,
+        createdAt: widget.openDateTime,
+        faultUuid: faultUUID,
+        faultTitle: hasTypicalProblem ? problemController.value!.title : null,
+        isOtherFault: hasOtherProblem,
+        periodicTaskUuid: '',
+        eventId: Scan.newEventId(),
+        createProblemTask: unified,
+        problemDirectionUuid: unified ? chosenDirection?.uuid : null,
+        problemDirectionName: unified ? chosenDirection?.name : null,
+      ));
     }
     return result;
   }
@@ -801,6 +818,26 @@ class _QRResultScreenState extends State<QRResultScreen>
       taskScopes: taskScopes,
     );
     return allowed.any((item) => item.uuid == chosen.uuid);
+  }
+
+  /// Проверяет, что выбранное до окна подтверждения направление не отключили
+  /// в фоне за время показа диалога.
+  bool _isChosenDirectionStillAvailable(ProblemDirectionOption chosen) {
+    if (directionController.value?.uuid != chosen.uuid) return false;
+    final list = GlobalState.dataProvider.problemDirections.value;
+    if (list.isEmpty) return true;
+    return list.any((item) => item.uuid == chosen.uuid);
+  }
+
+  /// Проверяет, что выбранная типовая неисправность не пропала из справочника
+  /// в фоне за время показа диалога подтверждения.
+  bool _isChosenTypicalProblemStillAvailable(TypicalProblem chosen) {
+    if (chosen == TypicalProblem.other || chosen == TypicalProblem.empty) {
+      return true;
+    }
+    final list = GlobalState.dataProvider.typicalProblems;
+    if (list.isEmpty) return true;
+    return list.any((item) => item.uuid == chosen.uuid);
   }
 
   /// Пакет, уже записанный в журнал `stringBox`, но не доведённый до конца
@@ -995,6 +1032,7 @@ class _QRResultScreenState extends State<QRResultScreen>
               priorityController: priorityController,
               problemController: problemController,
               componentController: componentController,
+              directionController: directionController,
               equipmentDetailController: equipmentController,
               usageController: usageController,
               consumptionController: consumptionController,
@@ -1172,10 +1210,13 @@ class _QRResultScreenState extends State<QRResultScreen>
       showNoAccessDialog(context, AccessStrings.inspection);
       return;
     }
-    // Фиксируем выбранный компонент вместе с данными формы до окна
-    // подтверждения: если фоновая синхронизация отключит узел, пока открыт
-    // диалог, осмотр не уйдёт молча на всё оборудование.
+    // Фиксируем выбранный компонент, направление и проблему вместе с данными
+    // формы до окна подтверждения: фоновая синхронизация не должна подменить
+    // выбор молча, пока открыт диалог.
     final chosenComponent = componentController.value;
+    final chosenDirection =
+        dataProvider.problemDirectionsSupported ? directionController.value : null;
+    final chosenProblem = problemController.value;
     final usageScans = createUsageScans();
     final usagePayload = usageUpdatesPayload(usageScans);
     final scans = createScans(maintenanceUsage: usagePayload);
@@ -1313,6 +1354,30 @@ class _QRResultScreenState extends State<QRResultScreen>
       );
       return;
     }
+    if (chosenDirection != null &&
+        !_isChosenDirectionStillAvailable(chosenDirection)) {
+      directionController.value = null;
+      showInfoDialog(
+        context,
+        icon: Icons.explore_outlined,
+        tone: DialogTone.warning,
+        title: ProblemDirectionStrings.directionChangedTitle,
+        body: ProblemDirectionStrings.directionChangedBody(chosenDirection.name),
+      );
+      return;
+    }
+    if (chosenProblem != null &&
+        !_isChosenTypicalProblemStillAvailable(chosenProblem)) {
+      problemController.value = null;
+      showInfoDialog(
+        context,
+        icon: Icons.warning_amber_rounded,
+        tone: DialogTone.warning,
+        title: ProblemDirectionStrings.faultChangedTitle,
+        body: ProblemDirectionStrings.faultChangedBody(chosenProblem.title),
+      );
+      return;
+    }
     // Владелец и учётка — одни на всё сохранение (ревью 01.12.2026): выход
     // или вход другого посреди записи не должен разделить пакет.
     final stamp = dataProvider.queueStamp();
@@ -1376,6 +1441,12 @@ class _QRResultScreenState extends State<QRResultScreen>
         priorityController.value != null) {
       priorityController.value = null;
     }
+    // Сбрасываем направление при снятии проблемы; при переключении между
+    // типовой и «Другое» выбранное направление сохраняем.
+    if ((currentProblem == null || currentProblem == TypicalProblem.empty) &&
+        directionController.value != null) {
+      directionController.value = null;
+    }
   }
 
   void _onTaskChanged() async {
@@ -1394,6 +1465,7 @@ class _QRResultScreenState extends State<QRResultScreen>
         if (cancelProblem == true) {
           _isProcessingConflict = true;
           problemController.value = null;
+          directionController.value = null;
           _isProcessingConflict = false;
         } else {
           _isProcessingConflict = true;
@@ -1447,11 +1519,10 @@ class _QRResultScreenState extends State<QRResultScreen>
     problemController.valueNotifier.addListener(_onProblemChanged);
     equipmentController.valueNotifier.addListener(_onTaskChanged);
 
-    // Справочник ЗИП нужен разделу фактического расхода: и для подбора
-    // позиций, и для остатков в предупреждениях о нехватке. В общей
-    // синхронизации его нет, а на карточку попадают прямо со сканера —
-    // поэтому подтягиваем здесь. Экран этого не ждёт.
+    // Справочник ЗИП и список направлений для проблем нужны прямо на форме,
+    // а на карточку попадают сразу со сканера — подтягиваем в фоне без блокировки.
     GlobalState.dataProvider.ensureSparePartsLoaded();
+    unawaited(GlobalState.dataProvider.ensureProblemDirectionsLoaded());
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) setState(() {});
@@ -1502,6 +1573,8 @@ class _QRResultScreenState extends State<QRResultScreen>
         problemKind: problemKind,
         problemUuid: problemUuid,
         priorityValue: priority?.value?.toString(),
+        problemDirectionUuid: directionController.value?.uuid,
+        problemDirectionName: directionController.value?.name,
         componentUuid: componentController.value?.uuid,
         componentName: componentController.value?.name,
         componentKind: componentController.value?.kind,
@@ -1594,6 +1667,25 @@ class _QRResultScreenState extends State<QRResultScreen>
             priorityController.value = p;
             break;
           }
+        }
+      }
+      if (equipmentController.selectedTasks.isEmpty &&
+          problemController.value != null &&
+          problemController.value != TypicalProblem.empty &&
+          directionController.value == null &&
+          draft.problemDirectionUuid != null &&
+          draft.problemDirectionUuid!.isNotEmpty) {
+        final cached = dp.problemDirectionByUuid(draft.problemDirectionUuid);
+        if (cached != null) {
+          directionController.value = cached;
+        } else if (dp.problemDirections.value.isEmpty &&
+            draft.problemDirectionName != null &&
+            draft.problemDirectionName!.isNotEmpty) {
+          directionController.value = ProblemDirectionOption(
+            id: 0,
+            uuid: draft.problemDirectionUuid!,
+            name: draft.problemDirectionName!,
+          );
         }
       }
     } finally {
@@ -1712,6 +1804,7 @@ class _QRResultScreenState extends State<QRResultScreen>
     priorityController.dispose();
     problemController.dispose();
     componentController.dispose();
+    directionController.dispose();
     equipmentController.dispose();
     usageController.dispose();
     consumptionController.dispose();

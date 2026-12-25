@@ -22,6 +22,7 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../http/api.dart';
 import '../model/component_target.dart';
+import '../model/problem_direction_option.dart';
 import '../model/spare_part_usage.dart';
 import '../model/task.dart';
 import '../model/typical_problem.dart';
@@ -34,6 +35,7 @@ import '../utils/photo_validation.dart';
 import '../utils/quantity_format.dart';
 import '../widgets/no_access.dart';
 import '../widgets/spare_part_consumption.dart';
+import 'direction_picker_sheet.dart';
 import 'inspection_component_scope.dart';
 
 /// Задача, по которой сервер ждёт фактический расход ЗИП.
@@ -179,6 +181,10 @@ class ResultControls extends StatefulWidget {
   /// контроллера строки «Компонент» нет.
   final AnyController<EquipmentComponentItem>? componentController;
 
+  /// Направление для задачи «Проблема» (бэкенд `04a8858`). `null` в значении —
+  /// «Не выбрано» (без направления). Без контроллера строки «Направление» нет.
+  final AnyController<ProblemDirectionOption>? directionController;
+
   /// Вызывается перед открытием системной камеры, чтобы экран сохранил
   /// черновик формы на случай пересоздания Android Activity.
   final Future<void> Function(int slotIndex)? onBeforeCameraPick;
@@ -207,6 +213,7 @@ class ResultControls extends StatefulWidget {
     this.usageCommitter,
     this.allowProblem = true,
     this.componentController,
+    this.directionController,
     this.onBeforeCameraPick,
     this.onAfterCameraPick,
     this.photoBytesPicker,
@@ -250,6 +257,30 @@ class _ResultControlsState extends State<ResultControls> {
 
   void _onInventoryChanged() {
     _syncSelectedComponentWithAllowed();
+    if (mounted) setState(() {});
+  }
+
+  void _onProblemDirectionsChanged() {
+    final controller = widget.directionController;
+    final current = controller?.value;
+    if (controller != null && current != null) {
+      final list = GlobalState.dataProvider.problemDirections.value;
+      if (list.isNotEmpty) {
+        ProblemDirectionOption? fresh;
+        for (final item in list) {
+          if (item.uuid == current.uuid) {
+            fresh = item;
+            break;
+          }
+        }
+        if (fresh == null) {
+          controller.value = null;
+        } else if (fresh.name != current.name ||
+            fresh.description != current.description) {
+          controller.value = fresh;
+        }
+      }
+    }
     if (mounted) setState(() {});
   }
 
@@ -347,6 +378,7 @@ class _ResultControlsState extends State<ResultControls> {
     widget.equipmentDetailController.valueNotifier.addListener(_onTaskChanged);
     widget.consumptionController.valueNotifier.addListener(_onValueChanged);
     widget.componentController?.valueNotifier.addListener(_onValueChanged);
+    widget.directionController?.valueNotifier.addListener(_onValueChanged);
     for (final c in _photoControllers) {
       c.valueNotifier.addListener(_onValueChanged);
     }
@@ -361,12 +393,26 @@ class _ResultControlsState extends State<ResultControls> {
     // «Компонент» не появится после первичного входа, а отключённый в фоне
     // узел не сбросится из контроллера.
     GlobalState.dataProvider.inventoryRevision.addListener(_onInventoryChanged);
+    GlobalState.dataProvider.problemDirections
+        .addListener(_onProblemDirectionsChanged);
+    GlobalState.dataProvider.problemDirectionsSupport
+        .addListener(_onValueChanged);
     _syncSelectedComponentWithAllowed();
   }
 
   @override
   void didUpdateWidget(covariant ResultControls oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.directionController != widget.directionController) {
+      oldWidget.directionController?.valueNotifier
+          .removeListener(_onValueChanged);
+      widget.directionController?.valueNotifier.addListener(_onValueChanged);
+    }
+    if (oldWidget.componentController != widget.componentController) {
+      oldWidget.componentController?.valueNotifier
+          .removeListener(_onValueChanged);
+      widget.componentController?.valueNotifier.addListener(_onValueChanged);
+    }
     final oldPhotos = [
       oldWidget.imageData1Controller,
       oldWidget.imageData2Controller,
@@ -389,12 +435,17 @@ class _ResultControlsState extends State<ResultControls> {
         .removeListener(_onTaskChanged);
     widget.consumptionController.valueNotifier.removeListener(_onValueChanged);
     widget.componentController?.valueNotifier.removeListener(_onValueChanged);
+    widget.directionController?.valueNotifier.removeListener(_onValueChanged);
     for (final c in _photoControllers) {
       c.valueNotifier.removeListener(_onValueChanged);
     }
     GlobalState.dataProvider.sparePartsRevision.removeListener(_onValueChanged);
     GlobalState.dataProvider.inventoryRevision
         .removeListener(_onInventoryChanged);
+    GlobalState.dataProvider.problemDirections
+        .removeListener(_onProblemDirectionsChanged);
+    GlobalState.dataProvider.problemDirectionsSupport
+        .removeListener(_onValueChanged);
     super.dispose();
   }
 
@@ -753,6 +804,20 @@ class _ResultControlsState extends State<ResultControls> {
     if (selected != null) widget.priorityController.value = selected;
   }
 
+  Future<void> _pickDirection() async {
+    final controller = widget.directionController;
+    if (controller == null) return;
+    final dp = GlobalState.dataProvider;
+    final selected = await showProblemDirectionPicker(
+      context,
+      current: controller.value,
+      optionsListenable: dp.problemDirections,
+      onRefresh: () => dp.syncProblemDirections(),
+    );
+    if (selected == null || !mounted) return;
+    controller.value = selected.isCleared ? null : selected.option;
+  }
+
   @override
   Widget build(BuildContext context) {
     // Сохраняем поведение «при наличии задач — сразу показать модалку выбора».
@@ -782,7 +847,17 @@ class _ResultControlsState extends State<ResultControls> {
     final selectedTasks = widget.equipmentDetailController.selectedTasks;
     final problem = widget.problemController.value;
     final priority = widget.priorityController.value;
+    final hasProblem = problem != null && problem != TypicalProblem.empty;
     final showPriority = problem == TypicalProblem.other;
+    final directionController = widget.directionController;
+    final problemDirections = GlobalState.dataProvider.problemDirections.value;
+    final showDirection = widget.allowProblem &&
+        hasProblem &&
+        selectedTasks.isEmpty &&
+        directionController != null &&
+        GlobalState.dataProvider.problemDirectionsSupported;
+    final selectedDirection = directionController?.value;
+    final hasDirections = problemDirections.isNotEmpty;
     final allowMultiSelect = widget.equipmentDetailController.allowMultiSelect;
     final fieldsLocked = allowMultiSelect && selectedTasks.length >= 2;
     // Что запрещено ролью — показывается с замком (`SectionAccess`).
@@ -880,6 +955,19 @@ class _ResultControlsState extends State<ResultControls> {
                       ? 'Укажите приоритет'
                       : null,
                   onTap: _pickPriority,
+                ),
+              if (showDirection)
+                _ActionRow(
+                  icon: Icons.explore_outlined,
+                  title: ProblemDirectionStrings.title,
+                  titleWidth: _actionTitleColumnWidth,
+                  value: !hasDirections
+                      ? ProblemDirectionStrings.noAvailable
+                      : (selectedDirection?.name ??
+                          ProblemDirectionStrings.notSelected),
+                  valueColor: selectedDirection == null ? null : cs.primary,
+                  enabled: hasDirections,
+                  onTap: hasDirections ? _pickDirection : null,
                 ),
               if (showComponentPicker)
                 _ActionRow(
@@ -1330,7 +1418,8 @@ class _ActionCard extends StatelessWidget {
 /// Ширина левой колонки заголовков в карточке «Что сделано во время обхода»,
 /// чтобы правые значения («Нет активных», «Не выбрана», «Всё оборудование»)
 /// всегда начинались на одной вертикальной линии.
-const double _actionTitleColumnWidth = 100;
+/// 112px вмещает кириллическое «Направление» в одну строку без переноса на 360px.
+const double _actionTitleColumnWidth = 112;
 
 class _ActionRow extends StatelessWidget {
   final IconData icon;
