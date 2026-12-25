@@ -192,6 +192,31 @@ class Scan implements QueueOwned {
   /// «в полёте». В [toJson] не входит.
   String? storageKey;
 
+  /// Вариант отправки проблемы: `true` — единый `POST /v1/company/fault_inspections/`
+  /// с `create_problem_task=true` (бэкенд `04a8858`), `false` — обычный осмотр
+  /// или прежний 2-шаговый поток с `PeriodicTaskRequest`. В [key] не входит.
+  final bool createProblemTask;
+
+  /// Выбранное направление задачи «Проблема» (`problem_direction_uuid`).
+  /// `null` — «Не выбрано» (без направления). Уходит на сервер только при
+  /// [createProblemTask] == `true`. В [key] не входит.
+  final String? problemDirectionUuid;
+
+  /// Название выбранного направления на момент постановки в очередь — только
+  /// для экрана конфликта (`ScanConflictScreen`), на сервер не уходит.
+  final String? problemDirectionName;
+
+  /// Машиночитаемый код последнего отказа сервера (`invalid_direction`,
+  /// `invalid_problem_report`, `task_photo_limit_exceeded` и др.). Переживает
+  /// перезапуск приложения и сбрасывается вместе с [lastError]. На сервер не
+  /// уходит, в [key] не входит.
+  String? lastErrorCode;
+
+  /// Название выбранной типовой неисправности на момент сохранения — только
+  /// для экрана конфликта, если неисправность заархивировали/удалили из кэша.
+  /// На сервер не уходит, в [key] не входит.
+  final String? faultTitle;
+
   /// Ключ в Hive, построенный по [eventId] нового осмотра.
   static String storageKeyForEventId(String eventId) => 'event:$eventId';
 
@@ -258,6 +283,11 @@ class Scan implements QueueOwned {
       componentPath: componentPath,
       resetComponent: resetComponent,
       storageKey: storageKey,
+      createProblemTask: createProblemTask,
+      problemDirectionUuid: problemDirectionUuid,
+      problemDirectionName: problemDirectionName,
+      lastErrorCode: lastErrorCode,
+      faultTitle: faultTitle,
     );
   }
 
@@ -302,6 +332,11 @@ class Scan implements QueueOwned {
         componentPath: componentPath,
         resetComponent: resetComponent,
         storageKey: storageKey,
+        createProblemTask: createProblemTask,
+        problemDirectionUuid: problemDirectionUuid,
+        problemDirectionName: problemDirectionName,
+        lastErrorCode: lastErrorCode,
+        faultTitle: faultTitle,
       );
 
   /// Копия с компонентом [uuid] (путь [path]); `null` — без компонента.
@@ -346,6 +381,11 @@ class Scan implements QueueOwned {
         componentPath: path,
         resetComponent: uuid == null && resetComponent,
         storageKey: storageKey,
+        createProblemTask: createProblemTask,
+        problemDirectionUuid: problemDirectionUuid,
+        problemDirectionName: problemDirectionName,
+        lastErrorCode: lastErrorCode,
+        faultTitle: faultTitle,
       );
 
   /// Копия без встроенного поля `usageUpdates`: используется на экране
@@ -380,6 +420,11 @@ class Scan implements QueueOwned {
         componentPath: componentPath,
         resetComponent: resetComponent,
         storageKey: storageKey,
+        createProblemTask: createProblemTask,
+        problemDirectionUuid: problemDirectionUuid,
+        problemDirectionName: problemDirectionName,
+        lastErrorCode: lastErrorCode,
+        faultTitle: faultTitle,
       );
 
   /// Копия без фотографий (`files: null`) с обязательной фиксацией [storageKey].
@@ -420,14 +465,19 @@ class Scan implements QueueOwned {
         componentPath: componentPath,
         resetComponent: resetComponent,
         storageKey: storageKey ?? key(),
+        createProblemTask: createProblemTask,
+        problemDirectionUuid: problemDirectionUuid,
+        problemDirectionName: problemDirectionName,
+        lastErrorCode: lastErrorCode,
+        faultTitle: faultTitle,
       );
 
   /// Копия без привязки к типовой неисправности (`faultUuid: ''`) с
   /// фиксацией [storageKey].
   ///
-  /// Используется на экране конфликта при отказе `404 Fault not found`, чтобы
-  /// отправить остальные данные осмотра (задачу, комментарий, фото, расход ЗИП
-  /// или наработку) без потери работы.
+  /// Используется на экране конфликта при отказе `404 Fault not found` для
+  /// обычных/legacy-осмотров без `createProblemTask`: сбрасывает также
+  /// `createProblemTask` и направление, чтобы не уйти в `422` на бэкенде.
   Scan withoutFault() => Scan(
         files: files,
         periodicTaskUuid: periodicTaskUuid,
@@ -457,6 +507,106 @@ class Scan implements QueueOwned {
         componentPath: componentPath,
         resetComponent: resetComponent,
         storageKey: storageKey ?? key(),
+        createProblemTask: false,
+        problemDirectionUuid: null,
+        problemDirectionName: null,
+        lastErrorCode: lastErrorCode,
+        faultTitle: null,
+      );
+
+  /// Копия с другим направлением задачи «Проблема» (или `null` — «без
+  /// направления») для разрешения конфликта `422 invalid_direction`.
+  ///
+  /// Тело запроса меняется, поэтому генерируется **новый [eventId]** (чтобы
+  /// исключить `409 idempotency_key_conflict`), а [storageKey] и все вложения
+  /// сохраняются, чтобы запись перезаписалась в Hive без дубликата.
+  Scan withProblemDirection(String? uuid, String? name) => Scan(
+        files: files,
+        periodicTaskUuid: periodicTaskUuid,
+        equipmentUuid: equipmentUuid,
+        resultStatus: resultStatus,
+        comment: comment,
+        faultUuid: faultUuid,
+        isOtherFault: isOtherFault,
+        taskUuid: taskUuid,
+        priority: priority,
+        createdAt: createdAt,
+        closedAt: closedAt,
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+        lastError: lastError,
+        lastShortages: lastShortages,
+        eventId: Scan.newEventId(),
+        usageKeys: usageKeys,
+        usageUpdates: usageUpdates,
+        reviewRevision: reviewRevision,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        taskTitle: taskTitle,
+        equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        resetComponent: resetComponent,
+        storageKey: storageKey ?? key(),
+        createProblemTask: true,
+        problemDirectionUuid:
+            (uuid ?? '').trim().isEmpty ? null : uuid!.trim(),
+        problemDirectionName:
+            (uuid ?? '').trim().isEmpty || (name ?? '').trim().isEmpty
+                ? null
+                : name!.trim(),
+        lastErrorCode: lastErrorCode,
+        faultTitle: faultTitle,
+      );
+
+  /// Копия с заменённой проблемой (другой активной типовой неисправностью или
+  /// переводом в «Другое» с приоритетом и комментарием) для разрешения
+  /// конфликта `422 invalid_problem_report`.
+  ///
+  /// Сохраняет [storageKey], вложения, компонент и направление; меняет
+  /// [eventId] только для этого изменённого запроса.
+  Scan withProblemReplacement({
+    required String faultUuid,
+    String? faultTitle,
+    required bool isOtherFault,
+    String? priority,
+    String? comment,
+  }) =>
+      Scan(
+        files: files,
+        periodicTaskUuid: periodicTaskUuid,
+        equipmentUuid: equipmentUuid,
+        resultStatus: resultStatus,
+        comment: comment ?? this.comment,
+        faultUuid: isOtherFault ? '' : faultUuid,
+        isOtherFault: isOtherFault,
+        taskUuid: taskUuid,
+        priority: isOtherFault ? priority : '',
+        createdAt: createdAt,
+        closedAt: closedAt,
+        actualConsumptions: actualConsumptions,
+        consumptionNames: consumptionNames,
+        lastError: lastError,
+        lastShortages: lastShortages,
+        eventId: Scan.newEventId(),
+        usageKeys: usageKeys,
+        usageUpdates: usageUpdates,
+        reviewRevision: reviewRevision,
+        ownerUuid: ownerUuid,
+        ownerServer: ownerServer,
+        taskTitle: taskTitle,
+        equipmentName: equipmentName,
+        waitsForUsage: waitsForUsage,
+        componentUuid: componentUuid,
+        componentPath: componentPath,
+        resetComponent: resetComponent,
+        storageKey: storageKey ?? key(),
+        createProblemTask: true,
+        problemDirectionUuid: problemDirectionUuid,
+        problemDirectionName: problemDirectionName,
+        lastErrorCode: lastErrorCode,
+        faultTitle: isOtherFault ? null : faultTitle,
       );
 
   /// Копия с ключом события [id] — для записи прошлой версии без [eventId]
@@ -492,6 +642,11 @@ class Scan implements QueueOwned {
         componentPath: componentPath,
         resetComponent: resetComponent,
         storageKey: storageKey,
+        createProblemTask: createProblemTask,
+        problemDirectionUuid: problemDirectionUuid,
+        problemDirectionName: problemDirectionName,
+        lastErrorCode: lastErrorCode,
+        faultTitle: faultTitle,
       );
 
   /// Ключ, под которым запись лежала до привязки очередей к аккаунту, — без
@@ -557,7 +712,12 @@ class Scan implements QueueOwned {
       this.componentUuid,
       this.componentPath,
       this.resetComponent = false,
-      this.storageKey});
+      this.storageKey,
+      this.createProblemTask = false,
+      this.problemDirectionUuid,
+      this.problemDirectionName,
+      this.lastErrorCode,
+      this.faultTitle});
 
   Map<String, dynamic> toJson() {
     var result = <String, dynamic>{
@@ -587,6 +747,12 @@ class Scan implements QueueOwned {
           componentUuid == null &&
           (taskUuid ?? '').isNotEmpty)
         'reset_component': 'true',
+      // Единое создание задачи по проблеме (бэкенд `04a8858`): флаг и
+      // направление уходят только для нового варианта отправки.
+      if (createProblemTask) 'create_problem_task': 'true',
+      if (createProblemTask &&
+          (problemDirectionUuid ?? '').trim().isNotEmpty)
+        'problem_direction_uuid': problemDirectionUuid!.trim(),
     };
     if (isOtherFault == true) {
       result['is_other_fault'] = 'true';
@@ -718,6 +884,25 @@ class ScanAdapter extends TypeAdapter<Scan> {
     } catch (_) {
       storageKey = null; // записи до неизменяемого ключа на основе eventId
     }
+    var createProblemTask = false;
+    String? problemDirectionUuid;
+    String? problemDirectionName;
+    String? lastErrorCode;
+    String? faultTitle;
+    try {
+      createProblemTask = reader.read() == true;
+      problemDirectionUuid = reader.read() as String?;
+      problemDirectionName = reader.read() as String?;
+      lastErrorCode = reader.read() as String?;
+      faultTitle = reader.read() as String?;
+    } catch (_) {
+      // Записи до появления единой задачи по проблеме, направления и кода отказа.
+      createProblemTask = false;
+      problemDirectionUuid = null;
+      problemDirectionName = null;
+      lastErrorCode = null;
+      faultTitle = null;
+    }
     return Scan(
       files: files,
       periodicTaskUuid: periodicTaskUuid,
@@ -747,6 +932,11 @@ class ScanAdapter extends TypeAdapter<Scan> {
       componentPath: componentPath,
       resetComponent: resetComponent,
       storageKey: storageKey,
+      createProblemTask: createProblemTask,
+      problemDirectionUuid: problemDirectionUuid,
+      problemDirectionName: problemDirectionName,
+      lastErrorCode: lastErrorCode,
+      faultTitle: faultTitle,
     );
   }
 
@@ -781,5 +971,10 @@ class ScanAdapter extends TypeAdapter<Scan> {
     writer.write(obj.componentPath);
     writer.write(obj.resetComponent);
     writer.write(obj.storageKey);
+    writer.write(obj.createProblemTask);
+    writer.write(obj.problemDirectionUuid);
+    writer.write(obj.problemDirectionName);
+    writer.write(obj.lastErrorCode);
+    writer.write(obj.faultTitle);
   }
 }

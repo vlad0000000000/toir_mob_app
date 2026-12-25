@@ -221,6 +221,11 @@ class InspectionSubmissionBundle {
         'component_path': s.componentPath,
         'reset_component': s.resetComponent,
         'storage_key': s.storageKey,
+        'create_problem_task': s.createProblemTask,
+        'problem_direction_uuid': s.problemDirectionUuid,
+        'problem_direction_name': s.problemDirectionName,
+        'last_error_code': s.lastErrorCode,
+        'fault_title': s.faultTitle,
       };
 
   static Scan? _decodeScan(Map<String, dynamic> map) {
@@ -255,6 +260,11 @@ class InspectionSubmissionBundle {
       componentPath: map['component_path'] as String?,
       resetComponent: map['reset_component'] == true,
       storageKey: map['storage_key'] as String?,
+      createProblemTask: map['create_problem_task'] == true,
+      problemDirectionUuid: map['problem_direction_uuid'] as String?,
+      problemDirectionName: map['problem_direction_name'] as String?,
+      lastErrorCode: map['last_error_code'] as String?,
+      faultTitle: map['fault_title'] as String?,
     );
   }
 }

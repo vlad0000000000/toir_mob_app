@@ -1294,6 +1294,7 @@ extension DataProviderOutbox on DataProvider {
           await stringBox.delete('scan_pending_$key');
         }
         scan.lastError = null;
+        scan.lastErrorCode = null;
         scan.lastShortages = null;
         await scanBox.put(entry.key, scan);
         scansCleared++;
@@ -2724,6 +2725,7 @@ extension DataProviderOutbox on DataProvider {
             sent.lastError =
                 'Сервер длительное время не принимает осмотр. '
                 'Повторите отправку позже или удалите запись.';
+            sent.lastErrorCode = null;
             sent.lastShortages = null;
             await _moveScan(sent, from: scanPendingBox, to: scanBox);
             await stringBox.delete(timestampKey);
@@ -2804,6 +2806,7 @@ extension DataProviderOutbox on DataProvider {
           // запись с фото остаётся и ждёт решения обходчика.
           final closesTask = (scan.taskUuid ?? '').isNotEmpty;
           sent.lastError = scanRejectionMessage(e, closesTask: closesTask);
+          sent.lastErrorCode = e is ServerFailureException ? e.errorCode : null;
           // Сняли — уточняем, как: экземпляр могли пропустить, выдав по
           // расписанию следующий (`missed`, бэкенд `5a789dc`), и тогда «удалили
           // или передали» было бы неправдой. Новый сервер говорит это сам —
@@ -2850,6 +2853,7 @@ extension DataProviderOutbox on DataProvider {
           sent.lastError =
               'Сервер длительное время не принимает осмотр. '
               'Повторите отправку позже или удалите запись.';
+          sent.lastErrorCode = null;
           sent.lastShortages = null;
           await _moveScan(sent, from: scanPendingBox, to: scanBox);
           await stringBox.delete(timestampKey);
@@ -3236,6 +3240,7 @@ extension DataProviderOutbox on DataProvider {
         await stringBox.delete('scan_pending_$key');
       }
       scan.lastError = null;
+      scan.lastErrorCode = null;
       // Числа нехватки принадлежали прошлому отказу. Не снять их — и после
       // отказа по другой причине экран показал бы позиции, к которым новый
       // отказ отношения не имеет.
@@ -3282,6 +3287,7 @@ extension DataProviderOutbox on DataProvider {
       }
       final next = scan.withComponent(null, null, resetComponent: resetsTarget)
         ..lastError = null
+        ..lastErrorCode = null
         ..lastShortages = null;
       _scanFailureState.remove(key);
       await scanBox.put(key, next);
@@ -3311,6 +3317,7 @@ extension DataProviderOutbox on DataProvider {
       }
       final next = scan.withoutUsageUpdates()
         ..lastError = null
+        ..lastErrorCode = null
         ..lastShortages = null;
       _scanFailureState.remove(key);
       await scanBox.put(key, next);
@@ -3341,6 +3348,7 @@ extension DataProviderOutbox on DataProvider {
       }
       final next = scan.withoutFiles()
         ..lastError = null
+        ..lastErrorCode = null
         ..lastShortages = null;
       _scanFailureState.remove(key);
       await scanBox.put(key, next);
@@ -3371,6 +3379,7 @@ extension DataProviderOutbox on DataProvider {
       }
       final next = scan.withoutFault()
         ..lastError = null
+        ..lastErrorCode = null
         ..lastShortages = null;
       _scanFailureState.remove(key);
       await scanBox.put(key, next);
@@ -3502,6 +3511,7 @@ extension DataProviderOutbox on DataProvider {
         consumptionNames: consumptionNames,
       )
         ..lastError = null
+        ..lastErrorCode = null
         ..lastShortages = null;
       _scanFailureState.remove(key);
       await scanBox.put(key, next);

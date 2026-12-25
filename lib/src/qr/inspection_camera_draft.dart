@@ -25,6 +25,8 @@ class InspectionCameraDraft {
   final String? problemKind;
   final String? problemUuid;
   final String? priorityValue;
+  final String? problemDirectionUuid;
+  final String? problemDirectionName;
   final String? componentUuid;
   final String? componentName;
   final String? componentKind;
@@ -44,6 +46,8 @@ class InspectionCameraDraft {
     this.problemKind,
     this.problemUuid,
     this.priorityValue,
+    this.problemDirectionUuid,
+    this.problemDirectionName,
     this.componentUuid,
     this.componentName,
     this.componentKind,
@@ -69,6 +73,10 @@ class InspectionCameraDraft {
           'problem_uuid': problemUuid,
         if (priorityValue != null && priorityValue!.isNotEmpty)
           'priority_value': priorityValue,
+        if (problemDirectionUuid != null && problemDirectionUuid!.isNotEmpty)
+          'problem_direction_uuid': problemDirectionUuid,
+        if (problemDirectionName != null && problemDirectionName!.isNotEmpty)
+          'problem_direction_name': problemDirectionName,
         if (componentUuid != null && componentUuid!.isNotEmpty)
           'component_uuid': componentUuid,
         if (componentName != null && componentName!.isNotEmpty)
@@ -126,6 +134,8 @@ class InspectionCameraDraft {
         problemKind: decoded['problem_kind'] as String?,
         problemUuid: decoded['problem_uuid'] as String?,
         priorityValue: decoded['priority_value'] as String?,
+        problemDirectionUuid: decoded['problem_direction_uuid'] as String?,
+        problemDirectionName: decoded['problem_direction_name'] as String?,
         componentUuid: decoded['component_uuid'] as String?,
         componentName: decoded['component_name'] as String?,
         componentKind: decoded['component_kind'] as String?,
