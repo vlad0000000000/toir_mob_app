@@ -21,6 +21,7 @@ import '../../src/model/notification.dart';
 import '../../src/model/notification_settings.dart';
 import '../../src/model/periodicity_rule.dart';
 import '../../src/model/ppr.dart';
+import '../../src/model/problem_direction_option.dart';
 import '../../src/model/repair.dart';
 import '../../src/model/repair_history.dart';
 import '../../src/model/unfinished_repair_hint.dart';
@@ -51,6 +52,7 @@ part 'ppr_api.dart';
 part 'mobile_api.dart';
 part 'announcements_api.dart';
 part 'conditional.dart';
+part 'problem_directions_api.dart';
 
 /// Журнал сетевого слоя.
 ///

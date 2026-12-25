@@ -539,3 +539,16 @@ class PhotoUploadRejectedException implements Exception {
   @override
   String toString() => message;
 }
+
+/// Эндпоинт `GET /v1/custom_role/problem-options` отсутствует на сервере
+/// (`404` или `405` — старая версия бэкенда без единого создания задач по
+/// проблеме).
+class ProblemDirectionsUnsupportedException implements Exception {
+  final int statusCode;
+
+  const ProblemDirectionsUnsupportedException(this.statusCode);
+
+  @override
+  String toString() =>
+      'ProblemDirectionsUnsupportedException(statusCode: $statusCode)';
+}

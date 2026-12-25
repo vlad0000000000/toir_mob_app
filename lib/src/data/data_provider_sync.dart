@@ -1578,10 +1578,128 @@ extension DataProviderSync on DataProvider {
   /// См. [GenerationPass.runFresh].
   Future mainSyncFresh() {
     final generation = cacheGeneration;
-    return _mainSyncPass.runFresh(generation, () => _mainSyncImpl(generation));
+    return _mainSyncPass.runFresh(
+      generation,
+      () => _mainSyncImpl(generation, forceProbeDirections: true),
+    );
   }
 
-  Future<void> _mainSyncImpl(int generation) async {
+  /// Синхронизирует список активных направлений компании для выбора при
+  /// проблеме (`GET /v1/custom_role/problem-options`, бэкенд `04a8858`).
+  ///
+  /// - `200`/`304` -> подтверждает [ProblemDirectionsSupport.supported] и
+  ///   сохраняет кэш + `ETag` в `accountStateBox`;
+  /// - `404`/`405` -> сохраняет [ProblemDirectionsSupport.unsupported] и не
+  ///   повторяет запрос в текущей сессии без [forceProbe];
+  /// - `403` -> нет права `inspection.create`: очищает список в памяти, но не
+  ///   ставит `unsupported`;
+  /// - сеть / `5xx` / `401` -> оставляет текущий кэш и статус нетронутыми.
+  Future<void> syncProblemDirections({
+    int? generation,
+    bool forceProbe = false,
+  }) {
+    final passGeneration = generation ?? cacheGeneration;
+    if (isStaleCacheGeneration(passGeneration)) return Future<void>.value();
+    Future<void> run() => _syncProblemDirectionsImpl(
+          passGeneration,
+          forceProbe: forceProbe,
+        );
+    return forceProbe
+        ? _problemDirectionsSync.runFresh(passGeneration, run)
+        : _problemDirectionsSync.run(passGeneration, run);
+  }
+
+  Future<void> _syncProblemDirectionsImpl(
+    int generation, {
+    required bool forceProbe,
+  }) async {
+    if (!GlobalState.isAuthorized || isStaleCacheGeneration(generation)) return;
+    if (!sectionAccess.inspection) return;
+    if (problemDirectionsSupport.value ==
+            ProblemDirectionsSupport.unsupported &&
+        _problemDirectionsProbedInSession &&
+        !forceProbe) {
+      return;
+    }
+
+    final hasCache =
+        problemDirectionsSupport.value == ProblemDirectionsSupport.supported &&
+            accountStateBox.containsKey(DataProvider._problemDirectionsCacheKey);
+    final storedEtag = hasCache
+        ? accountStateBox.get(DataProvider._problemDirectionsEtagKey)
+        : null;
+
+    try {
+      final result = await api.getProblemDirectionOptions(
+        ifNoneMatch:
+            storedEtag != null && storedEtag.isNotEmpty ? storedEtag : null,
+      );
+      await _commit(generation, 'Направления для проблем', () async {
+        _problemDirectionsProbedInSession = true;
+        if (!result.notModified) {
+          final fresh = List<ProblemDirectionOption>.unmodifiable(result.data!);
+          await accountStateBox.put(
+            DataProvider._problemDirectionsCacheKey,
+            jsonEncode([for (final item in fresh) item.toJson()]),
+          );
+          problemDirections.value = fresh;
+        }
+        if (result.etag != null && result.etag!.isNotEmpty) {
+          await accountStateBox.put(
+            DataProvider._problemDirectionsEtagKey,
+            result.etag!,
+          );
+        } else if (!result.notModified) {
+          await accountStateBox.delete(DataProvider._problemDirectionsEtagKey);
+        }
+        await accountStateBox.put(
+          DataProvider._problemDirectionsSupportKey,
+          ProblemDirectionsSupport.supported.storageValue!,
+        );
+        problemDirectionsSupport.value = ProblemDirectionsSupport.supported;
+      });
+    } on ProblemDirectionsUnsupportedException {
+      await _commit(generation, 'Направления для проблем (unsupported)',
+          () async {
+        _problemDirectionsProbedInSession = true;
+        await accountStateBox.delete(DataProvider._problemDirectionsCacheKey);
+        await accountStateBox.delete(DataProvider._problemDirectionsEtagKey);
+        await accountStateBox.put(
+          DataProvider._problemDirectionsSupportKey,
+          ProblemDirectionsSupport.unsupported.storageValue!,
+        );
+        problemDirections.value = const [];
+        problemDirectionsSupport.value = ProblemDirectionsSupport.unsupported;
+      });
+    } on AccessDeniedException catch (e) {
+      if (!isStaleCacheGeneration(generation)) {
+        problemDirections.value = const [];
+      }
+      _syncLog.warning('No access to problem directions: $e');
+    } on AuthExpiredException {
+      // Истечение сессии обрабатывает общий HTTP-клиент; кэш не трогаем.
+    } catch (e) {
+      _syncLog.warning('Failed sync problem directions: $e');
+    }
+  }
+
+  /// Подтягивает направления при раннем открытии формы осмотра до завершения
+  /// первого `mainSync()`: исключает гонку, когда сервер уже поддерживает
+  /// фичу, а локальный статус ещё `unknown`.
+  Future<void> ensureProblemDirectionsLoaded() async {
+    if (!GlobalState.isAuthorized || !sectionAccess.inspection) return;
+    final support = problemDirectionsSupport.value;
+    if (support == ProblemDirectionsSupport.unknown ||
+        (support == ProblemDirectionsSupport.supported &&
+            problemDirections.value.isEmpty)) {
+      await syncProblemDirections();
+    }
+  }
+
+  Future<void> _mainSyncImpl(
+    int generation, {
+    bool forceProbeDirections = false,
+  }) async {
     if (!GlobalState.isAuthorized) return;
     // Девять параллельных синхронизаций к недоступному серверу — самый
     // дорогой способ ничего не узнать: часть из них постраничные, и каждая
@@ -1600,11 +1718,18 @@ extension DataProviderSync on DataProvider {
       syncEquipmentStates(),
       syncConsumptionNorms(),
       syncMyRepairs(),
-      // Флаги компании и свежий профиль — до помещений подразделений: если
-      // администратор сузил роль с «Все подразделения» до конкретных,
-      // `syncMyLocations` увидит уже новый профиль в том же проходе.
-      syncAccessProfile()
-          .then((_) => syncMyLocations(generation: generation)),
+      // Флаги компании и свежий профиль — до помещений подразделений и
+      // направлений для проблем: если роль изменили, обе загрузки увидят уже
+      // актуальный профиль в том же проходе.
+      syncAccessProfile().then(
+        (_) => Future.wait([
+          syncMyLocations(generation: generation),
+          syncProblemDirections(
+            generation: generation,
+            forceProbe: forceProbeDirections,
+          ),
+        ]),
+      ),
       // Каталог ЗИП вернулся в общий проход — теперь он инкрементальный.
       // Исключали его, когда каждый проход перекачивал десятки тысяч позиций
       // сотнями страниц; сейчас в устоявшемся состоянии это один запрос с

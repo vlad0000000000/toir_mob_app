@@ -31,6 +31,7 @@ import '../../src/model/equipment_state.dart';
 import '../../src/model/periodic_task_request.dart';
 import '../../src/model/consumption_norm.dart';
 import '../../src/model/ppr.dart';
+import '../../src/model/problem_direction_option.dart';
 import '../model/mobile_build.dart';
 import '../model/mobile_support_status.dart';
 import '../model/queue_owned.dart';
@@ -380,6 +381,9 @@ class DataProvider {
     legacyPprWaitingVisibilityKey,
     _myLocationsKey,
     _companyTimezoneKey,
+    _problemDirectionsCacheKey,
+    _problemDirectionsEtagKey,
+    _problemDirectionsSupportKey,
     ...AccountDataStore.onboardingKeys,
     ...lookupEtagKeys,
   ];
@@ -413,6 +417,69 @@ class DataProvider {
     _currentSession = sessionBox.get('current_session');
     _equipmentState = equipmentStateBox.get('equipment_state');
     _loadCachedPprs();
+    _loadProblemDirections();
+  }
+
+  static const String _problemDirectionsCacheKey = 'problem_directions_cache';
+  static const String _problemDirectionsEtagKey = 'problem_directions_etag';
+  static const String _problemDirectionsSupportKey =
+      'problem_directions_support';
+
+  /// Активные направления компании для выбора при создании задачи по проблеме
+  /// (`GET /v1/custom_role/problem-options`).
+  final ValueNotifier<List<ProblemDirectionOption>> problemDirections =
+      ValueNotifier<List<ProblemDirectionOption>>(const []);
+
+  /// Поддержка сервером единого создания задач по проблеме и выбора
+  /// направления. Новая отправка включается только при
+  /// [ProblemDirectionsSupport.supported], чтобы старый сервер не принял новые
+  /// поля формы с молчаливым `201` без создания задачи.
+  final ValueNotifier<ProblemDirectionsSupport> problemDirectionsSupport =
+      ValueNotifier<ProblemDirectionsSupport>(
+          ProblemDirectionsSupport.unknown);
+
+  final GenerationPass<void> _problemDirectionsSync = GenerationPass<void>();
+  bool _problemDirectionsProbedInSession = false;
+
+  bool get problemDirectionsSupported =>
+      problemDirectionsSupport.value == ProblemDirectionsSupport.supported;
+
+  ProblemDirectionOption? problemDirectionByUuid(String? uuid) {
+    final target = (uuid ?? '').trim();
+    if (target.isEmpty) return null;
+    for (final option in problemDirections.value) {
+      if (option.uuid == target) return option;
+    }
+    return null;
+  }
+
+  void _loadProblemDirections() {
+    final support = ProblemDirectionsSupport.fromStored(
+      accountStateBox.get(_problemDirectionsSupportKey),
+    );
+    problemDirectionsSupport.value = support;
+    final raw = accountStateBox.get(_problemDirectionsCacheKey);
+    if (support != ProblemDirectionsSupport.supported ||
+        raw == null ||
+        raw.isEmpty) {
+      problemDirections.value = const [];
+      return;
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) {
+        problemDirections.value = const [];
+        return;
+      }
+      problemDirections.value = List.unmodifiable([
+        for (final item in decoded)
+          if (ProblemDirectionOption.tryFromJson(item) case final option?)
+            option,
+      ]);
+    } catch (e) {
+      _dataLog.warning('Failed to read problem directions cache: $e');
+      problemDirections.value = const [];
+    }
   }
 
   /// Восстанавливает актуальные ППР из кэша (`stringBox`), чтобы кнопка
@@ -2335,6 +2402,9 @@ class DataProvider {
     _pprCompletedByMeChecked = {};
     _pprAccessStale = false;
     setActivePprs(const []);
+    problemDirections.value = const [];
+    problemDirectionsSupport.value = ProblemDirectionsSupport.unknown;
+    _problemDirectionsProbedInSession = false;
     invalidateScanTaskCache();
   }
 
