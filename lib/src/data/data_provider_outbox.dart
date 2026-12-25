@@ -3362,6 +3362,10 @@ extension DataProviderOutbox on DataProvider {
   /// (`404 Fault not found`), сохраняя задачу, комментарий, фото, расход ЗИП и
   /// наработку. Ключ записи в `scanBox` сохраняется через фиксацию `storageKey`
   /// в [Scan.withoutFault].
+  ///
+  /// Запрещено для записей с `createProblemTask == true`: задача «Проблема» не
+  /// может уйти без вида неисправности — для неё используется
+  /// [resendScanWithProblem].
   Future<ScanRetryOutcome> resendScanWithoutFault(String key) async {
     final stamp = queueStamp();
     final updated = await _scanQueueLock.run(() async {
@@ -3369,6 +3373,7 @@ extension DataProviderOutbox on DataProvider {
       if (scan == null ||
           !scan.isRejected ||
           !DataProvider._ownedBy(scan, stamp) ||
+          scan.createProblemTask ||
           (scan.faultUuid ?? '').isEmpty) {
         return false;
       }
@@ -3378,6 +3383,102 @@ extension DataProviderOutbox on DataProvider {
         await stringBox.delete('scan_pending_$key');
       }
       final next = scan.withoutFault()
+        ..lastError = null
+        ..lastErrorCode = null
+        ..lastShortages = null;
+      _scanFailureState.remove(key);
+      await scanBox.put(key, next);
+      return true;
+    });
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
+  }
+
+  /// Переотправляет отклонённый по направлению (`422 invalid_direction`)
+  /// осмотр-проблему с другим направлением или без направления (`null`).
+  ///
+  /// Сохраняет [Scan.storageKey], все вложения и компонент, но генерирует
+  /// новый `eventId` ([Scan.withProblemDirection]).
+  Future<ScanRetryOutcome> resendScanWithDirection(
+    String key, {
+    required String? directionUuid,
+    required String? directionName,
+  }) async {
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null ||
+          !scan.isRejected ||
+          !DataProvider._ownedBy(scan, stamp) ||
+          !scan.createProblemTask) {
+        return false;
+      }
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      final next = scan.withProblemDirection(directionUuid, directionName)
+        ..lastError = null
+        ..lastErrorCode = null
+        ..lastShortages = null;
+      _scanFailureState.remove(key);
+      await scanBox.put(key, next);
+      return true;
+    });
+    if (!updated) return ScanRetryOutcome.unchanged;
+    return _finishManualScanRetry(key);
+  }
+
+  /// Переотправляет отклонённый по неисправности (`422 invalid_problem_report`)
+  /// осмотр-проблему с другой активной типовой неисправностью либо после
+  /// переоформления в «Другое» (с обязательным приоритетом и комментарием
+  /// 1..500 символов).
+  ///
+  /// Сохраняет [Scan.storageKey], фото, компонент и выбранное направление,
+  /// генерируя новый `eventId` ([Scan.withProblemReplacement]).
+  Future<ScanRetryOutcome> resendScanWithProblem(
+    String key, {
+    required String faultUuid,
+    String? faultTitle,
+    required bool isOtherFault,
+    String? priority,
+    String? comment,
+  }) async {
+    final trimmedFault = faultUuid.trim();
+    final trimmedPriority = (priority ?? '').trim();
+    final trimmedComment = (comment ?? '').trim();
+    if (isOtherFault) {
+      if (trimmedPriority.isEmpty ||
+          trimmedComment.isEmpty ||
+          trimmedComment.length > 500) {
+        return ScanRetryOutcome.unchanged;
+      }
+    } else if (trimmedFault.isEmpty) {
+      return ScanRetryOutcome.unchanged;
+    }
+
+    final stamp = queueStamp();
+    final updated = await _scanQueueLock.run(() async {
+      final scan = scanBox.get(key);
+      if (scan == null ||
+          !scan.isRejected ||
+          !DataProvider._ownedBy(scan, stamp) ||
+          !scan.createProblemTask) {
+        return false;
+      }
+      final pendingCopy = scanPendingBox.get(key);
+      if (pendingCopy != null && DataProvider._ownedBy(pendingCopy, stamp)) {
+        await scanPendingBox.delete(key);
+        await stringBox.delete('scan_pending_$key');
+      }
+      final next = scan.withProblemReplacement(
+        faultUuid: isOtherFault ? '' : trimmedFault,
+        faultTitle: isOtherFault ? null : faultTitle,
+        isOtherFault: isOtherFault,
+        priority: isOtherFault ? trimmedPriority : '',
+        comment: isOtherFault ? trimmedComment : comment,
+      )
         ..lastError = null
         ..lastErrorCode = null
         ..lastShortages = null;

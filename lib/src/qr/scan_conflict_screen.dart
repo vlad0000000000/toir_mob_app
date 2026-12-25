@@ -26,7 +26,9 @@ import '../widgets/photo_viewer_sheet.dart';
 import '../widgets/session_sign_out_hold.dart';
 import '../widgets/spare_part_consumption.dart';
 import 'conflict_detail_widgets.dart';
+import 'direction_picker_sheet.dart';
 import 'inspection_snapshot.dart';
+import 'problem_replacement_sheet.dart';
 import 'scan_error_messages.dart';
 
 /// Экран разрешения конфликта при отправке осмотра.
@@ -71,7 +73,10 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// в Hive до ответа сервера, и без снимка экран во время ожидания слетал бы
   /// на общую заглушку и `genericHint`.
   String? _frozenError;
+  String? _frozenErrorCode;
   String? _frozenShortages;
+  bool? _frozenInvalidDirection;
+  bool? _frozenInvalidProblemReport;
   bool? _frozenComponentRefused;
   bool? _frozenCanResendWithoutUsage;
   bool? _frozenCanResendWithoutFiles;
@@ -218,6 +223,8 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       GlobalState.dataProvider.scanBox.get(widget.scan.key()) ?? widget.scan;
 
   String? get _effectiveError => _isBusy ? _frozenError : _scan.lastError;
+  String? get _effectiveErrorCode =>
+      _isBusy ? _frozenErrorCode : _scan.lastErrorCode;
   String? get _effectiveShortages =>
       _isBusy ? _frozenShortages : _scan.lastShortages;
 
@@ -285,6 +292,32 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// оборудованию (`404 Fault not found`).
   bool get _isMissingFault => isMissingFaultReason(_effectiveError);
 
+  /// Отказ по направлению задачи «Проблема» (`422 invalid_direction`,
+  /// бэкенд `04a8858`): обходчик может выбрать другое направление или отправить
+  /// без направления.
+  bool get _isInvalidDirection =>
+      _isBusy && _frozenInvalidDirection != null
+          ? _frozenInvalidDirection!
+          : _scan.createProblemTask &&
+              isInvalidDirectionConflict(
+                errorCode: _effectiveErrorCode,
+                storedError: _effectiveError,
+              );
+
+  /// Отказ по неисправности задачи «Проблема» (`422 invalid_problem_report`
+  /// или `404 Fault not found` на `createProblemTask == true`): отправлять без
+  /// неисправности нельзя — нужно выбрать другую активную типовую или
+  /// переоформить как «Другое».
+  bool get _isInvalidProblemReport =>
+      _isBusy && _frozenInvalidProblemReport != null
+          ? _frozenInvalidProblemReport!
+          : _scan.createProblemTask &&
+              (isInvalidProblemReportConflict(
+                    errorCode: _effectiveErrorCode,
+                    storedError: _effectiveError,
+                  ) ||
+                  _isMissingFault);
+
   /// Повторный отказ по компоненту, когда сбросить компонент уже нельзя
   /// (например, `resetComponent == true` или компонент уже `null`).
   bool get _isComponentRefusedFinal =>
@@ -315,7 +348,9 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _isStaleRevision ||
       _isComponentRefusedFinal ||
       (_isPhotoRefused && !_canResendWithoutFiles) ||
-      (_isMissingFault && !_canResendWithoutFault);
+      (_isMissingFault &&
+          !_canResendWithoutFault &&
+          !_isInvalidProblemReport);
 
   /// Отказ по компоненту (бэкенд `c5d685d`): повтор как есть даст тот же
   /// ответ — вместо него «Отправить на всё оборудование» или «на цель
@@ -359,12 +394,68 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         ),
       );
 
+  Future<void> _pickAnotherDirection() async {
+    if (_isBusy) return;
+    final dp = GlobalState.dataProvider;
+    final rejectedUuid = (_scan.problemDirectionUuid ?? '').trim();
+    final selection = await showProblemDirectionPicker(
+      context,
+      current: null,
+      optionsListenable: dp.problemDirections,
+      excludedUuids: rejectedUuid.isEmpty ? const {} : {rejectedUuid},
+      onRefresh: API.jwtToken != null ? dp.syncProblemDirections : null,
+    );
+    if (selection == null || !mounted) return;
+    final picked = selection.isCleared ? null : selection.option;
+    await _runRetry(
+      () => dp.resendScanWithDirection(
+        widget.scan.key(),
+        directionUuid: picked?.uuid,
+        directionName: picked?.name,
+      ),
+    );
+  }
+
+  Future<void> _replaceProblem() async {
+    if (_isBusy) return;
+    final dp = GlobalState.dataProvider;
+    final equipmentUuid = (_scan.equipmentUuid ?? '').trim();
+    final rejectedFaultUuid = (_scan.faultUuid ?? '').trim();
+    final replacement = await showProblemReplacementSheet(
+      context,
+      loadProblems: () => [
+        for (final problem in dp.typicalProblems)
+          if (problem.id != 0 &&
+              problem.equipmentUUID == equipmentUuid &&
+              problem.uuid != rejectedFaultUuid)
+            problem,
+      ],
+      initialComment: _scan.comment ?? '',
+      initialPriority: _scan.priority,
+      onRefresh: API.jwtToken != null ? dp.syncTypicalProblems : null,
+    );
+    if (replacement == null || !mounted) return;
+    await _runRetry(
+      () => dp.resendScanWithProblem(
+        widget.scan.key(),
+        faultUuid: replacement.faultUuid,
+        faultTitle: replacement.faultTitle,
+        isOtherFault: replacement.isOtherFault,
+        priority: replacement.priority,
+        comment: replacement.comment,
+      ),
+    );
+  }
+
   /// Отказ из-за удалённой типовой неисправности (`404 Fault not found`),
   /// когда в осмотре есть другие данные, которые можно отправить без неё.
+  /// Для задач «Проблема» (`createProblemTask == true`) запрещено: используется
+  /// [_isInvalidProblemReport] / [_replaceProblem].
   bool get _canResendWithoutFault =>
       _isBusy && _frozenCanResendWithoutFault != null
           ? _frozenCanResendWithoutFault!
-          : _isMissingFault &&
+          : !_scan.createProblemTask &&
+              _isMissingFault &&
               (_scan.faultUuid ?? '').isNotEmpty &&
               ((_scan.taskUuid ?? '').isNotEmpty ||
                   _hasUserComment ||
@@ -717,14 +808,30 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     }
   }
 
-  /// Название выбранной проблемы («Другое» или типовая по кэшу); `null`, если
-  /// проблема в осмотре не указывалась.
+  /// Название выбранной проблемы («Другое» или типовая по кэшу / сохранённому
+  /// названию); `null`, если проблема в осмотре не указывалась.
   String? _problemDisplayLabel() {
     if (_scan.isOtherFault == true) return TypicalProblem.other.title;
     final faultUuid = (_scan.faultUuid ?? '').trim();
     if (faultUuid.isEmpty) return null;
-    return GlobalState.dataProvider.typicalProblemTitleByUuid(faultUuid) ??
-        ScanConflictStrings.unknownTypicalProblem;
+    final cached = GlobalState.dataProvider.typicalProblemTitleByUuid(faultUuid);
+    if (cached != null && cached.trim().isNotEmpty) return cached.trim();
+    final stored = (_scan.faultTitle ?? '').trim();
+    if (stored.isNotEmpty) return stored;
+    return ScanConflictStrings.unknownTypicalProblem;
+  }
+
+  /// Направление задачи «Проблема»; `null` для обычных осмотров без
+  /// `createProblemTask`.
+  String? _directionDisplayLabel() {
+    if (!_scan.createProblemTask) return null;
+    final uuid = (_scan.problemDirectionUuid ?? '').trim();
+    if (uuid.isEmpty) return ProblemDirectionStrings.notSelected;
+    final cached = GlobalState.dataProvider.problemDirectionByUuid(uuid)?.name;
+    if (cached != null && cached.trim().isNotEmpty) return cached.trim();
+    final stored = (_scan.problemDirectionName ?? '').trim();
+    if (stored.isNotEmpty) return stored;
+    return ProblemDirectionStrings.directionChangedTitle;
   }
 
   /// Человекочитаемый приоритет осмотра; `null`, если не задан.
@@ -747,6 +854,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     final usageLines = _usageDisplayLines();
     final problemLabel = _problemDisplayLabel();
     final priorityLabel = _priorityDisplayLabel();
+    final directionLabel = _directionDisplayLabel();
     final lines = <String>[
       _equipmentName(),
       if ((_scan.componentPath ?? '').trim().isNotEmpty)
@@ -759,6 +867,8 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
         '${ScanConflictStrings.problemLabel}: $problemLabel',
       if (priorityLabel != null)
         '${ScanConflictStrings.priorityLabel}: $priorityLabel',
+      if (directionLabel != null)
+        '${ProblemDirectionStrings.title}: $directionLabel',
       if (usageLines.length == 1)
         '${ScanConflictStrings.usageLabel}: ${usageLines.single}'
       else if (usageLines.length > 1) ...[
@@ -856,7 +966,13 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                                               : _isStaleRevision
                                                   ? ScanConflictStrings
                                                       .staleRevisionHint
-                                                  : _isComponentRefused
+                                                  : _isInvalidDirection
+                                                      ? ProblemDirectionStrings
+                                                          .invalidDirectionHint
+                                                      : _isInvalidProblemReport
+                                                          ? ProblemDirectionStrings
+                                                              .invalidProblemReportHint
+                                                          : _isComponentRefused
                                               ? InspectionComponentStrings
                                                   .refusedHint
                                               : _isComponentRefusedFinal
@@ -1014,6 +1130,8 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   }
 
   void _freezeConflictSnapshot({required bool deleting}) {
+    final invalidDirection = _isInvalidDirection;
+    final invalidProblemReport = _isInvalidProblemReport;
     final componentRefused = _isComponentRefused;
     final canResendWithoutUsage = _canResendWithoutUsage;
     final canResendWithoutFiles = _canResendWithoutFiles;
@@ -1022,7 +1140,10 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _isBusy = true;
       _isDeleting = deleting;
       _frozenError = _scan.lastError;
+      _frozenErrorCode = _scan.lastErrorCode;
       _frozenShortages = _scan.lastShortages;
+      _frozenInvalidDirection = invalidDirection;
+      _frozenInvalidProblemReport = invalidProblemReport;
       _frozenComponentRefused = componentRefused;
       _frozenCanResendWithoutUsage = canResendWithoutUsage;
       _frozenCanResendWithoutFiles = canResendWithoutFiles;
@@ -1035,7 +1156,10 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       _isBusy = false;
       _isDeleting = false;
       _frozenError = null;
+      _frozenErrorCode = null;
       _frozenShortages = null;
+      _frozenInvalidDirection = null;
+      _frozenInvalidProblemReport = null;
       _frozenComponentRefused = null;
       _frozenCanResendWithoutUsage = null;
       _frozenCanResendWithoutFiles = null;
@@ -1214,6 +1338,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
     final taskTitle = (_scan.taskTitle ?? '').trim();
     final problemLabel = _problemDisplayLabel();
     final priorityLabel = _priorityDisplayLabel();
+    final directionLabel = _directionDisplayLabel();
     final usageLines = _usageDisplayLines();
     final commentText = (_scan.comment ?? '').trim().isEmpty
         ? ScanConflictStrings.noComment
@@ -1251,6 +1376,19 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
           label: ScanConflictStrings.priorityLabel,
           child: Text(
             priorityLabel,
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.42,
+              fontWeight: FontWeight.w400,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      if (directionLabel != null)
+        _DataFieldRow(
+          label: ProblemDirectionStrings.title,
+          child: Text(
+            directionLabel,
             style: TextStyle(
               fontSize: 14,
               height: 1.42,
@@ -1711,7 +1849,53 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
             children: [
               // Задачу закрыл другой или её пропустили — повтор даст тот же
               // отказ, кнопки нет: остаётся только удалить.
-              if (_isComponentRefused) ...[
+              if (_isInvalidDirection) ...[
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
+                  child: ElevatedButton.icon(
+                    onPressed: _isBusy ? null : _pickAnotherDirection,
+                    icon: _isBusy && !_isDeleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.explore_outlined),
+                    label: Text(
+                      _isBusy && !_isDeleting
+                          ? ScanConflictStrings.sending
+                          : ProblemDirectionStrings.pickAnotherDirection,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+              ] else if (_isInvalidProblemReport) ...[
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 52,
+                    minWidth: double.infinity,
+                  ),
+                  child: ElevatedButton.icon(
+                    onPressed: _isBusy ? null : _replaceProblem,
+                    icon: _isBusy && !_isDeleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.swap_horiz_rounded),
+                    label: Text(
+                      _isBusy && !_isDeleting
+                          ? ScanConflictStrings.sending
+                          : ProblemDirectionStrings.replaceProblem,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: AppConstants.spacingSM),
+              ] else if (_isComponentRefused) ...[
                 ConstrainedBox(
                   constraints: const BoxConstraints(
                     minHeight: 52,

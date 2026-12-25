@@ -45,10 +45,19 @@ String scanErrorMessage(Object error) {
   if (error is ServerFailureException && error.isStaleRevision) {
     return ScanQueueStrings.errorStaleRevision;
   }
-  // Отказ по компоненту (бэкенд `c5d685d`) — по коду, своими словами: по
-  // этой строке экран разбора узнаёт его и предлагает отправить без
-  // компонента ([isComponentRefusalReason]).
+  // Отказ по направлению / неисправности / лимиту фото задачи «Проблема»
+  // (бэкенд `04a8858`): проверяем строго по машинному коду до текстовых
+  // эвристик.
   if (error is ServerFailureException) {
+    if (error.errorCode == invalidDirectionCode) {
+      return ProblemDirectionStrings.invalidDirectionError;
+    }
+    if (error.errorCode == invalidProblemReportCode) {
+      return ProblemDirectionStrings.invalidProblemReportError;
+    }
+    if (error.errorCode == taskPhotoLimitExceededCode) {
+      return ProblemDirectionStrings.taskPhotoLimitExceededError;
+    }
     final reason = componentRefusalReason(error.errorCode);
     if (reason != null) return reason;
   }
@@ -255,6 +264,39 @@ bool isNoRightsReason(String? stored) =>
 bool isEquipmentNotFoundReason(String? stored) =>
     stored != null &&
     scanStoredReason(stored) == ScanQueueStrings.errorEquipmentNotFound;
+
+/// Машинные коды 422-отказов задачи «Проблема» (бэкенд `04a8858`).
+const String invalidDirectionCode = 'invalid_direction';
+const String invalidProblemReportCode = 'invalid_problem_report';
+const String taskPhotoLimitExceededCode = 'task_photo_limit_exceeded';
+
+/// Отказ по выбранному направлению задачи «Проблема» (`422 invalid_direction`,
+/// бэкенд `04a8858`). Первично сверяется по [errorCode], текстовый fallback
+/// страхует записи без сохранённого кода.
+bool isInvalidDirectionConflict({
+  String? errorCode,
+  String? storedError,
+}) {
+  if (errorCode == invalidDirectionCode) return true;
+  final text = (storedError ?? '').trim();
+  if (text.isEmpty) return false;
+  return text == ProblemDirectionStrings.invalidDirectionError ||
+      text.contains('Направление не найдено или неактивно');
+}
+
+/// Отказ по неисправности при создании задачи «Проблема»
+/// (`422 invalid_problem_report`, бэкенд `04a8858`). Первично сверяется по
+/// [errorCode], текстовый fallback страхует записи без сохранённого кода.
+bool isInvalidProblemReportConflict({
+  String? errorCode,
+  String? storedError,
+}) {
+  if (errorCode == invalidProblemReportCode) return true;
+  final text = (storedError ?? '').trim();
+  if (text.isEmpty) return false;
+  return text == ProblemDirectionStrings.invalidProblemReportError ||
+      text.contains('Выберите активную неисправность этого оборудования');
+}
 
 /// Причина отказа по компоненту по машинному коду; `null` — код не про
 /// компонент.
