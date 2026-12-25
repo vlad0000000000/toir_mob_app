@@ -434,6 +434,27 @@ void main() {
     await tester.tap(find.text(DialogStrings.send).last);
     await tester.pumpAndSettle();
 
+    // Если в фоне отключили последнее активное направление (список стал пуст),
+    // отправка тоже останавливается с предупреждением.
+    await tester.tap(find.text('Понятно'));
+    await tester.pumpAndSettle();
+
+    dp.problemDirections.value = const [dirMech];
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(ProblemDirectionStrings.title));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Механика'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Отправить'));
+    await tester.pumpAndSettle();
+
+    dp.problemDirections.value = const [];
+    await tester.pump();
+
+    await tester.tap(find.text(DialogStrings.send).last);
+    await tester.pumpAndSettle();
+
     expect(
       find.text(ProblemDirectionStrings.directionChangedTitle),
       findsOneWidget,

@@ -403,6 +403,7 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
       current: null,
       optionsListenable: dp.problemDirections,
       excludedUuids: rejectedUuid.isEmpty ? const {} : {rejectedUuid},
+      highlightClearedWhenNull: rejectedUuid.isEmpty,
       onRefresh: API.jwtToken != null ? dp.syncProblemDirections : null,
     );
     if (selection == null || !mounted) return;

@@ -264,8 +264,9 @@ class _ResultControlsState extends State<ResultControls> {
     final controller = widget.directionController;
     final current = controller?.value;
     if (controller != null && current != null) {
-      final list = GlobalState.dataProvider.problemDirections.value;
-      if (list.isNotEmpty) {
+      final dp = GlobalState.dataProvider;
+      final list = dp.problemDirections.value;
+      if (list.isNotEmpty || dp.problemDirectionsSupported) {
         ProblemDirectionOption? fresh;
         for (final item in list) {
           if (item.uuid == current.uuid) {
@@ -812,7 +813,9 @@ class _ResultControlsState extends State<ResultControls> {
       context,
       current: controller.value,
       optionsListenable: dp.problemDirections,
-      onRefresh: () => dp.syncProblemDirections(),
+      onRefresh: API.jwtToken != null && dp.problemDirections.value.isEmpty
+          ? dp.syncProblemDirections
+          : null,
     );
     if (selected == null || !mounted) return;
     controller.value = selected.isCleared ? null : selected.option;

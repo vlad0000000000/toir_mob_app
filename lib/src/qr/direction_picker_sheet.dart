@@ -33,6 +33,7 @@ Future<ProblemDirectionSelection?> showProblemDirectionPicker(
   required ProblemDirectionOption? current,
   required ValueListenable<List<ProblemDirectionOption>> optionsListenable,
   Set<String> excludedUuids = const {},
+  bool highlightClearedWhenNull = true,
   Future<void> Function()? onRefresh,
 }) {
   return showModalBottomSheet<ProblemDirectionSelection>(
@@ -45,6 +46,7 @@ Future<ProblemDirectionSelection?> showProblemDirectionPicker(
       current: current,
       optionsListenable: optionsListenable,
       excludedUuids: excludedUuids,
+      highlightClearedWhenNull: highlightClearedWhenNull,
       onRefresh: onRefresh,
     ),
   );
@@ -54,12 +56,14 @@ class _DirectionPickerSheet extends StatefulWidget {
   final ProblemDirectionOption? current;
   final ValueListenable<List<ProblemDirectionOption>> optionsListenable;
   final Set<String> excludedUuids;
+  final bool highlightClearedWhenNull;
   final Future<void> Function()? onRefresh;
 
   const _DirectionPickerSheet({
     required this.current,
     required this.optionsListenable,
     required this.excludedUuids,
+    required this.highlightClearedWhenNull,
     this.onRefresh,
   });
 
@@ -183,7 +187,8 @@ class _DirectionPickerSheetState extends State<_DirectionPickerSheet> {
                 _DirectionRow(
                   icon: Icons.remove_circle_outline_rounded,
                   title: ProblemDirectionStrings.notSelectedOption,
-                  selected: currentUuid == null,
+                  selected:
+                      currentUuid == null && widget.highlightClearedWhenNull,
                   onTap: () => Navigator.of(context)
                       .pop(const ProblemDirectionSelection.cleared()),
                 ),

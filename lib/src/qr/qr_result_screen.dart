@@ -821,11 +821,13 @@ class _QRResultScreenState extends State<QRResultScreen>
   }
 
   /// Проверяет, что выбранное до окна подтверждения направление не отключили
-  /// в фоне за время показа диалога.
+  /// в фоне за время показа диалога (включая случай, когда отключили последнее
+  /// активное направление и список стал пустым при подтверждённом `supported`).
   bool _isChosenDirectionStillAvailable(ProblemDirectionOption chosen) {
     if (directionController.value?.uuid != chosen.uuid) return false;
-    final list = GlobalState.dataProvider.problemDirections.value;
-    if (list.isEmpty) return true;
+    final dp = GlobalState.dataProvider;
+    final list = dp.problemDirections.value;
+    if (!dp.problemDirectionsSupported && list.isEmpty) return true;
     return list.any((item) => item.uuid == chosen.uuid);
   }
 

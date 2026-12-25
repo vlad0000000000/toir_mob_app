@@ -147,6 +147,8 @@ class _ProblemReplacementSheetState extends State<_ProblemReplacementSheet> {
     }
     if (trimmed.isEmpty) {
       commentErr = 'Укажите описание проблемы';
+    } else if (trimmed.length > problemDescriptionLimit) {
+      commentErr = 'Описание не должно превышать $problemDescriptionLimit символов';
     }
     if (priorityErr != null || commentErr != null) {
       setState(() {
