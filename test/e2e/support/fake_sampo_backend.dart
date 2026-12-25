@@ -336,6 +336,26 @@ class FakeSampoBackend {
     {'uuid': 'loc-1', 'name': 'Цех 1', 'type': 'room'},
   ];
 
+  /// Поддержка `GET /v1/custom_role/problem-options` (бэкенд `04a8858`).
+  /// При `false` сервер отвечает 404 (режим старого сервера).
+  bool problemDirectionOptionsSupported = true;
+
+  /// Активные направления компании для выбора при создании задачи «Проблема».
+  List<Map<String, dynamic>> problemDirectionOptions = [
+    {
+      'id': 10,
+      'uuid': 'dir-mech-1',
+      'name': 'Механика',
+      'description': 'Механические узлы и приводы',
+    },
+    {
+      'id': 20,
+      'uuid': 'dir-elec-2',
+      'name': 'Электрика',
+      'description': 'Шкафы управления и электрика',
+    },
+  ];
+
   Map<String, dynamic> notificationSettings = {
     'notifications_enabled': true,
     'realtime_enabled': false,
@@ -614,6 +634,10 @@ class FakeSampoBackend {
     Map<String, dynamic>? sparePartUsage,
     String? inspectorUuid,
     String directionScope = 'all',
+    String? problemDirectionMode,
+    Map<String, dynamic>? direction,
+    List<Map<String, dynamic>> directions = const [],
+    Map<String, dynamic>? responsibleUser,
     List<String> allowedActions = const ['execute', 'take'],
     bool isMaintenance = false,
   }) =>
@@ -632,8 +656,11 @@ class FakeSampoBackend {
         if (issuedTarget != null) 'issued_target': issuedTarget,
         if (sparePartUsage != null) 'spare_part_usage': sparePartUsage,
         'inspector': inspectorUuid == null ? null : {'uuid': inspectorUuid},
+        if (responsibleUser != null) 'responsible_user': responsibleUser,
         'direction_scope': directionScope,
-        'directions': const <dynamic>[],
+        'problem_direction_mode': problemDirectionMode,
+        'direction': direction,
+        'directions': directions,
         'allowed_actions': allowedActions,
         'periodic_task': {
           'id': periodicTaskId,
@@ -844,6 +871,8 @@ class FakeSampoBackend {
     String? inspectionUuid,
     String? responsibleUserUuid,
     String? responsibleUserFullname,
+    String targetScope = 'mobile',
+    bool canOpenTarget = true,
     Map<String, dynamic> payload = const {},
   }) =>
       {
@@ -863,8 +892,8 @@ class FakeSampoBackend {
         'inspection_uuid': inspectionUuid,
         'responsible_user_uuid': responsibleUserUuid,
         'responsible_user_fullname': responsibleUserFullname,
-        'target_scope': 'mobile',
-        'can_open_target': true,
+        'target_scope': targetScope,
+        'can_open_target': canOpenTarget,
         'payload': payload,
       };
 
@@ -1295,6 +1324,41 @@ class FakeSampoBackend {
       );
     }
 
+    // --- Направления для задач по проблеме (бэкенд `04a8858`) ---
+    if (method == 'GET' && path == '/v1/custom_role/problem-options') {
+      if (!problemDirectionOptionsSupported) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Not Found'},
+          headers: accessHeaders,
+        );
+      }
+      if (!user.permissions.contains(Perm.inspectionCreate)) {
+        return FakeHttpResponse.json(
+          403,
+          {
+            'code': 'permission_denied',
+            'detail': 'Недостаточно прав для выполнения операции.',
+          },
+          headers: accessHeaders,
+        );
+      }
+      final etag = _strongEtagOf(jsonEncode(problemDirectionOptions));
+      final headers = {
+        ...accessHeaders,
+        'etag': etag,
+        'cache-control': 'private, no-cache',
+      };
+      if (_matchesIfNoneMatch(req.header('if-none-match'), etag)) {
+        return FakeHttpResponse(statusCode: 304, headers: headers);
+      }
+      return FakeHttpResponse.json(
+        200,
+        problemDirectionOptions,
+        headers: headers,
+      );
+    }
+
     // --- Задачи, осмотры, ППР, типовые неисправности ---
     if (method == 'GET' &&
         path == '/v1/company/periodic_task/periodicity-rules') {
@@ -1467,8 +1531,80 @@ class FakeSampoBackend {
           );
         }
       }
+      final createProblemTask = fields['create_problem_task'] == 'true';
+      Map<String, dynamic>? resolvedProblemDir;
+      if (createProblemTask) {
+        if (req.multipartFiles.length > 3) {
+          return FakeHttpResponse.json(
+            422,
+            {
+              'code': 'task_photo_limit_exceeded',
+              'detail': 'К задаче можно прикрепить не более 3 фотографий.',
+            },
+            headers: accessHeaders,
+          );
+        }
+        final dirUuid = (fields['problem_direction_uuid'] ?? '').trim();
+        if (dirUuid.isNotEmpty) {
+          resolvedProblemDir = problemDirectionOptions
+              .where((d) => d['uuid'] == dirUuid)
+              .firstOrNull;
+          if (resolvedProblemDir == null) {
+            return FakeHttpResponse.json(
+              422,
+              {
+                'code': 'invalid_direction',
+                'detail': 'Направление не найдено или неактивно.',
+              },
+              headers: accessHeaders,
+            );
+          }
+        }
+        final isOther = fields['is_other_fault'] == 'true';
+        if (isOther) {
+          final prio = (fields['priority'] ?? '').trim();
+          final comment = (fields['comment'] ?? '').trim();
+          if (prio.isEmpty || comment.isEmpty || comment.length > 500) {
+            return FakeHttpResponse.json(
+              422,
+              {
+                'code': 'invalid_problem_report',
+                'detail': 'Укажите приоритет и описание проблемы.',
+              },
+              headers: accessHeaders,
+            );
+          }
+        } else {
+          final faultUuid = (fields['fault_uuid'] ?? '').trim();
+          final eqUuid = (fields['equipment_uuid'] ?? '').trim();
+          final fault = typicalProblems
+              .where((f) =>
+                  f['uuid'] == faultUuid &&
+                  (f['equipment_uuid'] == eqUuid ||
+                      (f['equipment'] is Map &&
+                          (f['equipment'] as Map)['uuid'] == eqUuid)))
+              .firstOrNull;
+          if (fault == null) {
+            return FakeHttpResponse.json(
+              422,
+              {
+                'code': 'invalid_problem_report',
+                'detail': 'Выберите активную неисправность этого оборудования.',
+              },
+              headers: accessHeaders,
+            );
+          }
+        }
+      }
       _applyInspectionSideEffects(fields);
       final uuid = 'insp-created-${++_createdInspectionSeq}';
+      if (createProblemTask) {
+        _createProblemTaskSideEffects(
+          inspectionUuid: uuid,
+          fields: fields,
+          direction: resolvedProblemDir,
+        );
+      }
       final created = FakeHttpResponse.json(
         201,
         {'uuid': uuid, 'result_status': 'closed'},
@@ -2122,6 +2258,97 @@ class FakeSampoBackend {
           }
         }
       } catch (_) {}
+    }
+  }
+
+  void _createProblemTaskSideEffects({
+    required String inspectionUuid,
+    required Map<String, String> fields,
+    required Map<String, dynamic>? direction,
+  }) {
+    final eqUuid = (fields['equipment_uuid'] ?? '').trim();
+    final eq = equipment.where((e) => e['uuid'] == eqUuid).firstOrNull;
+    final eqId = (eq?['id'] as int?) ?? 1;
+    final eqName = (eq?['name'] as String?) ?? 'Оборудование';
+    final isOther = fields['is_other_fault'] == 'true';
+    final comment = (fields['comment'] ?? '').trim();
+    final faultUuid = (fields['fault_uuid'] ?? '').trim();
+    final fault = isOther
+        ? null
+        : typicalProblems.where((f) => f['uuid'] == faultUuid).firstOrNull;
+    final priority = isOther
+        ? (fields['priority'] ?? 'medium').trim()
+        : (fault?['default_priority']?.toString() ?? 'medium');
+    final description = comment.isNotEmpty
+        ? comment
+        : (fault?['title']?.toString() ?? 'Проблема');
+    final mode = direction != null ? 'single' : 'none';
+    final dirRef = direction == null
+        ? null
+        : {
+            'id': direction['id'],
+            'uuid': direction['uuid'],
+            'name': direction['name'],
+          };
+    final taskUuid = 'problem-task-$inspectionUuid';
+    final ptUuid = 'problem-pt-$inspectionUuid';
+    tasks.add(
+      taskJson(
+        uuid: taskUuid,
+        periodicTaskUuid: ptUuid,
+        periodicTaskId: 5000 + _createdInspectionSeq,
+        title: 'Проблема',
+        description: description,
+        equipmentUuid: eqUuid,
+        equipmentId: eqId,
+        equipmentName: eqName,
+        periodicityRule: 'once',
+        targetType: 'ad_hoc',
+        directionScope: dirRef != null ? 'single' : 'all',
+        problemDirectionMode: mode,
+        direction: dirRef,
+        directions: dirRef != null ? [dirRef] : const [],
+        allowedActions: const ['execute', 'take'],
+      ),
+    );
+    if (dirRef != null) {
+      notifications.add(
+        notificationJson(
+          uuid: 'notif-new-task-$inspectionUuid',
+          notificationType: 'new_task',
+          title: 'Новая задача: Проблема',
+          description: '$description\nНаправление: ${dirRef['name']}',
+          equipmentUuid: eqUuid,
+          equipmentName: eqName,
+          inspectionUuid: taskUuid,
+          targetScope: 'role',
+          payload: {
+            'periodic_task': {'direction_mode': 'single'},
+            'direction': dirRef,
+            'target_role': dirRef,
+          },
+        ),
+      );
+      if (priority == 'high') {
+        notifications.add(
+          notificationJson(
+            uuid: 'notif-high-$inspectionUuid',
+            notificationType: 'inspection_high_priority',
+            title: 'Высокий приоритет: $eqName',
+            description: description,
+            priority: 'high',
+            priorityDisplay: 'Высокий',
+            equipmentUuid: eqUuid,
+            equipmentName: eqName,
+            inspectionUuid: taskUuid,
+            targetScope: 'role',
+            payload: {
+              'target_role': dirRef,
+              'direction': dirRef,
+            },
+          ),
+        );
+      }
     }
   }
 

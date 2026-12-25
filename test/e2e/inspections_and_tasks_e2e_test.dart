@@ -859,11 +859,9 @@ void main() {
             );
             await harness.waitUntilGone(tester, find.byType(QRResultScreen));
 
-            // 4. Синхронизируем очереди -> создаются и осмотр, и заявка «Проблема».
-            await harness.awaitAsync(
-              tester,
-              harness.dataProvider.syncPeriodicTasks(),
-            );
+            // 4. Синхронизируем очередь -> при подтверждённом `/problem-options`
+            // проблема «Другое» уходит единым POST `/fault_inspections/` с
+            // `create_problem_task=true`, без отдельного POST `/periodic_task/`.
             await harness.awaitAsync(
               tester,
               harness.dataProvider.syncScans(),
@@ -875,14 +873,18 @@ void main() {
                 '/v1/company/periodic_task/',
                 method: 'POST',
               ),
-              isNotEmpty,
-              reason: 'Для проблемы «Другое» должна создаться заявка POST /periodic_task/',
+              isEmpty,
+              reason:
+                  'На сервере 04a8858 проблема «Другое» создаётся единым осмотром без POST /periodic_task/',
             );
             final postScans = harness.backend.requestsFor(
               '/v1/company/fault_inspections/',
               method: 'POST',
             );
             expect(postScans, isNotEmpty);
+            expect(postScans.first.multipartFields['create_problem_task'], 'true');
+            expect(postScans.first.multipartFields['is_other_fault'], 'true');
+            expect(postScans.first.multipartFields['priority'], 'high');
             expect(
               postScans.first.multipartFields['comment'],
               'Посторонний шум в редукторе',
