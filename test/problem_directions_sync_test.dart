@@ -300,4 +300,88 @@ void main() {
     await dp.ensureProblemDirectionsLoaded();
     expect(calls, 1);
   });
+
+  test(
+      '403 и снятие права inspection очищают кэш направлений в accountStateBox (не всплывает после перезапуска)',
+      () async {
+    var forbidden = false;
+    handler = (request) async {
+      if (forbidden) {
+        request.response.statusCode = 403;
+        request.response.headers
+            .set('content-type', 'application/json; charset=utf-8');
+        request.response.add(utf8.encode(jsonEncode({
+          'code': 'permission_denied',
+          'detail': 'Недостаточно прав',
+        })));
+        await request.response.close();
+        return;
+      }
+      request.response.statusCode = 200;
+      request.response.headers
+          .set('content-type', 'application/json; charset=utf-8');
+      request.response.headers.set('etag', '"v-perm"');
+      request.response.add(utf8.encode(jsonEncode([
+        {'id': 1, 'uuid': 'dir-1', 'name': 'Механика'},
+      ])));
+      await request.response.close();
+    };
+
+    await dp.syncProblemDirections();
+    expect(dp.problemDirections.value, hasLength(1));
+
+    // 403 стирает кэш и ETag на диске, а не только в памяти.
+    forbidden = true;
+    await dp.syncProblemDirections(forceProbe: true);
+    expect(dp.problemDirections.value, isEmpty);
+    final after403 = await testDataProvider(
+      stringBox: dp.stringBox,
+      accountStateBox: dp.accountStateBox,
+    );
+    expect(after403.problemDirections.value, isEmpty);
+
+    // Восстанавливаем кэш и проверяем снятие sectionAccess.inspection.
+    forbidden = false;
+    await dp.syncProblemDirections(forceProbe: true);
+    expect(dp.problemDirections.value, hasLength(1));
+
+    dp.accessProfile.value = profileWithInspection(allowInspection: false);
+    await dp.syncProblemDirections();
+    expect(dp.problemDirections.value, isEmpty);
+    final afterRevoke = await testDataProvider(
+      stringBox: dp.stringBox,
+      accountStateBox: dp.accountStateBox,
+    );
+    expect(afterRevoke.problemDirections.value, isEmpty);
+  });
+
+  test(
+      'capability сервера по API.baseUrl наследуется новым аккаунтом с пустым accountStateBox',
+      () async {
+    handler = (request) async {
+      request.response.statusCode = 200;
+      request.response.headers
+          .set('content-type', 'application/json; charset=utf-8');
+      request.response.add(utf8.encode(jsonEncode([
+        {'id': 1, 'uuid': 'dir-1', 'name': 'Механика'},
+      ])));
+      await request.response.close();
+    };
+
+    await dp.syncProblemDirections();
+    expect(dp.problemDirectionsSupported, isTrue);
+
+    // Новый аккаунт на том же устройстве: accountStateBox пуст, stringBox общий.
+    final freshAccountBox = await Hive.openBox<String>('account_state_user_b');
+    final newAccountProvider = await testDataProvider(
+      stringBox: dp.stringBox,
+      accountStateBox: freshAccountBox,
+    );
+    expect(
+      newAccountProvider.problemDirectionsSupport.value,
+      ProblemDirectionsSupport.supported,
+    );
+    expect(newAccountProvider.problemDirectionsSupported, isTrue);
+    expect(newAccountProvider.problemDirections.value, isEmpty);
+  });
 }

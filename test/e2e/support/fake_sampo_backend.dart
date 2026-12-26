@@ -242,6 +242,11 @@ class FakeSampoBackend {
   bool allowMultipleTasksPerQrScan = true;
   String companyTimezone = 'Europe/Moscow';
 
+  /// Включает серверный отбор задач (`only_my_roles`, `responsible_user_uuids`,
+  /// `inspector_uuids`) и уведомлений по текущему пользователю и его направлению
+  /// (зеркало бэкенда `04a8858` / `c6b6022` для мультиаккаунтных E2E-тестов).
+  bool enforceDirectionScoping = false;
+
   Map<String, String> equipmentStates = {
     'in_operation': 'В работе',
     'in_repair': 'В ремонте',
@@ -618,6 +623,7 @@ class FakeSampoBackend {
     required String equipmentName,
     String? description = 'Проверить узел и уровень масла',
     String resultStatus = 'scheduled',
+    String? priority,
     String targetType = 'periodic_task',
     String periodicityRule = 'daily',
     String? periodicityRuleDisplay,
@@ -644,6 +650,7 @@ class FakeSampoBackend {
       {
         'uuid': uuid,
         'result_status': resultStatus,
+        if (priority != null) 'priority': priority,
         'target_type': targetType,
         'equipment_uuid': equipmentUuid,
         'equipment': {'uuid': equipmentUuid, 'name': equipmentName},
@@ -1486,17 +1493,40 @@ class FakeSampoBackend {
           const [];
       final executableOnly =
           req.queryParametersAll['executable_only']?.firstOrNull == 'true';
-      final filtered = statuses.isEmpty
-          ? tasks
-          : [
-              for (final t in tasks)
-                if (statuses.contains(t['result_status']) &&
-                    !(executableOnly &&
-                        t['result_status'] == 'closed' &&
-                        (t['review'] is! Map ||
-                            (t['review'] as Map)['state'] != 'returned')))
-                  t,
-            ];
+      final onlyMyRoles =
+          req.queryParametersAll['only_my_roles']?.firstOrNull == 'true';
+      final respUuids =
+          req.queryParametersAll['responsible_user_uuids'] ?? const [];
+      final inspUuids = req.queryParametersAll['inspector_uuids'] ?? const [];
+      final filtered = <Map<String, dynamic>>[];
+      for (final t in tasks) {
+        if (statuses.isNotEmpty && !statuses.contains(t['result_status'])) {
+          continue;
+        }
+        if (executableOnly &&
+            t['result_status'] == 'closed' &&
+            (t['review'] is! Map ||
+                (t['review'] as Map)['state'] != 'returned')) {
+          continue;
+        }
+        if (enforceDirectionScoping) {
+          final inspectorUuid =
+              t['inspector'] is Map ? (t['inspector'] as Map)['uuid'] : null;
+          final responsibleUuid = t['responsible_user'] is Map
+              ? (t['responsible_user'] as Map)['uuid']
+              : null;
+          if (respUuids.isNotEmpty && !respUuids.contains(responsibleUuid)) {
+            continue;
+          }
+          if (inspUuids.isNotEmpty && !inspUuids.contains(inspectorUuid)) {
+            continue;
+          }
+          if (onlyMyRoles && !_isTaskVisibleForUser(t, user)) {
+            continue;
+          }
+        }
+        filtered.add(t);
+      }
       return FakeHttpResponse.json(200, filtered, headers: accessHeaders);
     }
     if (method == 'GET' && path.startsWith('/v1/company/fault_inspections/')) {
@@ -1602,6 +1632,7 @@ class FakeSampoBackend {
         _createProblemTaskSideEffects(
           inspectionUuid: uuid,
           fields: fields,
+          files: req.multipartFiles,
           direction: resolvedProblemDir,
         );
       }
@@ -2076,21 +2107,27 @@ class FakeSampoBackend {
       );
     }
     if (method == 'GET' && path == '/v1/company/notifications/mobile') {
+      final visible = enforceDirectionScoping
+          ? [
+              for (final n in notifications)
+                if (_isNotificationVisibleForUser(n, user)) n,
+            ]
+          : notifications;
       final skip =
           int.tryParse(req.queryParametersAll['skip']?.firstOrNull ?? '') ?? 0;
       final limit =
           int.tryParse(req.queryParametersAll['limit']?.firstOrNull ?? '') ??
               50;
-      final safeStart = skip.clamp(0, notifications.length);
-      final safeEnd = (safeStart + limit).clamp(0, notifications.length);
-      final slice = notifications.sublist(safeStart, safeEnd);
-      final unread = notifications.where((n) => n['is_read'] != true).length;
+      final safeStart = skip.clamp(0, visible.length);
+      final safeEnd = (safeStart + limit).clamp(0, visible.length);
+      final slice = visible.sublist(safeStart, safeEnd);
+      final unread = visible.where((n) => n['is_read'] != true).length;
       return FakeHttpResponse.json(
         200,
         {
           'items': slice,
           'unread_count': unread,
-          'total': notifications.length,
+          'total': visible.length,
         },
         headers: accessHeaders,
       );
@@ -2102,10 +2139,27 @@ class FakeSampoBackend {
         '/v1/company/notifications/mobile/'.length,
         path.length - '/read'.length,
       );
-      for (final n in notifications) {
-        if (n['uuid'] == uuid) n['is_read'] = true;
+      final visible = enforceDirectionScoping
+          ? [
+              for (final n in notifications)
+                if (_isNotificationVisibleForUser(n, user)) n,
+            ]
+          : notifications;
+      var matched = false;
+      for (final n in visible) {
+        if (n['uuid'] == uuid) {
+          n['is_read'] = true;
+          matched = true;
+        }
       }
-      final unread = notifications.where((n) => n['is_read'] != true).length;
+      if (enforceDirectionScoping && !matched) {
+        return FakeHttpResponse.json(
+          404,
+          {'detail': 'Notification not found'},
+          headers: accessHeaders,
+        );
+      }
+      final unread = visible.where((n) => n['is_read'] != true).length;
       return FakeHttpResponse.json(
         200,
         {'unread_count': unread},
@@ -2261,9 +2315,60 @@ class FakeSampoBackend {
     }
   }
 
+  bool _isTaskVisibleForUser(
+    Map<String, dynamic> task,
+    FakeBackendUser user,
+  ) {
+    final inspectorUuid =
+        task['inspector'] is Map ? (task['inspector'] as Map)['uuid'] : null;
+    if (inspectorUuid == user.uuid) return true;
+    final mode = task['problem_direction_mode'] as String?;
+    if (mode == 'none') return false;
+    final dirUuid =
+        task['direction'] is Map ? (task['direction'] as Map)['uuid'] : null;
+    final dirs = task['directions'] is List
+        ? [
+            for (final d in task['directions'] as List)
+              if (d is Map && d['uuid'] is String) d['uuid'] as String,
+          ]
+        : const <String>[];
+    final hasAllDirections =
+        user.permissions.contains(Perm.scopeAllDirections);
+    if (mode == 'single') {
+      if (hasAllDirections) return true;
+      return user.directionUuid != null &&
+          (dirUuid == user.directionUuid || dirs.contains(user.directionUuid));
+    }
+    if (task['direction_scope'] == 'all') return true;
+    return user.directionUuid != null &&
+        (dirUuid == user.directionUuid || dirs.contains(user.directionUuid));
+  }
+
+  bool _isNotificationVisibleForUser(
+    Map<String, dynamic> notification,
+    FakeBackendUser user,
+  ) {
+    final targetUserUuid = notification['target_user_uuid'] as String?;
+    if (targetUserUuid != null && targetUserUuid.isNotEmpty) {
+      return targetUserUuid == user.uuid;
+    }
+    final payload = notification['payload'] is Map
+        ? notification['payload'] as Map
+        : const <String, dynamic>{};
+    final dirUuid = payload['direction'] is Map
+        ? (payload['direction'] as Map)['uuid'] as String?
+        : (payload['target_role'] is Map
+            ? (payload['target_role'] as Map)['uuid'] as String?
+            : null);
+    if (dirUuid == null || dirUuid.isEmpty) return true;
+    if (user.permissions.contains(Perm.scopeAllDirections)) return true;
+    return user.directionUuid == dirUuid;
+  }
+
   void _createProblemTaskSideEffects({
     required String inspectionUuid,
     required Map<String, String> fields,
+    required List<({String name, String? filename, List<int> bytes})> files,
     required Map<String, dynamic>? direction,
   }) {
     final eqUuid = (fields['equipment_uuid'] ?? '').trim();
@@ -2279,9 +2384,15 @@ class FakeSampoBackend {
     final priority = isOther
         ? (fields['priority'] ?? 'medium').trim()
         : (fault?['default_priority']?.toString() ?? 'medium');
-    final description = comment.isNotEmpty
-        ? comment
-        : (fault?['title']?.toString() ?? 'Проблема');
+    final faultTitle = fault?['title']?.toString().trim() ?? '';
+    final String description;
+    if (!isOther && faultTitle.isNotEmpty) {
+      description = comment.isNotEmpty
+          ? 'Неисправность: $faultTitle\nКомментарий: $comment'
+          : 'Неисправность: $faultTitle';
+    } else {
+      description = comment.isNotEmpty ? comment : 'Проблема';
+    }
     final mode = direction != null ? 'single' : 'none';
     final dirRef = direction == null
         ? null
@@ -2290,6 +2401,30 @@ class FakeSampoBackend {
             'uuid': direction['uuid'],
             'name': direction['name'],
           };
+    Map<String, dynamic>? target;
+    final compUuid = (fields['component_uuid'] ?? '').trim();
+    if (compUuid.isNotEmpty) {
+      final rawComps = eq?['components'];
+      final comps = rawComps is List ? rawComps : const <dynamic>[];
+      final comp = comps
+          .whereType<Map>()
+          .where((c) => c['uuid'] == compUuid)
+          .firstOrNull;
+      if (comp != null) {
+        target = {
+          'kind': comp['kind'] ?? 'node',
+          'component_uuid': comp['uuid'],
+          'path': comp['path'] ?? [comp['name']],
+        };
+      }
+    }
+    final copiedPhotos = [
+      for (var i = 0; i < files.length; i++)
+        {
+          'uuid': 'pt-photo-$inspectionUuid-$i',
+          'url': '/test-assets/problem-photo-$i.png',
+        },
+    ];
     final taskUuid = 'problem-task-$inspectionUuid';
     final ptUuid = 'problem-pt-$inspectionUuid';
     tasks.add(
@@ -2299,11 +2434,16 @@ class FakeSampoBackend {
         periodicTaskId: 5000 + _createdInspectionSeq,
         title: 'Проблема',
         description: description,
+        resultStatus: mode == 'none' ? 'open' : 'scheduled',
+        priority: priority,
         equipmentUuid: eqUuid,
         equipmentId: eqId,
         equipmentName: eqName,
         periodicityRule: 'once',
         targetType: 'ad_hoc',
+        target: target,
+        issuedTarget: target,
+        periodicTaskPhotos: copiedPhotos,
         directionScope: dirRef != null ? 'single' : 'all',
         problemDirectionMode: mode,
         direction: dirRef,

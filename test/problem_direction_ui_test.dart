@@ -198,6 +198,14 @@ void main() {
     expect(find.text(ProblemDirectionStrings.title), findsOneWidget);
     expect(find.text(ProblemDirectionStrings.noAvailable), findsOneWidget);
 
+    // Даже при пустом списке направлений строка кликабельна: открывается шторка
+    // с вариантом «Не выбрано» и возможностью обновить справочник.
+    await tester.tap(find.text(ProblemDirectionStrings.title));
+    await tester.pumpAndSettle();
+    expect(find.text(ProblemDirectionStrings.notSelectedOption), findsOneWidget);
+    await tester.tap(find.text(ProblemDirectionStrings.notSelectedOption));
+    await tester.pumpAndSettle();
+
     dp.problemDirections.value = const [dirMech, dirElec];
     await tester.pumpAndSettle();
     expect(find.text(ProblemDirectionStrings.notSelected), findsOneWidget);

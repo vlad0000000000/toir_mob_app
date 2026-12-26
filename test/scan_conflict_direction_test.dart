@@ -637,5 +637,64 @@ void main() {
       expect(updated.comment, 'Посторонний шум двигателя');
       expect(updated.eventId, isNot('evt-ui-2'));
     });
+
+    testWidgets(
+        'task_photo_limit_exceeded предлагает «Отправить без фото» вместо зацикленного «Повторить отправку»',
+        (tester) async {
+      final dp = await createInMemoryProvider(tester);
+      API.simulateOffline = true;
+      addTearDown(() => API.simulateOffline = false);
+      final scan = Scan(
+        files: const [_pngBase64],
+        equipmentUuid: 'eq-1',
+        equipmentName: 'Компрессор К-100',
+        resultStatus: 'closed',
+        comment: 'Течь на фланце',
+        faultUuid: 'tp-1',
+        faultTitle: 'Течь сальника',
+        isOtherFault: false,
+        eventId: 'evt-photo-limit',
+        storageKey: 'event:evt-photo-limit',
+        ownerUuid: testOwner,
+        ownerServer: baseUrl,
+        createProblemTask: true,
+        problemDirectionUuid: dirElec.uuid,
+        problemDirectionName: dirElec.name,
+        lastError: ProblemDirectionStrings.taskPhotoLimitExceededError,
+        lastErrorCode: taskPhotoLimitExceededCode,
+      );
+      await tester.runAsync(() => dp.scanBox.put(scan.key(), scan));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => Navigator.of(ctx).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => ScanConflictScreen(scan: scan),
+                  ),
+                ),
+                child: const Text('OpenConflict'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('OpenConflict'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(ProblemDirectionStrings.taskPhotoLimitExceededError),
+        findsOneWidget,
+      );
+      expect(find.text(ScanConflictStrings.sendWithoutFiles), findsOneWidget);
+      expect(find.text(ScanConflictStrings.retry), findsNothing);
+    });
   });
 }

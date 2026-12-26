@@ -14,6 +14,7 @@ import 'package:qr_scan_industry/src/design/app_theme.dart';
 import 'package:qr_scan_industry/src/http/api.dart';
 import 'package:qr_scan_industry/src/model/access_profile.dart';
 import 'package:qr_scan_industry/src/model/notification.dart';
+import 'package:qr_scan_industry/src/model/periodic_task_models.dart';
 import 'package:qr_scan_industry/src/model/periodic_task_request.dart';
 import 'package:qr_scan_industry/src/model/scan.dart';
 import 'package:qr_scan_industry/src/model/task.dart';
@@ -23,6 +24,8 @@ import 'package:qr_scan_industry/src/notifications/notification_card.dart';
 import 'package:qr_scan_industry/src/notifications/notification_formatters.dart';
 import 'package:qr_scan_industry/src/notifications/notifications_screen.dart';
 import 'package:qr_scan_industry/src/notifications/notifications_service.dart';
+import 'package:qr_scan_industry/src/tasks/periodic_task_card.dart';
+import 'package:qr_scan_industry/src/tasks/task_components.dart';
 import 'package:qr_scan_industry/strings.dart';
 
 import 'support/test_data_provider.dart';
@@ -170,6 +173,38 @@ void main() {
         ),
         isTrue,
       );
+
+      // Право `scope.all_directions` НЕ открывает обычные плановые/ППР задачи
+      // чужого направления (только разовые проблемы `problemDirectionMode == single`).
+      const foreignRegularPpr = TaskAccess(
+        directionScope: 'single',
+        problemDirectionMode: null,
+        direction: dirElec,
+        directions: [dirElec],
+        allowedActions: [TaskAccess.actionExecute],
+      );
+      expect(
+        isTaskInMyScope(
+          foreignRegularPpr,
+          userUuid: 'user-1',
+          profile: profile(direction: dirMech, allDirections: true),
+        ),
+        isFalse,
+      );
+
+      // TaskAccess сохраняет priority в JSON для показа в PeriodicTaskCard.
+      final withPriority = TaskAccess.fromInspectionJson({
+        'direction_scope': 'single',
+        'problem_direction_mode': 'single',
+        'direction': {'id': 2, 'uuid': 'dir-elec', 'name': 'Электрика'},
+        'directions': [
+          {'id': 2, 'uuid': 'dir-elec', 'name': 'Электрика'},
+        ],
+        'priority': 'high',
+        'allowed_actions': ['execute'],
+      });
+      expect(withPriority.priority, 'high');
+      expect(TaskAccess.decode(withPriority.encode())?.priority, 'high');
     });
 
     test('taskScopeLabel: none -> Не выбрано, single -> всегда имя направления, legacy -> прежняя логика', () {
@@ -654,6 +689,239 @@ void main() {
       expect(find.text('Высокий приоритет'), findsOneWidget);
       expect(find.text('Высокий'), findsOneWidget);
       expect(find.textContaining('Исполнитель: Электрика'), findsNWidgets(2));
+    });
+
+    testWidgets(
+        'NotificationCard показывает название оборудования для «Новая задача: Проблема» и не дублирует его, если оно уже в заголовке',
+        (tester) async {
+      await initInMemoryProvider(tester);
+
+      final problemNotif = AppNotification.fromJson({
+        'uuid': 'notif-eq-1',
+        'notification_type': 'new_task',
+        'title': 'Новая задача: Проблема',
+        'description': 'Неисправность: Течь масла\nНаправление: Электрика',
+        'status': 'new',
+        'is_read': false,
+        'created_at': '2026-12-26T10:00:00Z',
+        'equipment_uuid': 'eq-1',
+        'equipment_name': 'Компрессор К-100',
+        'inspection_uuid': 'insp-1',
+        'can_open_target': true,
+      });
+      final regularNotif = AppNotification.fromJson({
+        'uuid': 'notif-eq-2',
+        'notification_type': 'new_task',
+        'title': 'Насос Н-5: Ежедневный осмотр',
+        'description': 'Плановый обход',
+        'status': 'new',
+        'is_read': false,
+        'created_at': '2026-12-26T10:05:00Z',
+        'equipment_uuid': 'eq-2',
+        'equipment_name': 'Насос Н-5',
+        'inspection_uuid': 'insp-2',
+        'can_open_target': true,
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: Column(
+              children: [
+                NotificationCard(notification: problemNotif, onTap: () {}),
+                NotificationCard(notification: regularNotif, onTap: () {}),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Для проблемы equipmentName отображается отдельной строкой.
+      expect(find.text('Компрессор К-100'), findsOneWidget);
+      // Для обычной задачи, где имя уже в title, дублирующей строки нет.
+      expect(find.text('Насос Н-5'), findsNothing);
+      expect(find.text('Насос Н-5: Ежедневный осмотр'), findsOneWidget);
+    });
+  });
+
+  group('Поиск/превью задач «Проблема», PeriodicTaskCard и c6b6022 markRead', () {
+    testWidgets(
+        'taskMatchesQuery ищет по описанию проблемы, problemTaskPreview убирает дубль направления, а PeriodicTaskCard показывает Направление и Приоритет',
+        (tester) async {
+      final task = Task(
+        uuid: 't-prob-1',
+        resultStatus: 'scheduled',
+        targetType: 'ad_hoc',
+        equipmentUuid: 'eq-1',
+        equipmentName: 'Компрессор К-100',
+        roles: const [],
+        comment: null,
+        access: const TaskAccess(
+          directionScope: 'single',
+          problemDirectionMode: TaskAccess.problemModeSingle,
+          direction: dirElec,
+          directions: [dirElec],
+          priority: 'high',
+          allowedActions: [TaskAccess.actionExecute],
+        ),
+        periodicTask: PeriodicTask(
+          id: 1,
+          uuid: 'pt-prob-1',
+          equipment: Equipment(
+            id: 100,
+            uuid: 'eq-1',
+            name: 'Компрессор К-100',
+            typeModel: 'Atlas GA-55',
+          ),
+          node: null,
+          title: 'Проблема',
+          description:
+              'Неисправность: Течь масла\nКомментарий: Проверить клеммы\nНаправление: Электрика',
+          periodicityRule: 'once',
+          periodicityRuleDisplay: 'Однократно',
+          customRoles: const [],
+          nextDueAt: DateTime.utc(2026, 12, 27, 10),
+          lastRunAt: null,
+          isActive: true,
+          createdAt: DateTime.utc(2026, 12, 26, 10),
+          updatedAt: DateTime.utc(2026, 12, 26, 10),
+        ),
+      );
+
+      expect(taskMatchesQuery(task, 'клеммы'), isTrue);
+      expect(taskMatchesQuery(task, 'течь масла'), isTrue);
+      expect(taskMatchesQuery(task, 'несуществующий'), isFalse);
+      expect(
+        problemTaskPreview(task, scopeLabel: 'Электрика'),
+        'Неисправность: Течь масла · Комментарий: Проверить клеммы',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showPeriodicTaskCard(
+                  ctx,
+                  task.periodicTask!,
+                  task: task,
+                ),
+                child: const Text('OpenTaskCard'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('OpenTaskCard'));
+      await tester.pumpAndSettle();
+
+      expect(find.text(TaskCardStrings.directionLabel), findsOneWidget);
+      expect(find.text('Электрика'), findsOneWidget);
+      expect(find.text(TaskCardStrings.priorityLabel), findsOneWidget);
+      expect(find.text('Высокий'), findsOneWidget);
+    });
+
+    test(
+        'c6b6022: прямой markRead по устаревшему UUID (404) перечитывает ленту и подтягивает перевыпущенное уведомление',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('notif_404_reissue_');
+      Hive.init(dir.path);
+      final localServer =
+          await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final localBaseUrl = 'http://127.0.0.1:${localServer.port}';
+      var getListCalls = 0;
+      localServer.listen((req) async {
+        final path = req.uri.path;
+        if (path == '/v1/company/notifications/mobile/old-uuid/read') {
+          req.response.statusCode = 404;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'detail': 'Notification not found'}));
+          await req.response.close();
+          return;
+        }
+        if (path == '/v1/company/notifications/mobile') {
+          getListCalls++;
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({
+            'items': [
+              {
+                'uuid': 'new-reissued-uuid',
+                'notification_type': 'new_task',
+                'title': 'Новая задача: Проблема',
+                'description': 'Вернулась в направление',
+                'status': 'new',
+                'is_read': false,
+                'created_at': '2026-12-26T12:00:00Z',
+                'equipment_uuid': 'eq-1',
+                'equipment_name': 'Компрессор К-100',
+                'inspection_uuid': 'insp-1',
+                'can_open_target': true,
+              },
+            ],
+            'unread_count': 1,
+            'total': 1,
+          }));
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 200;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({}));
+        await req.response.close();
+      });
+
+      try {
+        await signInBeforeProvider();
+        final dp = await testDataProvider();
+        GlobalState.dataProvider = dp;
+        API.baseUrl = localBaseUrl;
+        API.retryConnectionNow();
+        final user = User(username: 'walker-c6b', role: 'walker')
+          ..uuid = testOwner
+          ..JWTToken = 'jwt-c6b';
+        GlobalState.authUser = user;
+        await dp.userBox.put('auth_user', user);
+
+        final service = NotificationsService.instance;
+        service.onLogout();
+        service.notifications.value = [
+          AppNotification.fromJson({
+            'uuid': 'old-uuid',
+            'notification_type': 'new_task',
+            'title': 'Новая задача: Проблема',
+            'description': 'Старая доставка',
+            'status': 'new',
+            'is_read': false,
+            'created_at': '2026-12-26T11:00:00Z',
+          }),
+        ];
+        service.unreadCount.value = 1;
+
+        final ok = await service.markRead('old-uuid');
+        expect(ok, isFalse);
+
+        // Даём отработать unawaited(refreshList()).
+        for (var i = 0; i < 30 && getListCalls == 0; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        expect(getListCalls, greaterThanOrEqualTo(1));
+        expect(service.notifications.value.single.uuid, 'new-reissued-uuid');
+        expect(service.notifications.value.single.isRead, isFalse);
+        expect(service.unreadCount.value, 1);
+
+        service.onLogout();
+      } finally {
+        await localServer.close(force: true);
+        GlobalState.authUser = null;
+        await Hive.close();
+        if (await dir.exists()) await dir.delete(recursive: true);
+      }
     });
   });
 }
