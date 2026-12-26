@@ -1,22 +1,25 @@
 import 'package:flutter/material.dart';
 
+import '../design/app_constants.dart';
+
 /// Общая карточка с вертикальной цветной полосой-индикатором слева.
 ///
-/// Реализует единую геометрию по эталонному макету, согласованную с обводкой
-/// карточек незакрытых ремонтов (`1px outlineVariant`):
+/// Реализует единую геометрию, согласованную с остальными карточками
+/// приложения:
 /// - равномерная внешняя рамка `1px` по всему периметру (включая левый край
 ///   цветной полосы);
-/// - внешний радиус скругления `10px`;
+/// - стандартный внешний радиус скругления карточек (`AppConstants.radiusLG`,
+///   `16px`, с возможностью переопределения, например `14px` для вложенных);
 /// - прямая цветная полоса `4px` внутри рамки, аккуратно обрезанная по
-///   внутреннему радиусу `borderRadius - borderWidth` (`9px`) без наезда
+///   внутреннему радиусу `borderRadius - borderWidth` (`15px`) без наезда
 ///   рамки на полосу и без субпиксельных зазоров на углах.
 ///
 /// Использование внешнего слоя цвета рамки + `Padding(borderWidth)` +
 /// `ClipRRect(innerRadius)` воспроизводит CSS-модель
-/// `border: 1px solid ...; border-radius: 10px; overflow: hidden;`
+/// `border: 1px solid ...; border-radius: 16px; overflow: hidden;`
 /// одинаково ровно на всех плотностях экрана (Skia и Impeller).
 class AccentBarCard extends StatelessWidget {
-  static const double defaultBorderRadius = 10.0;
+  static const double defaultBorderRadius = AppConstants.radiusLG;
   static const double defaultBorderWidth = 1.0;
   static const double defaultBarWidth = 4.0;
 

@@ -29,7 +29,7 @@ import 'support/test_data_provider.dart';
 void main() {
   group('AccentBarCard — геометрия, цвета и темы', () {
     testWidgets(
-      'активная карточка: рамка 1px, радиус 10px, полоса 4px внутри',
+      'активная карточка: рамка 1px, стандартный радиус 16px, полоса 4px внутри',
       (tester) async {
         var tapped = false;
         final theme = AppTheme.lightTheme;
@@ -65,7 +65,7 @@ void main() {
         );
         final decoration = outerBox.decoration as BoxDecoration;
         expect(decoration.color, cs.outlineVariant);
-        expect(decoration.borderRadius, BorderRadius.circular(10.0));
+        expect(decoration.borderRadius, BorderRadius.circular(16.0));
 
         final clip = tester.widget<ClipRRect>(
           find.descendant(
@@ -73,7 +73,7 @@ void main() {
             matching: find.byType(ClipRRect),
           ),
         );
-        expect(clip.borderRadius, BorderRadius.circular(9.0));
+        expect(clip.borderRadius, BorderRadius.circular(15.0));
 
         final surface = tester.widget<Material>(
           find
@@ -404,14 +404,23 @@ void main() {
           ),
         );
 
-        expect(find.byType(AccentBarCard), findsNWidgets(2));
+        final cards = tester
+            .widgetList<AccentBarCard>(find.byType(AccentBarCard))
+            .toList();
+        expect(cards, hasLength(2));
+        expect(cards[0].borderRadius, 16.0);
+        expect(cards[1].borderRadius, 14.0);
         expect(tester.takeException(), isNull);
 
         await tester.tap(find.text('Открыть карточку'));
         await tester.pumpAndSettle();
 
-        // Две карточки на экране + карточка _ReworkBlock в открытом bottom sheet.
-        expect(find.byType(AccentBarCard), findsNWidgets(3));
+        // Две карточки на экране + карточка _ReworkBlock (радиус 14px) в bottom sheet.
+        final withSheet = tester
+            .widgetList<AccentBarCard>(find.byType(AccentBarCard))
+            .toList();
+        expect(withSheet, hasLength(3));
+        expect(withSheet[2].borderRadius, 14.0);
         expect(tester.takeException(), isNull);
 
         // Проверяем PprListScreen (_PprCard -> AccentBarCard с pprGroupColor).

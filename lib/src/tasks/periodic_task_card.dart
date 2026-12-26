@@ -1044,6 +1044,7 @@ class _ReworkBlock extends StatelessWidget {
       accentColor: reworkGroupColor,
       backgroundColor: bgColor,
       borderColor: borderColor,
+      borderRadius: 14.0,
       padding: const EdgeInsets.fromLTRB(13, 10, 13, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

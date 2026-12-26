@@ -553,6 +553,7 @@ class TaskPeriodAccordionCard extends StatelessWidget {
       accentColor: stripeColor,
       backgroundColor: cs.surfaceContainerLow,
       borderColor: borderColor,
+      borderRadius: nested ? 14.0 : AccentBarCard.defaultBorderRadius,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
