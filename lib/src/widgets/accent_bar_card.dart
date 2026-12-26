@@ -2,21 +2,22 @@ import 'package:flutter/material.dart';
 
 /// Общая карточка с вертикальной цветной полосой-индикатором слева.
 ///
-/// Реализует единую геометрию по эталонному макету:
-/// - равномерная внешняя рамка `1.5px` по всему периметру (включая левый край
+/// Реализует единую геометрию по эталонному макету, согласованную с обводкой
+/// карточек незакрытых ремонтов (`1px outlineVariant`):
+/// - равномерная внешняя рамка `1px` по всему периметру (включая левый край
 ///   цветной полосы);
 /// - внешний радиус скругления `10px`;
 /// - прямая цветная полоса `4px` внутри рамки, аккуратно обрезанная по
-///   внутреннему радиусу `borderRadius - borderWidth` (`8.5px`) без наезда
+///   внутреннему радиусу `borderRadius - borderWidth` (`9px`) без наезда
 ///   рамки на полосу и без субпиксельных зазоров на углах.
 ///
 /// Использование внешнего слоя цвета рамки + `Padding(borderWidth)` +
 /// `ClipRRect(innerRadius)` воспроизводит CSS-модель
-/// `border: 1.5px solid ...; border-radius: 10px; overflow: hidden;`
+/// `border: 1px solid ...; border-radius: 10px; overflow: hidden;`
 /// одинаково ровно на всех плотностях экрана (Skia и Impeller).
 class AccentBarCard extends StatelessWidget {
   static const double defaultBorderRadius = 10.0;
-  static const double defaultBorderWidth = 1.5;
+  static const double defaultBorderWidth = 1.0;
   static const double defaultBarWidth = 4.0;
 
   /// Цвет вертикальной полосы слева. Если `null`, полоса скрыта.
@@ -45,9 +46,8 @@ class AccentBarCard extends StatelessWidget {
   /// - приглушённое (`muted: true`): `surfaceContainerLow` (`#F5F2EE`).
   final Color? backgroundColor;
 
-  /// Явный цвет внешней рамки. Если не задан, выбирается по [muted]:
-  /// - обычное состояние: `surfaceContainerHighest` (`#DCD6CE`);
-  /// - приглушённое (`muted: true`): `outlineVariant` (`#E0E0E0`).
+  /// Явный цвет внешней рамки. Если не задан, используется `outlineVariant`
+  /// (`#E0E0E0` в светлой теме) — как у карточек незакрытых ремонтов.
   final Color? borderColor;
 
   /// Приглушённый вид карточки (например, прочитанное уведомление/объявление).
@@ -92,8 +92,7 @@ class AccentBarCard extends StatelessWidget {
         (muted
             ? cs.surfaceContainerLow
             : (isLight ? cs.surfaceContainerLowest : cs.surfaceContainer));
-    final resolvedBorder =
-        borderColor ?? (muted ? cs.outlineVariant : cs.surfaceContainerHighest);
+    final resolvedBorder = borderColor ?? cs.outlineVariant;
 
     // Внутренний слой лежит поверх подложки цвета рамки: если фон или рамка
     // полупрозрачны (например, в тёмной теме), заранее смешиваем их с фоном

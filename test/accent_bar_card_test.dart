@@ -29,7 +29,7 @@ import 'support/test_data_provider.dart';
 void main() {
   group('AccentBarCard — геометрия, цвета и темы', () {
     testWidgets(
-      'активная карточка: рамка 1.5px, радиус 10px, полоса 4px внутри',
+      'активная карточка: рамка 1px, радиус 10px, полоса 4px внутри',
       (tester) async {
         var tapped = false;
         final theme = AppTheme.lightTheme;
@@ -64,7 +64,7 @@ void main() {
               .first,
         );
         final decoration = outerBox.decoration as BoxDecoration;
-        expect(decoration.color, cs.surfaceContainerHighest);
+        expect(decoration.color, cs.outlineVariant);
         expect(decoration.borderRadius, BorderRadius.circular(10.0));
 
         final clip = tester.widget<ClipRRect>(
@@ -73,7 +73,7 @@ void main() {
             matching: find.byType(ClipRRect),
           ),
         );
-        expect(clip.borderRadius, BorderRadius.circular(8.5));
+        expect(clip.borderRadius, BorderRadius.circular(9.0));
 
         final surface = tester.widget<Material>(
           find
@@ -107,9 +107,9 @@ void main() {
         final cardRect = tester.getRect(find.byType(AccentBarCard));
         final barRect = tester.getRect(find.byWidget(barBox));
         expect(barRect.width, closeTo(4.0, 0.01));
-        expect(barRect.left - cardRect.left, closeTo(1.5, 0.01));
-        expect(barRect.top - cardRect.top, closeTo(1.5, 0.01));
-        expect(cardRect.bottom - barRect.bottom, closeTo(1.5, 0.01));
+        expect(barRect.left - cardRect.left, closeTo(1.0, 0.01));
+        expect(barRect.top - cardRect.top, closeTo(1.0, 0.01));
+        expect(cardRect.bottom - barRect.bottom, closeTo(1.0, 0.01));
 
         await tester.tap(find.byType(AccentBarCard));
         expect(tapped, isTrue);

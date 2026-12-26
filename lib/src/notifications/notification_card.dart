@@ -9,7 +9,7 @@ import '../widgets/accent_bar_card.dart';
 import 'notification_formatters.dart';
 
 /// Карточка уведомления: вертикальная акцент-полоса `4px` внутри равномерной
-/// рамки `1.5px` ([AccentBarCard]), заголовок → описание → meta-чипы → подвал.
+/// рамки `1px` ([AccentBarCard]), заголовок → описание → meta-чипы → подвал.
 class NotificationCard extends StatelessWidget {
   final AppNotification notification;
   final VoidCallback onTap;

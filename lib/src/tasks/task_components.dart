@@ -563,8 +563,8 @@ class TaskPeriodAccordionCard extends StatelessWidget {
               onTap: onToggle,
               child: Padding(
                 padding: nested
-                    ? const EdgeInsets.fromLTRB(12, 12, 6.5, 12)
-                    : const EdgeInsets.fromLTRB(14, 15, 12.5, 15),
+                    ? const EdgeInsets.fromLTRB(12, 12, 7.0, 12)
+                    : const EdgeInsets.fromLTRB(14, 15, 13.0, 15),
                 child: Row(
                   children: [
                     Expanded(
@@ -678,13 +678,13 @@ class TaskRowItem extends StatelessWidget {
       child: InkWell(
         onTap: rowTap,
         child: Padding(
-          // Правый отступ подобран с учётом рамки `AccentBarCard` (`1.5px`) так,
+          // Правый отступ подобран с учётом рамки `AccentBarCard` (`1px`) так,
           // чтобы центр кнопки `i` (36×36 для внешней и 32×32 для вложенной
           // карточки) лежал ровно на той же вертикальной оси `24px`, что и
           // стрелки раскрытия карточек и узлов.
           padding: nested
-              ? const EdgeInsets.fromLTRB(12, 10, 0.5, 10)
-              : const EdgeInsets.fromLTRB(14, 11, 4.5, 11),
+              ? const EdgeInsets.fromLTRB(12, 10, 1.0, 10)
+              : const EdgeInsets.fromLTRB(14, 11, 5.0, 11),
           child: Row(
             children: [
               if (selectable) ...[
