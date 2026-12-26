@@ -35,6 +35,10 @@ class NotificationCard extends StatelessWidget {
     final summaryDesc = NotificationFormatters.summaryDescription(notification);
     final descText = summaryDesc ??
         NotificationFormatters.effectiveDescription(notification);
+    final equipmentName = (notification.equipmentName ?? '').trim();
+    final showEquipmentName = !notification.isDetachedUnassigned &&
+        equipmentName.isNotEmpty &&
+        !notification.title.toLowerCase().contains(equipmentName.toLowerCase());
     final accentColor = _accentColor(context);
 
     return AccentBarCard(
@@ -81,6 +85,31 @@ class NotificationCard extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
+          if (showEquipmentName) ...[
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                Icon(
+                  Icons.precision_manufacturing_outlined,
+                  size: 14,
+                  color: cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    equipmentName,
+                    style: tt.bodySmall?.copyWith(
+                      color: cs.onSurface,
+                      fontWeight: FontWeight.w500,
+                      height: 1.25,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (descText.isNotEmpty) ...[
             const SizedBox(height: 4),
             Text(

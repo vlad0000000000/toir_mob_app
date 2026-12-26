@@ -485,8 +485,15 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
                         TaskFilterStrings.assignedGroup;
                     final showSubtitle = (titleCounts[title] ?? 0) > 1;
                     final nodeLabel = task.nodeLabel?.trim() ?? '';
-                    final subtitle = nodeLabel.isNotEmpty
-                        ? nodeLabel
+                    final preview = problemTaskPreview(task);
+                    final subtitle = [
+                      if (preview != null) preview,
+                      if (nodeLabel.isNotEmpty) nodeLabel,
+                    ].isNotEmpty
+                        ? [
+                            if (preview != null) preview,
+                            if (nodeLabel.isNotEmpty) nodeLabel,
+                          ].join(' · ')
                         : TaskFilterStrings.scopeWholeEquipment;
                     return Padding(
                       padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),

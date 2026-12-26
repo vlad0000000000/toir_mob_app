@@ -1861,6 +1861,8 @@ class TaskCardStrings {
   static const String deadlineLabel = 'Срок до';
   static const String lastRunLabel = 'Прошлый осмотр';
   static const String periodicityLabel = 'Периодичность';
+  static const String directionLabel = 'Направление';
+  static const String priorityLabel = 'Приоритет';
   static const String locationLabel = 'Расположение';
   static const String normLabel = 'НОРМА РАСХОДА ЗИП';
   static const String photosLabel = 'ФОТО';

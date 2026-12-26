@@ -59,6 +59,10 @@ class TaskAccess {
   /// Основное направление экземпляра (`json['direction']`, бэкенд `04a8858`).
   final AccessRef? direction;
 
+  /// Приоритет экземпляра (`'low' | 'medium' | 'high'`). Хранится внутри JSON
+  /// [TaskAccess], чтобы не менять бинарную схему `TaskAdapter`.
+  final String? priority;
+
   const TaskAccess({
     this.inspectorUuid,
     this.directionScope,
@@ -70,6 +74,7 @@ class TaskAccess {
     this.reviewRevision = 0,
     this.problemDirectionMode,
     this.direction,
+    this.priority,
   });
 
   static const String scopeAll = 'all';
@@ -117,6 +122,10 @@ class TaskAccess {
         rawProblemMode is String && rawProblemMode.trim().isNotEmpty
             ? rawProblemMode.trim()
             : null;
+    final rawPriority = json['priority'];
+    final priority = rawPriority is String && rawPriority.trim().isNotEmpty
+        ? rawPriority.trim().toLowerCase()
+        : null;
     return TaskAccess(
       inspectorUuid: uuid is String && uuid.isNotEmpty ? uuid : null,
       directionScope: json['direction_scope'] as String?,
@@ -131,6 +140,7 @@ class TaskAccess {
       reviewRevision: revision is int ? revision : 0,
       problemDirectionMode: problemMode,
       direction: AccessRef.fromJson(json['direction']),
+      priority: priority,
     );
   }
 
@@ -146,6 +156,7 @@ class TaskAccess {
         if (problemDirectionMode != null)
           'problem_direction_mode': problemDirectionMode,
         if (direction != null) 'direction': direction!.toJson(),
+        if (priority != null) 'priority': priority,
       };
 
   /// Разбор строки из Hive ([encode]). Поля возврата у записей прошлой
@@ -153,6 +164,7 @@ class TaskAccess {
   factory TaskAccess.fromJson(Map<String, dynamic> json) {
     final revision = json['review_revision'];
     final rawProblemMode = json['problem_direction_mode'];
+    final rawPriority = json['priority'];
     return TaskAccess(
       inspectorUuid: json['inspector_uuid'] as String?,
       directionScope: json['direction_scope'] as String?,
@@ -170,6 +182,9 @@ class TaskAccess {
               ? rawProblemMode.trim()
               : null,
       direction: AccessRef.fromJson(json['direction']),
+      priority: rawPriority is String && rawPriority.trim().isNotEmpty
+          ? rawPriority.trim().toLowerCase()
+          : null,
     );
   }
 

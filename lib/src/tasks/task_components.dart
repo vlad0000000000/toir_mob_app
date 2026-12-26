@@ -149,12 +149,13 @@ Map<String, String> taskGroupOptionsOf(Iterable<Checklist> checklists) {
 }
 
 /// Задача подходит под нормализованный поисковый запрос [query] — по названию,
-/// пути компонента или коду компонента.
+/// описанию (например тексту проблемы), пути компонента или коду компонента.
 bool taskMatchesQuery(Task task, String query) {
   if (query.isEmpty) return true;
   final periodic = task.periodicTask;
   final fields = <String?>[
     periodic?.title ?? TaskFilterStrings.assignedGroup,
+    periodic?.description,
     task.nodeLabel,
     ...?task.targetPathCodes,
   ];
@@ -164,6 +165,33 @@ bool taskMatchesQuery(Task task, String query) {
     }
   }
   return false;
+}
+
+/// Является ли задача разовой проблемой (новой с `problem_direction_mode`
+/// либо legacy-заявкой с заголовком «Проблема»).
+bool isProblemTask(Task task) =>
+    task.access?.problemDirectionMode != null ||
+    task.periodicTask?.title.trim().toLowerCase() == 'проблема';
+
+/// Краткая строка превью описания задачи «Проблема», чтобы несколько проблем
+/// на одном оборудовании отличались в списке и в блоке «Выбрано».
+///
+/// Строку `Направление: …` опускаем, если направление уже показано отдельной
+/// подписью [scopeLabel].
+String? problemTaskPreview(Task task, {String? scopeLabel}) {
+  if (!isProblemTask(task)) return null;
+  final raw = task.periodicTask?.description?.trim() ?? '';
+  if (raw.isEmpty) return null;
+  final hasScope = scopeLabel != null && scopeLabel.trim().isNotEmpty;
+  final parts = <String>[];
+  for (final line in raw.split('\n')) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) continue;
+    if (hasScope && trimmed.toLowerCase().startsWith('направление:')) continue;
+    parts.add(trimmed);
+  }
+  if (parts.isEmpty) return null;
+  return parts.join(' · ');
 }
 
 /// Отбор групп периодичности по выбранным чипам и поисковому запросу.
@@ -667,6 +695,7 @@ class TaskRowItem extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final scopeLabel = GlobalState.dataProvider.taskScopeLabelFor(task);
+    final preview = problemTaskPreview(task, scopeLabel: scopeLabel);
     final hasCard = task.periodicTask != null;
 
     final VoidCallback? rowTap =
@@ -715,6 +744,18 @@ class TaskRowItem extends StatelessWidget {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
+                    if (preview != null) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        preview,
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          height: 1.25,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                     if (targetPathLabel != null &&
                         targetPathLabel!.isNotEmpty) ...[
                       const SizedBox(height: 2),

@@ -245,6 +245,38 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
     );
   }
 
+  static String? _problemDirectionLabel(Task? task) {
+    final access = task?.access;
+    if (access == null || access.problemDirectionMode == null) return null;
+    if (access.problemDirectionMode == TaskAccess.problemModeNone) {
+      return TaskScopeStrings.notSelected;
+    }
+    final direct = access.direction?.name.trim() ?? '';
+    if (direct.isNotEmpty) return direct;
+    for (final ref in access.directions) {
+      final name = ref.name.trim();
+      if (name.isNotEmpty) return name;
+    }
+    return null;
+  }
+
+  static ({String label, Color color})? _problemPriorityInfo(
+    Task? task,
+    ColorScheme cs,
+  ) {
+    if (task == null || !isProblemTask(task)) return null;
+    switch ((task.access?.priority ?? '').trim().toLowerCase()) {
+      case 'high':
+        return (label: 'Высокий', color: cs.priorityHigh);
+      case 'medium':
+        return (label: 'Средний', color: cs.priorityMedium);
+      case 'low':
+        return (label: 'Низкий', color: cs.priorityLow);
+      default:
+        return null;
+    }
+  }
+
   Widget _buildDetailsPage(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final pt = widget.pt;
@@ -264,6 +296,8 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
         ? task!.equipmentName!.trim()
         : pt.equipment.name.trim();
     final segments = _componentSegments();
+    final problemDirection = _problemDirectionLabel(task);
+    final problemPriority = _problemPriorityInfo(task, cs);
 
     return ConstrainedBox(
       key: const ValueKey('task_sheet_details'),
@@ -316,6 +350,9 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
                     overdue: overdue,
                     lastRun: lastRun,
                     periodicity: periodicity,
+                    directionLabel: problemDirection,
+                    priorityLabel: problemPriority?.label,
+                    priorityColor: problemPriority?.color,
                     equipmentName: equipmentName,
                     componentSegments: segments,
                   ),
@@ -540,6 +577,9 @@ class _KeyFactsCard extends StatelessWidget {
   final bool overdue;
   final String? lastRun;
   final String periodicity;
+  final String? directionLabel;
+  final String? priorityLabel;
+  final Color? priorityColor;
   final String equipmentName;
   final List<String> componentSegments;
 
@@ -548,6 +588,9 @@ class _KeyFactsCard extends StatelessWidget {
     required this.overdue,
     required this.lastRun,
     required this.periodicity,
+    this.directionLabel,
+    this.priorityLabel,
+    this.priorityColor,
     required this.equipmentName,
     required this.componentSegments,
   });
@@ -685,6 +728,64 @@ class _KeyFactsCard extends StatelessWidget {
           _FactCell(
             label: TaskCardStrings.periodicityLabel,
             value: periodicity,
+          ),
+        );
+      }
+    }
+
+    if (directionLabel != null && priorityLabel != null) {
+      rows.add(
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: _FactCell(
+                  label: TaskCardStrings.directionLabel,
+                  value: directionLabel!,
+                ),
+              ),
+              VerticalDivider(
+                width: 0.5,
+                thickness: 0.5,
+                color: cs.outlineVariant,
+              ),
+              Expanded(
+                child: _FactCell(
+                  label: TaskCardStrings.priorityLabel,
+                  value: priorityLabel!,
+                  valueStyle: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: priorityColor ?? cs.onSurfaceVariant,
+                    height: 1.35,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      if (directionLabel != null) {
+        rows.add(
+          _FactCell(
+            label: TaskCardStrings.directionLabel,
+            value: directionLabel!,
+          ),
+        );
+      }
+      if (priorityLabel != null) {
+        rows.add(
+          _FactCell(
+            label: TaskCardStrings.priorityLabel,
+            value: priorityLabel!,
+            valueStyle: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: priorityColor ?? cs.onSurfaceVariant,
+              height: 1.35,
+            ),
           ),
         );
       }
