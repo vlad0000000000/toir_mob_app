@@ -1638,12 +1638,29 @@ extension DataProviderSync on DataProvider {
         : _problemDirectionsSync.run(passGeneration, run);
   }
 
+  Future<void> _clearProblemDirectionsCache(
+    int generation, {
+    required String label,
+  }) async {
+    await _commit(generation, label, () async {
+      await accountStateBox.delete(DataProvider._problemDirectionsCacheKey);
+      await accountStateBox.delete(DataProvider._problemDirectionsEtagKey);
+      problemDirections.value = const [];
+    });
+  }
+
   Future<void> _syncProblemDirectionsImpl(
     int generation, {
     required bool forceProbe,
   }) async {
     if (!GlobalState.isAuthorized || isStaleCacheGeneration(generation)) return;
-    if (!sectionAccess.inspection) return;
+    if (!sectionAccess.inspection) {
+      await _clearProblemDirectionsCache(
+        generation,
+        label: 'Направления для проблем (нет права inspection)',
+      );
+      return;
+    }
     if (problemDirectionsSupport.value ==
             ProblemDirectionsSupport.unsupported &&
         _problemDirectionsProbedInSession &&
@@ -1657,6 +1674,7 @@ extension DataProviderSync on DataProvider {
     final storedEtag = hasCache
         ? accountStateBox.get(DataProvider._problemDirectionsEtagKey)
         : null;
+    final serverBaseUrl = API.baseUrl.trim();
 
     try {
       final result = await api.getProblemDirectionOptions(
@@ -1685,6 +1703,12 @@ extension DataProviderSync on DataProvider {
           DataProvider._problemDirectionsSupportKey,
           ProblemDirectionsSupport.supported.storageValue!,
         );
+        if (serverBaseUrl.isNotEmpty) {
+          await stringBox.put(
+            DataProvider._serverProblemDirectionsSupportKey(serverBaseUrl),
+            ProblemDirectionsSupport.supported.storageValue!,
+          );
+        }
         problemDirectionsSupport.value = ProblemDirectionsSupport.supported;
       });
     } on ProblemDirectionsUnsupportedException {
@@ -1697,13 +1721,20 @@ extension DataProviderSync on DataProvider {
           DataProvider._problemDirectionsSupportKey,
           ProblemDirectionsSupport.unsupported.storageValue!,
         );
+        if (serverBaseUrl.isNotEmpty) {
+          await stringBox.put(
+            DataProvider._serverProblemDirectionsSupportKey(serverBaseUrl),
+            ProblemDirectionsSupport.unsupported.storageValue!,
+          );
+        }
         problemDirections.value = const [];
         problemDirectionsSupport.value = ProblemDirectionsSupport.unsupported;
       });
     } on AccessDeniedException catch (e) {
-      if (!isStaleCacheGeneration(generation)) {
-        problemDirections.value = const [];
-      }
+      await _clearProblemDirectionsCache(
+        generation,
+        label: 'Направления для проблем (403)',
+      );
       _syncLog.warning('No access to problem directions: $e');
     } on AuthExpiredException {
       // Истечение сессии обрабатывает общий HTTP-клиент; кэш не трогаем.

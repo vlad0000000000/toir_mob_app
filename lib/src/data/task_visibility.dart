@@ -30,7 +30,15 @@ bool isTaskInMyScope(
   if (access.problemDirectionMode == TaskAccess.problemModeNone) return false;
   final hasDirections =
       access.directions.isNotEmpty || access.direction != null;
-  if (profile.allDirections && hasDirections) return true;
+  // Право `scope.all_directions` на бэкенде (`my_directions_clause` в
+  // `backend/services/inspection_access.py`) расширяет видимость ТОЛЬКО на
+  // разовые проблемы (`problem_direction_mode == 'single'`), не открывая
+  // обычные плановые и ППР-задачи чужих направлений.
+  if (profile.allDirections &&
+      access.problemDirectionMode == TaskAccess.problemModeSingle &&
+      hasDirections) {
+    return true;
+  }
   final myDirection = profile.direction?.uuid;
   if (myDirection == null) return false;
   return access.directions.any((ref) => ref.uuid == myDirection) ||

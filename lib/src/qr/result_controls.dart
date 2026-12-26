@@ -813,9 +813,7 @@ class _ResultControlsState extends State<ResultControls> {
       context,
       current: controller.value,
       optionsListenable: dp.problemDirections,
-      onRefresh: API.jwtToken != null && dp.problemDirections.value.isEmpty
-          ? dp.syncProblemDirections
-          : null,
+      onRefresh: API.jwtToken != null ? dp.syncProblemDirections : null,
     );
     if (selected == null || !mounted) return;
     controller.value = selected.isCleared ? null : selected.option;
@@ -969,8 +967,7 @@ class _ResultControlsState extends State<ResultControls> {
                       : (selectedDirection?.name ??
                           ProblemDirectionStrings.notSelected),
                   valueColor: selectedDirection == null ? null : cs.primary,
-                  enabled: hasDirections,
-                  onTap: hasDirections ? _pickDirection : null,
+                  onTap: _pickDirection,
                 ),
               if (showComponentPicker)
                 _ActionRow(

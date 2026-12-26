@@ -424,6 +424,13 @@ class DataProvider {
   static const String _problemDirectionsEtagKey = 'problem_directions_etag';
   static const String _problemDirectionsSupportKey =
       'problem_directions_support';
+  static const String _serverProblemDirectionsSupportPrefix =
+      'problem_directions_server_support:';
+
+  static String _serverProblemDirectionsSupportKey(String baseUrl) {
+    final normalized = baseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
+    return '$_serverProblemDirectionsSupportPrefix$normalized';
+  }
 
   /// Активные направления компании для выбора при создании задачи по проблеме
   /// (`GET /v1/custom_role/problem-options`).
@@ -454,9 +461,17 @@ class DataProvider {
   }
 
   void _loadProblemDirections() {
-    final support = ProblemDirectionsSupport.fromStored(
+    final accountSupport = ProblemDirectionsSupport.fromStored(
       accountStateBox.get(_problemDirectionsSupportKey),
     );
+    final serverSupport = API.baseUrl.trim().isEmpty
+        ? ProblemDirectionsSupport.unknown
+        : ProblemDirectionsSupport.fromStored(
+            stringBox.get(_serverProblemDirectionsSupportKey(API.baseUrl)),
+          );
+    final support = accountSupport != ProblemDirectionsSupport.unknown
+        ? accountSupport
+        : serverSupport;
     problemDirectionsSupport.value = support;
     final raw = accountStateBox.get(_problemDirectionsCacheKey);
     if (support != ProblemDirectionsSupport.supported ||
@@ -2364,6 +2379,9 @@ class DataProvider {
     await Future.wait([
       for (final box in _accountBoxes) box.clear(),
     ]);
+    if (API.baseUrl.trim().isNotEmpty) {
+      await stringBox.delete(_serverProblemDirectionsSupportKey(API.baseUrl));
+    }
     CompanyTime.configure(null);
     _resetAccountMemory();
     _loadAccountMemory();

@@ -282,8 +282,10 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   bool get _isPhotoTooLarge => isPhotoTooLargeReason(_effectiveError);
 
   /// Сервер или локальная проверка отклонили фотографию (размер, пустой файл,
-  /// битый кадр, неподдерживаемый формат).
-  bool get _isPhotoRefused => isPhotoRefusalReason(_effectiveError);
+  /// битый кадр, неподдерживаемый формат, превышение лимита фото задачи).
+  bool get _isPhotoRefused =>
+      isPhotoRefusalReason(_effectiveError) ||
+      _effectiveErrorCode == taskPhotoLimitExceededCode;
 
   /// Одна или несколько позиций ЗИП удалены или не найдены на сервере.
   bool get _isMissingSparePart => isMissingSparePartReason(_effectiveError);

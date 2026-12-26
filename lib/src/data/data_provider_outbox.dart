@@ -2589,6 +2589,8 @@ extension DataProviderOutbox on DataProvider {
 
     // Обрабатываем сканы из scanBox
     final scans = scanBox.values.toList();
+    var deliveredProblemTask = false;
+    int? problemTaskGeneration;
     for (final scan in scans) {
       // Осмотр другого обходчика с его токеном не уходит: ждёт, пока тот
       // снова войдёт на этом телефоне (п. 1.5 отчёта).
@@ -2689,6 +2691,10 @@ extension DataProviderOutbox on DataProvider {
           await scanPendingBox.delete(scan.key());
           await stringBox.delete(timestampKey);
           await clearScanOutcomeUncertain(scan.key());
+          if (queued.createProblemTask && !switched()) {
+            deliveredProblemTask = true;
+            problemTaskGeneration = generation;
+          }
           final deliveredEventId = queued.eventId;
           if (deliveredEventId != null && deliveredEventId.isNotEmpty) {
             await _markLinkedProblemReportsDelivered(deliveredEventId);
@@ -2771,6 +2777,12 @@ extension DataProviderOutbox on DataProvider {
           // 410 значит, что осмотр уже удалили на сервере: повтор прекращаем,
           // но не помечаем связанную заявку как «осмотр доступен на сервере».
           final deliveredEventId = sent.eventId;
+          if (!isScanDeletedOnServer(e) &&
+              sent.createProblemTask &&
+              !switched()) {
+            deliveredProblemTask = true;
+            problemTaskGeneration = generation;
+          }
           if (!isScanDeletedOnServer(e) &&
               deliveredEventId != null &&
               deliveredEventId.isNotEmpty) {
@@ -2870,6 +2882,18 @@ extension DataProviderOutbox on DataProvider {
             'осмотр ${scan.key()} не отправлен, вернётся через 120 с: $e');
       } finally {
         _inFlightQueueKeys.remove(flightKey);
+      }
+    }
+    if (deliveredProblemTask &&
+        problemTaskGeneration != null &&
+        !isStaleCacheGeneration(problemTaskGeneration) &&
+        GlobalState.isAuthorized) {
+      try {
+        await syncTasks(generation: problemTaskGeneration);
+      } catch (e) {
+        _outboxLog.warning(
+          'Не удалось обновить список задач после создания проблемы: $e',
+        );
       }
     }
   }

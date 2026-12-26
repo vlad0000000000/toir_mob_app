@@ -474,7 +474,7 @@ class NotificationsService {
     // выглядела бы прочитанной, а сервер об этом так и не узнал бы.
     if (!GlobalState.isAuthorized) return false;
     _markLocally(uuid);
-    return await _sendRead(uuid) == true;
+    return await _sendRead(uuid, refreshOnReject: true) == true;
   }
 
   void _markLocally(String uuid) {
@@ -500,19 +500,35 @@ class NotificationsService {
   /// вышел; `null` — не дошла, оставлена в [_pendingRead].
   ///
   /// [session] — сессия, от имени которой отправляем; по умолчанию текущая.
-  Future<bool?> _sendRead(String uuid, {int? session}) {
+  Future<bool?> _sendRead(
+    String uuid, {
+    int? session,
+    bool refreshOnReject = false,
+  }) {
     final owner = session ?? _readSession;
     _readsQueued++;
     final previous = _readTail;
     final done = Completer<void>();
     _readTail = done.future;
-    return previous.then((_) => _sendReadNow(uuid, owner)).whenComplete(() {
+    return previous
+        .then(
+          (_) => _sendReadNow(
+            uuid,
+            owner,
+            refreshOnReject: refreshOnReject,
+          ),
+        )
+        .whenComplete(() {
       if (owner == _readSession && _readsQueued > 0) _readsQueued--;
       if (!done.isCompleted) done.complete();
     });
   }
 
-  Future<bool?> _sendReadNow(String uuid, int session) async {
+  Future<bool?> _sendReadNow(
+    String uuid,
+    int session, {
+    required bool refreshOnReject,
+  }) async {
     // Встала в очередь до выхода — отправлять уже не от кого.
     if (session != _readSession) return false;
     try {
@@ -540,10 +556,15 @@ class NotificationsService {
         debugPrint('Mark read deferred: $e');
         return null;
       }
-      // Сервер ответил отказом — повтор дал бы то же. Локальную пометку
-      // снимаем: перечитывание покажет, как есть на самом деле.
+      // Сервер ответил отказом (например 404 после перевыпуска доставки в
+      // бэкенде `c6b6022`) — повтор дал бы то же. Локальную пометку снимаем,
+      // а при прямом тапе сразу перечитываем ленту, чтобы не оставлять на
+      // экране старую карточку и заниженный счётчик непрочитанных.
       if (_pendingRead.remove(uuid)) _persistPendingReads();
       _locallyRead.remove(uuid);
+      if (refreshOnReject && GlobalState.isAuthorized) {
+        unawaited(refreshList());
+      }
       debugPrint('Failed to mark read: $e');
       return false;
     }

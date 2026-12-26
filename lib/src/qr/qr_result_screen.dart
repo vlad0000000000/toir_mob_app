@@ -1145,9 +1145,10 @@ class _QRResultScreenState extends State<QRResultScreen>
     // пока осмотр был открыт, и синхронизация это уже подтвердила.
     final removedNow = widget.removedEquipment ||
         dataProvider.removedEquipmentUuids.contains(widget.machine.uuid);
+    final hasActiveProblem = problemController.value != null &&
+        problemController.value != TypicalProblem.empty;
     if (removedNow &&
-        (equipmentController.selectedTasks.isEmpty ||
-            problemController.value != null)) {
+        (equipmentController.selectedTasks.isEmpty || hasActiveProblem)) {
       showInfoDialog(
         context,
         icon: Icons.checklist_rounded,
@@ -1207,7 +1208,7 @@ class _QRResultScreenState extends State<QRResultScreen>
     final wantsDirectInspection = !hasSelectedTasks &&
         (trimmedDesc.isNotEmpty ||
             attachedImages.isNotEmpty ||
-            problemController.value != null);
+            hasActiveProblem);
     if (wantsDirectInspection && !access.inspection) {
       showNoAccessDialog(context, AccessStrings.inspection);
       return;
@@ -1455,7 +1456,8 @@ class _QRResultScreenState extends State<QRResultScreen>
     if (_isProcessingConflict) return;
 
     if (equipmentController.selectedTasks.isNotEmpty) {
-      if (problemController.value != null) {
+      final currentProblem = problemController.value;
+      if (currentProblem != null && currentProblem != TypicalProblem.empty) {
         if (!mounted) return;
 
         // Только что выбрали задачу — главная кнопка оставляет её и снимает
@@ -1467,6 +1469,7 @@ class _QRResultScreenState extends State<QRResultScreen>
         if (cancelProblem == true) {
           _isProcessingConflict = true;
           problemController.value = null;
+          priorityController.value = null;
           directionController.value = null;
           _isProcessingConflict = false;
         } else {
@@ -1650,8 +1653,6 @@ class _QRResultScreenState extends State<QRResultScreen>
           draft.problemKind != null) {
         if (draft.problemKind == 'other') {
           problemController.value = TypicalProblem.other;
-        } else if (draft.problemKind == 'empty') {
-          problemController.value = TypicalProblem.empty;
         } else if (draft.problemKind == 'uuid' && draft.problemUuid != null) {
           for (final tp in dp.typicalProblems) {
             if (tp.uuid == draft.problemUuid) {

@@ -182,7 +182,8 @@ bool isPhotoRefusalReason(String? stored) {
   if (isPhotoTooLargeReason(text)) return true;
   final translated = scanStoredReason(text);
   if (translated == ScanQueueStrings.errorPhotoInvalidFormat ||
-      translated == ScanQueueStrings.errorPhotoEmpty) {
+      translated == ScanQueueStrings.errorPhotoEmpty ||
+      translated == ProblemDirectionStrings.taskPhotoLimitExceededError) {
     return true;
   }
   return _photoRefusalMarkers.any(
