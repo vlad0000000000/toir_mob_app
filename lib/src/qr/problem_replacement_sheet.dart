@@ -172,13 +172,16 @@ class _ProblemReplacementSheetState extends State<_ProblemReplacementSheet> {
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final maxHeight = MediaQuery.sizeOf(context).height * 0.78;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: viewInsets.bottom),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        child: _otherMode
-            ? _buildOtherForm(cs, tt)
-            : _buildProblemList(cs, tt),
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: viewInsets.bottom),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: _otherMode
+              ? _buildOtherForm(cs, tt)
+              : _buildProblemList(cs, tt),
+        ),
       ),
     );
   }

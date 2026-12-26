@@ -20,6 +20,7 @@ import 'package:qr_scan_industry/src/model/typical_problem.dart';
 import 'package:qr_scan_industry/src/model/usage_update.dart';
 import 'package:qr_scan_industry/src/qr/direction_picker_sheet.dart';
 import 'package:qr_scan_industry/src/qr/inspection_camera_draft.dart';
+import 'package:qr_scan_industry/src/qr/problem_replacement_sheet.dart';
 import 'package:qr_scan_industry/src/qr/qr_result_screen.dart';
 import 'package:qr_scan_industry/src/qr/result_controls.dart';
 import 'package:qr_scan_industry/src/tasks/tasks.dart';
@@ -217,7 +218,7 @@ void main() {
     expect(find.text('Механика'), findsOneWidget);
     expect(find.text('Электрика'), findsOneWidget);
 
-    await tester.enterText(find.byType(TextField).last, 'кабельные');
+    await tester.enterText(find.byType(TextField).last, 'электр');
     await tester.pumpAndSettle();
     expect(find.text('Электрика'), findsOneWidget);
     expect(find.text('Механика'), findsNothing);
@@ -271,6 +272,103 @@ void main() {
     expect(result, isNotNull);
     expect(result!.isCleared, isTrue);
     expect(result!.option, isNull);
+  });
+
+  testWidgets(
+      'DirectionPickerSheet использует штатное поле поиска, скрывает описания и выравнивает иконку с названием по одной линии',
+      (tester) async {
+    final listenable = ValueNotifier<List<ProblemDirectionOption>>(
+      const [dirMech, dirElec],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.lightTheme,
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => ElevatedButton(
+              onPressed: () => showProblemDirectionPicker(
+                ctx,
+                current: dirMech,
+                optionsListenable: listenable,
+              ),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    // Поле поиска наследует InputDecorationTheme (как в выборе компонента).
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.decoration?.fillColor, isNull);
+    expect(field.decoration?.isDense, isNull);
+    final prefixIcon = field.decoration?.prefixIcon as Icon?;
+    expect(prefixIcon?.icon, Icons.search_rounded);
+    expect(prefixIcon?.size, isNull);
+
+    // Описания направлений не отображаются.
+    expect(find.text('Механика'), findsOneWidget);
+    expect(find.text('Электрика'), findsOneWidget);
+    expect(find.text(dirMech.description!), findsNothing);
+    expect(find.text(dirElec.description!), findsNothing);
+
+    // Иконка направления и его название выровнены на одной горизонтальной оси.
+    final exploreIcons = find.byIcon(Icons.explore_outlined);
+    expect(exploreIcons, findsNWidgets(2));
+    final firstIconCenterY = tester.getCenter(exploreIcons.first).dy;
+    final firstTextCenterY = tester.getCenter(find.text('Механика')).dy;
+    expect((firstIconCenterY - firstTextCenterY).abs(), lessThanOrEqualTo(2.0));
+
+    // Поиск фильтрует только по названию, а не по скрытому описанию.
+    await tester.enterText(find.byType(TextField), 'кабельные');
+    await tester.pumpAndSettle();
+    expect(find.text(ProblemDirectionStrings.nothingFound), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'Электр');
+    await tester.pumpAndSettle();
+    expect(find.text('Электрика'), findsOneWidget);
+    expect(find.text('Механика'), findsNothing);
+  });
+
+  testWidgets(
+      'ProblemReplacementSheet применяет нижний SafeArea при системном отступе',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.lightTheme,
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(360, 740),
+            padding: EdgeInsets.only(bottom: 34),
+          ),
+          child: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showProblemReplacementSheet(
+                  ctx,
+                  loadProblems: () => const [],
+                  initialComment: 'Шум подшипника',
+                ),
+                child: const Text('OpenReplacement'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('OpenReplacement'));
+    await tester.pumpAndSettle();
+
+    final safeArea = tester.widget<SafeArea>(
+      find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.byType(SafeArea),
+      ),
+    );
+    expect(safeArea.top, isFalse);
+    expect(safeArea.bottom, isTrue);
   });
 
   testWidgets(

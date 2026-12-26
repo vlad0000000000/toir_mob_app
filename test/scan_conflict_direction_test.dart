@@ -693,8 +693,22 @@ void main() {
         find.text(ProblemDirectionStrings.taskPhotoLimitExceededError),
         findsOneWidget,
       );
+      expect(
+        find.text(ProblemDirectionStrings.taskPhotoLimitExceededWithDataHint),
+        findsOneWidget,
+      );
+      expect(
+        find.text(ScanConflictStrings.photoRefusedWithDataHint),
+        findsNothing,
+      );
       expect(find.text(ScanConflictStrings.sendWithoutFiles), findsOneWidget);
       expect(find.text(ScanConflictStrings.retry), findsNothing);
+
+      // При удалении прямого осмотра без задачи диалог не упоминает «закрытую задачу».
+      await tester.tap(find.text(ScanConflictStrings.delete));
+      await tester.pumpAndSettle();
+      expect(find.text(ScanConflictStrings.deleteDirectBody), findsOneWidget);
+      expect(find.text(ScanConflictStrings.deleteBody), findsNothing);
     });
   });
 }

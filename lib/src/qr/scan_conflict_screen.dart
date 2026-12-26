@@ -281,6 +281,12 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
   /// Фотография превышает серверный лимит 10 МБ (`File exceeds 10 MB`).
   bool get _isPhotoTooLarge => isPhotoTooLargeReason(_effectiveError);
 
+  /// Превышен серверный лимит фотографий для задачи по проблеме
+  /// (`422 task_photo_limit_exceeded`).
+  bool get _isTaskPhotoLimitExceeded =>
+      _effectiveErrorCode == taskPhotoLimitExceededCode ||
+      _reason == ProblemDirectionStrings.taskPhotoLimitExceededError;
+
   /// Сервер или локальная проверка отклонили фотографию (размер, пустой файл,
   /// битый кадр, неподдерживаемый формат, превышение лимита фото задачи).
   bool get _isPhotoRefused =>
@@ -982,17 +988,23 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                                                   ? ScanConflictStrings
                                                       .componentRefusedFinalHint
                                                   : _canResendWithoutFiles
-                                                      ? (_isPhotoTooLarge
-                                                          ? ScanConflictStrings
-                                                              .photoTooLargeWithDataHint
-                                                          : ScanConflictStrings
-                                                              .photoRefusedWithDataHint)
-                                                      : _isPhotoRefused
-                                                          ? (_isPhotoTooLarge
+                                                      ? (_isTaskPhotoLimitExceeded
+                                                          ? ProblemDirectionStrings
+                                                              .taskPhotoLimitExceededWithDataHint
+                                                          : _isPhotoTooLarge
                                                               ? ScanConflictStrings
-                                                                  .photoTooLargeFinalHint
+                                                                  .photoTooLargeWithDataHint
                                                               : ScanConflictStrings
-                                                                  .photoRefusedFinalHint)
+                                                                  .photoRefusedWithDataHint)
+                                                      : _isPhotoRefused
+                                                          ? (_isTaskPhotoLimitExceeded
+                                                              ? ProblemDirectionStrings
+                                                                  .taskPhotoLimitExceededFinalHint
+                                                              : _isPhotoTooLarge
+                                                                  ? ScanConflictStrings
+                                                                      .photoTooLargeFinalHint
+                                                                  : ScanConflictStrings
+                                                                      .photoRefusedFinalHint)
                                                           : _canResendWithoutFault
                                                               ? ScanConflictStrings
                                                                   .missingFaultWithDataHint
@@ -1301,7 +1313,9 @@ class _ScanConflictScreenState extends State<ScanConflictScreen>
                           ? ScanConflictStrings.deleteWithdrawnBody
                           : _isMissed
                               ? ScanConflictStrings.deleteMissedBody
-                              : ScanConflictStrings.deleteBody,
+                              : (_scan.taskUuid ?? '').trim().isEmpty
+                                  ? ScanConflictStrings.deleteDirectBody
+                                  : ScanConflictStrings.deleteBody,
       note: RepairStrings.deleteIrreversible,
     );
     if (!confirmed || !mounted) return;

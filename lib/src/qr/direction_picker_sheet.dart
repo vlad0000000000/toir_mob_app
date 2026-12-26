@@ -25,8 +25,8 @@ class ProblemDirectionSelection {
         isCleared = true;
 }
 
-/// Открывает нижний лист выбора направления задачи «Проблема» по макету 3:
-/// без заголовка в шапке, с поиском по названию и описанию, строкой сброса
+/// Открывает нижний лист выбора направления задачи «Проблема»:
+/// без заголовка в шапке, с поиском по названию, строкой сброса
 /// «Не выбрано (без направления)» и списком активных направлений компании.
 Future<ProblemDirectionSelection?> showProblemDirectionPicker(
   BuildContext context, {
@@ -119,9 +119,7 @@ class _DirectionPickerSheetState extends State<_DirectionPickerSheet> {
     final needle = _query.toLowerCase();
     return [
       for (final option in visible)
-        if (option.name.toLowerCase().contains(needle) ||
-            (option.description ?? '').toLowerCase().contains(needle))
-          option,
+        if (option.name.toLowerCase().contains(needle)) option,
     ];
   }
 
@@ -135,12 +133,18 @@ class _DirectionPickerSheetState extends State<_DirectionPickerSheet> {
     final currentUuid = widget.current?.uuid;
 
     return SafeArea(
+      top: false,
       child: Padding(
         padding: EdgeInsets.only(bottom: bottomInset),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+            padding: const EdgeInsets.fromLTRB(
+              AppConstants.spacingMD,
+              0,
+              AppConstants.spacingMD,
+              12,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -150,40 +154,21 @@ class _DirectionPickerSheetState extends State<_DirectionPickerSheet> {
                   textInputAction: TextInputAction.search,
                   decoration: InputDecoration(
                     hintText: ProblemDirectionStrings.searchHint,
-                    prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                    prefixIcon: const Icon(Icons.search_rounded),
                     suffixIcon: _query.isEmpty
                         ? null
                         : IconButton(
                             tooltip: 'Очистить поиск',
-                            icon: const Icon(Icons.close_rounded, size: 18),
+                            icon: const Icon(Icons.close_rounded),
                             onPressed: _searchController.clear,
                           ),
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 12,
-                    ),
-                    filled: true,
-                    fillColor: cs.surfaceContainerLowest,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-                      borderSide: BorderSide(color: cs.outlineVariant),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-                      borderSide: BorderSide(color: cs.outlineVariant),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-                      borderSide: BorderSide(color: cs.primary, width: 1.5),
-                    ),
                   ),
                 ),
+                const SizedBox(height: AppConstants.spacingSM),
                 if (_refreshing) ...[
-                  const SizedBox(height: 6),
                   const LinearProgressIndicator(minHeight: 2),
+                  const SizedBox(height: 6),
                 ],
-                const SizedBox(height: 10),
                 _DirectionRow(
                   icon: Icons.remove_circle_outline_rounded,
                   title: ProblemDirectionStrings.notSelectedOption,
@@ -223,7 +208,6 @@ class _DirectionPickerSheetState extends State<_DirectionPickerSheet> {
                           return _DirectionRow(
                             icon: Icons.explore_outlined,
                             title: option.name,
-                            description: option.description,
                             selected: option.uuid == currentUuid,
                             onTap: () => Navigator.of(context).pop(
                               ProblemDirectionSelection.selected(option),
@@ -246,14 +230,12 @@ class _DirectionPickerSheetState extends State<_DirectionPickerSheet> {
 class _DirectionRow extends StatelessWidget {
   final IconData icon;
   final String title;
-  final String? description;
   final bool selected;
   final VoidCallback onTap;
 
   const _DirectionRow({
     required this.icon,
     required this.title,
-    this.description,
     required this.selected,
     required this.onTap,
   });
@@ -262,8 +244,6 @@ class _DirectionRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final hasDescription =
-        description != null && description!.trim().isNotEmpty;
     return Material(
       color: selected ? cs.primaryContainer : Colors.transparent,
       borderRadius: BorderRadius.circular(AppConstants.radiusMD),
@@ -273,48 +253,25 @@ class _DirectionRow extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
           child: Row(
-            crossAxisAlignment: hasDescription
-                ? CrossAxisAlignment.start
-                : CrossAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Padding(
-                padding: EdgeInsets.only(top: hasDescription ? 2 : 0),
-                child: Icon(
-                  icon,
-                  size: 20,
-                  color: selected ? cs.primary : cs.onSurfaceVariant,
-                ),
+              Icon(
+                icon,
+                size: 20,
+                color: selected ? cs.primary : cs.onSurfaceVariant,
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      title,
-                      style: tt.bodyLarge?.copyWith(
-                        fontWeight:
-                            selected ? FontWeight.w600 : FontWeight.w500,
-                        color: cs.onSurface,
-                        height: 1.25,
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    if (hasDescription) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        description!.trim(),
-                        style: tt.bodySmall?.copyWith(
-                          color: cs.onSurfaceVariant,
-                          height: 1.35,
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
-                  ],
+                child: Text(
+                  title,
+                  style: tt.bodyLarge?.copyWith(
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: cs.onSurface,
+                    height: 1.25,
+                    leadingDistribution: TextLeadingDistribution.even,
+                  ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
               if (selected) ...[

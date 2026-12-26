@@ -127,12 +127,19 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                           valueListenable:
                               AnnouncementsService.instance.current,
                           builder: (context, announcements, ____) {
-                            return _buildBody(
-                              context,
-                              allItems: allItems,
-                              announcements: announcements,
-                              loading: loading,
-                              loadedOnce: loadedOnce,
+                            return ValueListenableBuilder<bool>(
+                              valueListenable: _service.lastLoadFailed,
+                              builder: (context, loadFailed, _____) {
+                                return _buildBody(
+                                  context,
+                                  allItems: allItems,
+                                  announcements: announcements,
+                                  loading: loading,
+                                  loadedOnce: loadedOnce,
+                                  loadFailed: loadFailed,
+                                  loadOffline: _service.lastLoadOffline.value,
+                                );
+                              },
                             );
                           },
                         );
@@ -154,6 +161,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     required List<Announcement> announcements,
     required bool loading,
     required bool loadedOnce,
+    required bool loadFailed,
+    required bool loadOffline,
   }) {
     final items =
         _hideRead ? allItems.where((n) => !n.isRead).toList() : allItems;
@@ -162,12 +171,39 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         ? announcements.where((a) => !a.isRead).toList()
         : announcements;
     final showTopProgress = loading || !loadedOnce;
+    final showOfflineError =
+        loadFailed && allItems.isEmpty && announcements.isEmpty;
     // Пока сервер не ответил хоть раз — верхняя полоса загрузки, а не EmptyState.
     // Также не мигаем заглушкой, если запрос вышел в полёт, но список ещё
     // пустой. Объявления уже есть (кэш) — рисуем их сразу, ленту подгрузим следом.
     Widget content;
     if (notices.isEmpty && (!loadedOnce || (loading && items.isEmpty))) {
       content = const SizedBox.shrink();
+    } else if (showOfflineError) {
+      content = RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            SizedBox(height: MediaQuery.of(context).size.height * 0.1),
+            EmptyState(
+              icon: loadOffline
+                  ? Icons.wifi_off_rounded
+                  : Icons.cloud_off_rounded,
+              title: loadOffline
+                  ? 'Нет связи с сервером'
+                  : 'Не удалось загрузить уведомления',
+              hint: loadOffline
+                  ? 'Проверьте подключение к сети и потяните вниз, чтобы обновить.'
+                  : 'Потяните вниз или нажмите кнопку ниже, чтобы повторить.',
+              action: OutlinedButton(
+                onPressed: _refresh,
+                child: const Text('Повторить'),
+              ),
+            ),
+          ],
+        ),
+      );
     } else if (items.isEmpty && notices.isEmpty) {
       content = RefreshIndicator(
         onRefresh: _refresh,
@@ -399,6 +435,11 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                         const SizedBox(height: AppConstants.spacingLG),
                         _sectionDivider('Оборудование'),
                         ..._buildEquipmentInfo(equipment),
+                      ] else if (!n.isDetachedUnassigned &&
+                          (n.equipmentName ?? '').trim().isNotEmpty) ...[
+                        const SizedBox(height: AppConstants.spacingLG),
+                        _sectionDivider('Оборудование'),
+                        _kv('Название', n.equipmentName!.trim()),
                       ],
                     ],
                   ),

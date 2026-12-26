@@ -44,6 +44,14 @@ class NotificationsService {
   /// сервера ещё в полёте.
   final ValueNotifier<bool> hasLoadedOnce = ValueNotifier<bool>(false);
 
+  /// `true`, если последняя попытка загрузить ленту завершилась ошибкой
+  /// (отличает пустой ответ сервера от сбоя сети на холодном старте).
+  final ValueNotifier<bool> lastLoadFailed = ValueNotifier<bool>(false);
+
+  /// `true`, если последняя ошибка загрузки была связана с отсутствием связи
+  /// или таймаутом.
+  final ValueNotifier<bool> lastLoadOffline = ValueNotifier<bool>(false);
+
   final API _api = API();
 
   StreamedResponseHandle? _streamHandle;
@@ -259,9 +267,14 @@ class NotificationsService {
         // выбрасывал из цикла: перечитывание, вставшее в [_refreshQueued],
         // пока круг шёл, терялось, и список нового пользователя оставался
         // пустым до следующего события.
+        final attemptSession = _readSession;
         try {
           await _refreshOnce();
         } catch (e) {
+          if (attemptSession == _readSession) {
+            lastLoadOffline.value = isOfflineError(e) || e is TimeoutException;
+            lastLoadFailed.value = true;
+          }
           debugPrint('Failed to load notifications: $e');
         }
       } while (_refreshQueued);
@@ -330,6 +343,8 @@ class NotificationsService {
     notifications.value = _sortNotifications(items);
     unreadCount.value = unread;
     hasMore.value = result.items.length >= wanted;
+    lastLoadFailed.value = false;
+    lastLoadOffline.value = false;
   }
 
   Future<void> loadMore() async {
@@ -952,6 +967,8 @@ class NotificationsService {
     _readTail = Future<void>.value();
     _readsQueued = 0;
     hasMore.value = true;
+    lastLoadFailed.value = false;
+    lastLoadOffline.value = false;
     settings.value = NotificationSettings.defaults();
     AnnouncementsService.instance.onLogout();
     PushNotificationsController.instance.stop();

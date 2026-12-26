@@ -622,6 +622,88 @@ void main() {
     });
 
     testWidgets(
+        'детальная шторка уведомления показывает оборудование по equipmentName при пустом кэше inventoryRecords',
+        (tester) async {
+      await initInMemoryProvider(tester);
+      API.simulateOffline = true;
+      addTearDown(() => API.simulateOffline = false);
+
+      final notif = AppNotification.fromJson({
+        'uuid': 'notif-eq-fallback-1',
+        'notification_type': 'new_task',
+        'title': 'Новая задача: Проблема',
+        'description': 'Течь масла на сальнике',
+        'status': 'new',
+        'is_read': false,
+        'created_at': '2026-12-26T12:00:00Z',
+        'equipment_uuid': 'eq-foreign-999',
+        'equipment_name': 'Станок ТВ-16',
+        'can_open_target': true,
+      });
+
+      final service = NotificationsService.instance;
+      service.onLogout();
+      service.hasLoadedOnce.value = true;
+      service.isLoading.value = false;
+      service.notifications.value = [notif];
+      service.unreadCount.value = 1;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const NotificationsScreen(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Новая задача: Проблема'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(find.text('ОБОРУДОВАНИЕ'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('Станок ТВ-16'),
+        ),
+        findsOneWidget,
+      );
+
+      service.onLogout();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'NotificationsScreen в офлайне при пустом списке показывает ошибку связи вместо «Уведомлений пока нет»',
+        (tester) async {
+      await initInMemoryProvider(tester);
+      API.simulateOffline = true;
+      addTearDown(() => API.simulateOffline = false);
+
+      final service = NotificationsService.instance;
+      service.onLogout();
+      service.hasLoadedOnce.value = true;
+      service.isLoading.value = false;
+      service.lastLoadOffline.value = true;
+      service.lastLoadFailed.value = true;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const NotificationsScreen(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Нет связи с сервером'), findsOneWidget);
+      expect(find.text('Повторить'), findsOneWidget);
+      expect(find.text('Уведомлений пока нет'), findsNothing);
+
+      service.onLogout();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
         'new_task с payload.direction и inspection_high_priority с payload.target_role показывают направление/роль',
         (tester) async {
       await initInMemoryProvider(tester);
