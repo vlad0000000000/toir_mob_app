@@ -5,6 +5,7 @@ import '../../src/app_bar/app_bar.dart';
 import '../../src/model/ppr.dart';
 import '../../src/model/task.dart';
 import '../design/app_constants.dart';
+import '../widgets/accent_bar_card.dart';
 import '../widgets/component_path_text.dart';
 import '../widgets/empty_state.dart';
 import 'equipment_detail_screen.dart' show pprGroupColor;
@@ -174,90 +175,76 @@ class _PprCard extends StatelessWidget {
         PprWaitingStrings.count(entry.waiting.length),
     ];
 
-    return Card(
+    return AccentBarCard(
       margin: const EdgeInsets.symmetric(
-          horizontal: AppConstants.spacingMD,
-          vertical: AppConstants.spacingSM / 2 + 2),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(
-        children: [
-          Positioned(
-            left: 0,
-            top: 0,
-            bottom: 0,
-            child: Container(width: 4, color: pprGroupColor),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(left: 4),
-            child: ExpansionTile(
-              key: PageStorageKey<String>(ppr.uuid),
-              shape: const Border(),
-              collapsedShape: const Border(),
-              initiallyExpanded: expanded,
-              tilePadding: const EdgeInsets.symmetric(
-                  horizontal: AppConstants.spacingMD),
-              title: Row(
+        horizontal: AppConstants.spacingMD,
+        vertical: AppConstants.spacingSM / 2 + 2,
+      ),
+      accentColor: pprGroupColor,
+      backgroundColor: cs.surfaceContainerLow,
+      child: ExpansionTile(
+        key: PageStorageKey<String>(ppr.uuid),
+        shape: const Border(),
+        collapsedShape: const Border(),
+        initiallyExpanded: expanded,
+        tilePadding:
+            const EdgeInsets.symmetric(horizontal: AppConstants.spacingMD),
+        title: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          ppr.displayTitle,
-                          style: tt.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (subtitleParts.isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitleParts.join(' · '),
-                            style: tt.bodySmall
-                                ?.copyWith(color: cs.onSurfaceVariant),
-                          ),
-                        ],
-                      ],
+                  Text(
+                    ppr.displayTitle,
+                    style: tt.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
-                  // Выданных нет — только ждущие: «0» в значке смотрелся бы
-                  // как ошибка, число ждущих уже в подзаголовке.
-                  if (entry.tasks.isNotEmpty)
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: cs.surfaceContainerHighest,
-                      borderRadius:
-                          BorderRadius.circular(AppConstants.radiusFull),
+                  if (subtitleParts.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitleParts.join(' · '),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
-                    child: Text(
-                      '${entry.tasks.length}',
-                      style: tt.labelMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
+                  ],
                 ],
               ),
-              trailing: AnimatedRotation(
-                turns: expanded ? 0.5 : 0,
-                duration: const Duration(milliseconds: 180),
-                child: const Icon(Icons.expand_more_rounded),
-              ),
-              childrenPadding: const EdgeInsets.only(
-                left: AppConstants.spacingMD,
-                right: AppConstants.spacingMD,
-                bottom: AppConstants.spacingMD,
-              ),
-              onExpansionChanged: onExpansionChanged,
-              children: [
-                ...entry.tasks.map((task) => _PprTaskItem(task: task)),
-                if (entry.waiting.isNotEmpty)
-                  _PprWaitingSection(tasks: entry.waiting),
-              ],
             ),
-          ),
+            // Выданных нет — только ждущие: «0» в значке смотрелся бы
+            // как ошибка, число ждущих уже в подзаголовке.
+            if (entry.tasks.isNotEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(AppConstants.radiusFull),
+                ),
+                child: Text(
+                  '${entry.tasks.length}',
+                  style: tt.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        trailing: AnimatedRotation(
+          turns: expanded ? 0.5 : 0,
+          duration: const Duration(milliseconds: 180),
+          child: const Icon(Icons.expand_more_rounded),
+        ),
+        childrenPadding: const EdgeInsets.only(
+          left: AppConstants.spacingMD,
+          right: AppConstants.spacingMD,
+          bottom: AppConstants.spacingMD,
+        ),
+        onExpansionChanged: onExpansionChanged,
+        children: [
+          ...entry.tasks.map((task) => _PprTaskItem(task: task)),
+          if (entry.waiting.isNotEmpty)
+            _PprWaitingSection(tasks: entry.waiting),
         ],
       ),
     );

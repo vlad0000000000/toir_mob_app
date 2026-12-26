@@ -6,6 +6,7 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../model/task.dart';
 import '../utils/search_text.dart';
+import '../widgets/accent_bar_card.dart';
 import '../widgets/component_path_text.dart';
 import '../widgets/filter_sheet.dart';
 import 'periodic_task_card.dart';
@@ -544,106 +545,83 @@ class TaskPeriodAccordionCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final radius = nested ? 14.0 : AppConstants.radiusLG;
-    final borderColor =
-        nested ? taskNestedCardBorderColor(context) : cs.outlineVariant;
+    final borderColor = nested ? taskNestedCardBorderColor(context) : null;
     final stripeColor = periodColorFor(checklist.period) ?? fallbackPeriodColor;
 
-    return Padding(
-      padding: margin ?? EdgeInsets.zero,
-      child: Material(
-        color: cs.surfaceContainerLow,
-        clipBehavior: Clip.antiAlias,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(radius),
-          side: BorderSide(color: borderColor, width: 0.5),
-        ),
-        child: Stack(
-          children: [
-            Positioned(
-              left: 0,
-              top: 0,
-              bottom: 0,
-              width: 4,
-              child: ColoredBox(color: stripeColor),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(left: 4),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: onToggle,
-                      child: Padding(
-                        padding: nested
-                            ? const EdgeInsets.fromLTRB(12, 12, 7.5, 12)
-                            : const EdgeInsets.fromLTRB(14, 15, 14, 15),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                checklist.period,
-                                style: TextStyle(
-                                  fontSize: nested ? 14 : 15,
-                                  fontWeight: FontWeight.w700,
-                                  color: cs.onSurface,
-                                  height: 1.25,
-                                  letterSpacing: -0.1,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            TaskCountPill(checklist.tasks.length),
-                            const SizedBox(width: 8),
-                            AnimatedRotation(
-                              turns: expanded ? 0.5 : 0,
-                              duration: const Duration(milliseconds: 180),
-                              child: Icon(
-                                Icons.expand_more_rounded,
-                                size: 20,
-                                color: cs.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+    return AccentBarCard(
+      margin: margin,
+      accentColor: stripeColor,
+      backgroundColor: cs.surfaceContainerLow,
+      borderColor: borderColor,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: onToggle,
+              child: Padding(
+                padding: nested
+                    ? const EdgeInsets.fromLTRB(12, 12, 6.5, 12)
+                    : const EdgeInsets.fromLTRB(14, 15, 12.5, 15),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        checklist.period,
+                        style: TextStyle(
+                          fontSize: nested ? 14 : 15,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurface,
+                          height: 1.25,
+                          letterSpacing: -0.1,
                         ),
                       ),
                     ),
-                  ),
-                  if (expanded) ...[
-                    Divider(
-                      height: 0.5,
-                      thickness: 0.5,
-                      color: cs.outlineVariant,
-                    ),
-                    for (var i = 0; i < checklist.tasks.length; i++) ...[
-                      if (i > 0)
-                        Divider(
-                          height: 0.5,
-                          thickness: 0.5,
-                          color: cs.outlineVariant,
-                        ),
-                      TaskRowItem(
-                        task: checklist.tasks[i],
-                        nested: nested,
-                        selectable: selectable,
-                        selected:
-                            isTaskSelected?.call(checklist.tasks[i]) ?? false,
-                        onSelect: onSelectTask == null
-                            ? null
-                            : () => onSelectTask!(checklist.tasks[i]),
-                        targetPathLabel:
-                            targetPathLabelOf?.call(checklist.tasks[i]),
+                    const SizedBox(width: 8),
+                    TaskCountPill(checklist.tasks.length),
+                    const SizedBox(width: 8),
+                    AnimatedRotation(
+                      turns: expanded ? 0.5 : 0,
+                      duration: const Duration(milliseconds: 180),
+                      child: Icon(
+                        Icons.expand_more_rounded,
+                        size: 20,
+                        color: cs.onSurfaceVariant,
                       ),
-                    ],
+                    ),
                   ],
-                ],
+                ),
               ),
             ),
+          ),
+          if (expanded) ...[
+            Divider(
+              height: 0.5,
+              thickness: 0.5,
+              color: cs.outlineVariant,
+            ),
+            for (var i = 0; i < checklist.tasks.length; i++) ...[
+              if (i > 0)
+                Divider(
+                  height: 0.5,
+                  thickness: 0.5,
+                  color: cs.outlineVariant,
+                ),
+              TaskRowItem(
+                task: checklist.tasks[i],
+                nested: nested,
+                selectable: selectable,
+                selected: isTaskSelected?.call(checklist.tasks[i]) ?? false,
+                onSelect: onSelectTask == null
+                    ? null
+                    : () => onSelectTask!(checklist.tasks[i]),
+                targetPathLabel: targetPathLabelOf?.call(checklist.tasks[i]),
+              ),
+            ],
           ],
-        ),
+        ],
       ),
     );
   }
@@ -700,12 +678,13 @@ class TaskRowItem extends StatelessWidget {
       child: InkWell(
         onTap: rowTap,
         child: Padding(
-          // Правый отступ подобран так, чтобы центр кнопки `i` (36×36 для
-          // внешней и 32×32 для вложенной карточки) лежал ровно на той же
-          // вертикальной оси `24px`, что и стрелки раскрытия карточек и узлов.
+          // Правый отступ подобран с учётом рамки `AccentBarCard` (`1.5px`) так,
+          // чтобы центр кнопки `i` (36×36 для внешней и 32×32 для вложенной
+          // карточки) лежал ровно на той же вертикальной оси `24px`, что и
+          // стрелки раскрытия карточек и узлов.
           padding: nested
-              ? const EdgeInsets.fromLTRB(12, 10, 1.5, 10)
-              : const EdgeInsets.fromLTRB(14, 11, 6, 11),
+              ? const EdgeInsets.fromLTRB(12, 10, 0.5, 10)
+              : const EdgeInsets.fromLTRB(14, 11, 4.5, 11),
           child: Row(
             children: [
               if (selectable) ...[

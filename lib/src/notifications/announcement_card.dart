@@ -8,6 +8,7 @@ import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../model/announcement.dart';
 import '../utils/company_time.dart';
+import '../widgets/accent_bar_card.dart';
 import '../widgets/app_bottom_sheet.dart';
 import '../widgets/support_status_banner.dart';
 import 'announcements_service.dart';
@@ -45,105 +46,72 @@ class AnnouncementCard extends StatelessWidget {
             : cs.primary;
     final until = a.visibleUntil;
 
-    return Material(
-      color: unread ? cs.surface : cs.surfaceContainerLow,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-        side: BorderSide(
-          color: unread
-              ? (a.isImportant
-                  ? cs.warning.withValues(alpha: 0.4)
-                  : cs.outlineVariant)
-              : cs.outlineVariant.withValues(alpha: 0.6),
-          width: 0.5,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => showAnnouncementDetail(context, a),
-        child: IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+    return AccentBarCard(
+      accentColor: accent,
+      muted: !unread,
+      onTap: () => showAnnouncementDetail(context, a),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              Container(width: 3, color: accent),
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                    AppConstants.spacingMD,
-                    AppConstants.spacingMD - 2,
-                    AppConstants.spacingMD,
-                    AppConstants.spacingMD - 2,
+                child: Text(
+                  AnnouncementStrings.typeLabel(a.isRelease).toUpperCase(),
+                  style: tt.labelSmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    letterSpacing: 0.6,
+                    fontWeight: FontWeight.w600,
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              AnnouncementStrings.typeLabel(a.isRelease)
-                                  .toUpperCase(),
-                              style: tt.labelSmall?.copyWith(
-                                color: cs.onSurfaceVariant,
-                                letterSpacing: 0.6,
-                                fontWeight: FontWeight.w600,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          if (unread)
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: cs.primary,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        a.title.isEmpty ? '—' : a.title,
-                        style: tt.titleMedium?.copyWith(
-                          color: cs.onSurface,
-                          fontWeight:
-                              unread ? FontWeight.w700 : FontWeight.w600,
-                          height: 1.25,
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (a.body.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          a.body,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: tt.bodySmall?.copyWith(
-                            color: cs.onSurfaceVariant,
-                            height: 1.3,
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: AppConstants.spacingSM),
-                      _AnnouncementPills(announcement: a),
-                      if (until != null) ...[
-                        const SizedBox(height: 6),
-                        Text(
-                          AnnouncementStrings.visibleUntil(_formatDate(until)),
-                          style: tt.labelSmall
-                              ?.copyWith(color: cs.onSurfaceVariant),
-                        ),
-                      ],
-                    ],
-                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (unread)
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: cs.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
             ],
           ),
-        ),
+          const SizedBox(height: 4),
+          Text(
+            a.title.isEmpty ? '—' : a.title,
+            style: tt.titleMedium?.copyWith(
+              color: cs.onSurface,
+              fontWeight: unread ? FontWeight.w700 : FontWeight.w600,
+              height: 1.25,
+            ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (a.body.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              a.body,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                height: 1.3,
+              ),
+            ),
+          ],
+          const SizedBox(height: AppConstants.spacingSM),
+          _AnnouncementPills(announcement: a),
+          if (until != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              AnnouncementStrings.visibleUntil(_formatDate(until)),
+              style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ],
+        ],
       ),
     );
   }

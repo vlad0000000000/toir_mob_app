@@ -4,12 +4,12 @@ import 'package:intl/intl.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../model/notification.dart';
-import 'notification_formatters.dart';
 import '../utils/company_time.dart';
+import '../widgets/accent_bar_card.dart';
+import 'notification_formatters.dart';
 
-/// Карточка уведомления: тонкая вертикальная акцент-полоса слева (cтатус
-/// уведомления), компактный layout заголовок → описание → meta-чипы. Для
-/// непрочитанных — тонкая внешняя обводка primary.
+/// Карточка уведомления: вертикальная акцент-полоса `4px` внутри равномерной
+/// рамки `1.5px` ([AccentBarCard]), заголовок → описание → meta-чипы → подвал.
 class NotificationCard extends StatelessWidget {
   final AppNotification notification;
   final VoidCallback onTap;
@@ -37,124 +37,92 @@ class NotificationCard extends StatelessWidget {
         NotificationFormatters.effectiveDescription(notification);
     final accentColor = _accentColor(context);
 
-    return Material(
-      color: unread ? cs.surface : cs.surfaceContainerLow,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-        side: BorderSide(
-          color: unread
-              ? (_isOverdueType || _isHighPriority
-                  ? cs.error.withValues(alpha: 0.4)
-                  : cs.outlineVariant)
-              : cs.outlineVariant.withValues(alpha: 0.6),
-          width: 0.5,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+    return AccentBarCard(
+      accentColor: accentColor,
+      muted: !unread,
+      onTap: onTap,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              Container(width: 3, color: accentColor),
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                      AppConstants.spacingMD,
-                      AppConstants.spacingMD - 2,
-                      AppConstants.spacingMD,
-                      AppConstants.spacingMD - 2),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              NotificationFormatters.typeLabel(notification)
-                                  .toUpperCase(),
-                              style: tt.labelSmall?.copyWith(
-                                color: cs.onSurfaceVariant,
-                                letterSpacing: 0.6,
-                                fontWeight: FontWeight.w600,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          if (unread)
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: cs.primary,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        notification.title.isEmpty ? '—' : notification.title,
-                        style: tt.titleMedium?.copyWith(
-                          color: cs.onSurface,
-                          fontWeight:
-                              unread ? FontWeight.w700 : FontWeight.w600,
-                          height: 1.25,
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (descText.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          descText,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: tt.bodySmall?.copyWith(
-                            color: cs.onSurfaceVariant,
-                            height: 1.3,
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: AppConstants.spacingSM),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          _StatusPill(
-                              status: NotificationFormatters.effectiveStatus(
-                                  notification)),
-                          if ((notification.notificationType ==
-                                      NotificationTypes.assignedInspection ||
-                                  notification.notificationType ==
-                                      NotificationTypes
-                                          .inspectionHighPriority) &&
-                              notification.priorityDisplay != null &&
-                              notification.priorityDisplay!.isNotEmpty)
-                            _PriorityPill(
-                              priority: notification.priority,
-                              label: notification.priorityDisplay!,
-                            ),
-                          _DeadlinePill(notification: notification),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        _executorOrCreated(notification),
-                        style: tt.labelSmall?.copyWith(
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
+                child: Text(
+                  NotificationFormatters.typeLabel(notification).toUpperCase(),
+                  style: tt.labelSmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    letterSpacing: 0.6,
+                    fontWeight: FontWeight.w600,
                   ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (unread)
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: cs.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
             ],
           ),
-        ),
+          const SizedBox(height: 4),
+          Text(
+            notification.title.isEmpty ? '—' : notification.title,
+            style: tt.titleMedium?.copyWith(
+              color: cs.onSurface,
+              fontWeight: unread ? FontWeight.w700 : FontWeight.w600,
+              height: 1.25,
+            ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (descText.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              descText,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                height: 1.3,
+              ),
+            ),
+          ],
+          const SizedBox(height: AppConstants.spacingSM),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _StatusPill(
+                status: NotificationFormatters.effectiveStatus(notification),
+              ),
+              if ((notification.notificationType ==
+                          NotificationTypes.assignedInspection ||
+                      notification.notificationType ==
+                          NotificationTypes.inspectionHighPriority) &&
+                  notification.priorityDisplay != null &&
+                  notification.priorityDisplay!.isNotEmpty)
+                _PriorityPill(
+                  priority: notification.priority,
+                  label: notification.priorityDisplay!,
+                ),
+              _DeadlinePill(notification: notification),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _executorOrCreated(notification),
+            style: tt.labelSmall?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ],
       ),
     );
   }

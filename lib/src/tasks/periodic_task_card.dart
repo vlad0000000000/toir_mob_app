@@ -10,6 +10,7 @@ import '../../strings.dart';
 import '../design/app_constants.dart';
 import '../design/app_theme.dart';
 import '../notifications/notification_formatters.dart';
+import '../widgets/accent_bar_card.dart';
 import '../widgets/app_bottom_sheet.dart';
 import '../widgets/component_path_text.dart';
 import '../widgets/spare_part_consumption.dart';
@@ -1039,96 +1040,75 @@ class _ReworkBlock extends StatelessWidget {
     final titleColor = isLight ? const Color(0xFFC2410C) : cs.warning;
     final labelColor = isLight ? const Color(0xFF8A6A55) : cs.onSurfaceVariant;
 
-    return SizedBox(
-      width: double.infinity,
-      child: Material(
-        color: bgColor,
-        clipBehavior: Clip.antiAlias,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: borderColor, width: 0.5),
-        ),
-        child: Stack(
-          children: [
-            const Positioned(
-              left: 0,
-              top: 0,
-              bottom: 0,
-              width: 4,
-              child: ColoredBox(color: reworkGroupColor),
+    return AccentBarCard(
+      accentColor: reworkGroupColor,
+      backgroundColor: bgColor,
+      borderColor: borderColor,
+      padding: const EdgeInsets.fromLTRB(13, 10, 13, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            ReworkStrings.sectionTitle,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              color: titleColor,
+              height: 1.25,
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 13, 10),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    ReworkStrings.sectionTitle,
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      color: titleColor,
-                      height: 1.25,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    ReworkStrings.reasonLabel.toUpperCase(),
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.52,
-                      color: labelColor,
-                      height: 1.2,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    comment.isEmpty ? ReworkStrings.reasonEmpty : comment,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w400,
-                      height: 1.38,
-                      color: comment.isEmpty
-                          ? cs.onSurfaceVariant
-                          : cs.onSurface,
-                    ),
-                  ),
-                  if (returnedBy.isNotEmpty) ...[
-                    const SizedBox(height: 7),
-                    Divider(
-                      height: 0.5,
-                      thickness: 0.5,
-                      color: dividerColor,
-                    ),
-                    const SizedBox(height: 7),
-                    Text(
-                      ReworkStrings.returnedByLabel.toUpperCase(),
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0.52,
-                        color: labelColor,
-                        height: 1.2,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      returnedBy,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        height: 1.38,
-                        color: cs.onSurface,
-                      ),
-                    ),
-                  ],
-                ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            ReworkStrings.reasonLabel.toUpperCase(),
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.52,
+              color: labelColor,
+              height: 1.2,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            comment.isEmpty ? ReworkStrings.reasonEmpty : comment,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w400,
+              height: 1.38,
+              color: comment.isEmpty ? cs.onSurfaceVariant : cs.onSurface,
+            ),
+          ),
+          if (returnedBy.isNotEmpty) ...[
+            const SizedBox(height: 7),
+            Divider(
+              height: 0.5,
+              thickness: 0.5,
+              color: dividerColor,
+            ),
+            const SizedBox(height: 7),
+            Text(
+              ReworkStrings.returnedByLabel.toUpperCase(),
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.52,
+                color: labelColor,
+                height: 1.2,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              returnedBy,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                height: 1.38,
+                color: cs.onSurface,
               ),
             ),
           ],
-        ),
+        ],
       ),
     );
   }
