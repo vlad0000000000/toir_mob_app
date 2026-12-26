@@ -198,7 +198,10 @@ class _PhotoViewerSheetState extends State<_PhotoViewerSheet> {
                     shape: RoundedRectangleBorder(
                       borderRadius:
                           BorderRadius.circular(AppConstants.radiusLG),
-                      side: BorderSide(color: cs.outlineVariant, width: 0.5),
+                      side: BorderSide(
+                        color: cs.outlineVariant,
+                        width: AppConstants.borderWidthThin,
+                      ),
                     ),
                     child: PageView.builder(
                       controller: _pageController,
@@ -325,7 +328,10 @@ class _ViewerStripThumb extends StatelessWidget {
             clipBehavior: Clip.antiAlias,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(9),
-              side: BorderSide(color: cs.outlineVariant, width: 0.5),
+              side: BorderSide(
+                color: cs.outlineVariant,
+                width: AppConstants.borderWidthThin,
+              ),
             ),
             child: child,
           ),

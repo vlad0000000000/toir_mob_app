@@ -292,8 +292,8 @@ class _PprTaskItem extends StatelessWidget {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppConstants.radiusMD),
           side: BorderSide(
-            color: cs.outlineVariant.withValues(alpha: 0.6),
-            width: 0.5,
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
           ),
         ),
         clipBehavior: Clip.antiAlias,
@@ -402,8 +402,8 @@ class _PprWaitingSection extends StatelessWidget {
                 color: cs.surfaceContainerLowest,
                 borderRadius: BorderRadius.circular(AppConstants.radiusMD),
                 border: Border.all(
-                  color: cs.outlineVariant.withValues(alpha: 0.6),
-                  width: 0.5,
+                  color: cs.outlineVariant,
+                  width: AppConstants.borderWidthThin,
                 ),
               ),
               child: Row(

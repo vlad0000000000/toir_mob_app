@@ -1218,7 +1218,10 @@ class _ReworkCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-        side: BorderSide(color: cs.warning.withValues(alpha: 0.5), width: 0.5),
+        side: BorderSide(
+          color: cs.warning.withValues(alpha: 0.5),
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: Padding(
         padding: const EdgeInsets.all(AppConstants.spacingMD),
@@ -1339,7 +1342,10 @@ class _LockedFieldsHint extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-        side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: Padding(
         padding: const EdgeInsets.all(AppConstants.spacingMD),
@@ -1395,7 +1401,10 @@ class _ActionCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-        side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: Column(
         children: [
@@ -2340,7 +2349,10 @@ class _PhotoStripState extends State<_PhotoStrip> {
         clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-          side: BorderSide(color: cs.outlineVariant, width: 0.5),
+          side: BorderSide(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
         ),
         child: InkWell(
           onTap: () => _pick(0, widget.controllers.first),
@@ -2409,7 +2421,10 @@ class _PhotoSlot extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-        side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: InkWell(
         onTap: filled ? onPreview : onPick,

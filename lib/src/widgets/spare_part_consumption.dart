@@ -467,7 +467,10 @@ class _ConsumptionRow extends StatelessWidget {
       decoration: BoxDecoration(
         color: cs.surfaceContainerLowest,
         borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-        border: Border.all(color: cs.outlineVariant, width: 0.5),
+        border: Border.all(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: Row(
         children: [

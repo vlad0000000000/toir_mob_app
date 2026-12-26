@@ -408,7 +408,10 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
         clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-          side: BorderSide(color: cs.outlineVariant, width: 0.5),
+          side: BorderSide(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -465,7 +468,7 @@ class _EquipmentDetailScreenState extends State<EquipmentDetailScreen> {
               borderRadius: BorderRadius.circular(AppConstants.radiusLG),
               side: BorderSide(
                 color: cs.primary.withValues(alpha: 0.35),
-                width: 0.6,
+                width: AppConstants.borderWidthThin,
               ),
             ),
             child: Column(

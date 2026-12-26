@@ -893,7 +893,10 @@ class TaskNodeAccordionCard extends StatelessWidget {
         clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-          side: BorderSide(color: cs.outlineVariant, width: 0.5),
+          side: BorderSide(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,

@@ -633,7 +633,10 @@ class AppTheme {
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-          side: BorderSide(color: cs.outlineVariant, width: 0.5),
+          side: BorderSide(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
         ),
       );
 

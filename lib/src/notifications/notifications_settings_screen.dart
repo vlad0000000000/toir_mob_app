@@ -193,7 +193,10 @@ class _NotificationsSettingsScreenState
       Container(
         decoration: BoxDecoration(
           color: cs.surfaceContainerLow,
-          border: Border.all(color: cs.outlineVariant, width: 0.5),
+          border: Border.all(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
           borderRadius: BorderRadius.circular(AppConstants.radiusMD),
         ),
         child: SwitchListTile(
@@ -219,7 +222,10 @@ class _NotificationsSettingsScreenState
           padding: const EdgeInsets.all(AppConstants.spacingMD),
           decoration: BoxDecoration(
             color: cs.surfaceContainerLow,
-            border: Border.all(color: cs.outlineVariant, width: 0.5),
+            border: Border.all(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
             borderRadius: BorderRadius.circular(AppConstants.radiusMD),
           ),
           child: Row(
@@ -531,7 +537,10 @@ class NotificationStatusCard extends StatelessWidget {
       padding: const EdgeInsets.all(AppConstants.spacingMD),
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
-        border: Border.all(color: cs.outlineVariant, width: 0.5),
+        border: Border.all(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
         borderRadius: BorderRadius.circular(AppConstants.radiusMD),
       ),
       child: Column(

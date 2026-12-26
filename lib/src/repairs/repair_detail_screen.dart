@@ -2839,7 +2839,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
       decoration: BoxDecoration(
         color: cs.surfaceContainerLowest,
         borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-        border: Border.all(color: cs.outlineVariant, width: 0.5),
+        border: Border.all(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -3038,7 +3041,10 @@ class _RepairDetailScreenState extends State<RepairDetailScreen>
           borderRadius: BorderRadius.circular(AppConstants.radiusMD),
           border: rejected
               ? null
-              : Border.all(color: cs.outlineVariant, width: 0.5),
+              : Border.all(
+                  color: cs.outlineVariant,
+                  width: AppConstants.borderWidthThin,
+                ),
         ),
         // Без значка: цвет плашки и так отличает отказ от ожидания связи, а
         // текст при этом отбит от краёв одинаково со всех сторон.
@@ -4052,7 +4058,10 @@ class _PhotoStrip extends StatelessWidget {
         clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-          side: BorderSide(color: cs.outlineVariant, width: 0.5),
+          side: BorderSide(
+            color: cs.outlineVariant,
+            width: AppConstants.borderWidthThin,
+          ),
         ),
         child: InkWell(
           onTap: busy ? null : onAdd,
@@ -4166,7 +4175,10 @@ class _PhotoSlot extends StatelessWidget {
               // нескольких неотправленных видно, какой заменить.
               side: photo.isRejected
                   ? BorderSide(color: cs.error, width: 2)
-                  : BorderSide(color: cs.outlineVariant, width: 0.5),
+                  : BorderSide(
+                      color: cs.outlineVariant,
+                      width: AppConstants.borderWidthThin,
+                    ),
             ),
             child: InkWell(
               onTap: onPreview,
@@ -4242,7 +4254,10 @@ class _AddPhotoSlot extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-        side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: InkWell(
         onTap: onTap,

@@ -463,7 +463,10 @@ class _PeriodicTaskSheetState extends State<_PeriodicTaskSheet> {
                 clipBehavior: Clip.antiAlias,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(AppConstants.radiusLG),
-                  side: BorderSide(color: cs.outlineVariant, width: 0.5),
+                  side: BorderSide(
+                    color: cs.outlineVariant,
+                    width: AppConstants.borderWidthThin,
+                  ),
                 ),
                 child: PageView.builder(
                   controller: _pageController,
@@ -884,7 +887,10 @@ class _KeyFactsCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -964,7 +970,10 @@ class _NormSparePartCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: cs.surfaceContainerLowest,
         borderRadius: BorderRadius.circular(AppConstants.radiusMD),
-        border: Border.all(color: cs.outlineVariant, width: 0.5),
+        border: Border.all(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
       ),
       child: Row(
         children: [
@@ -1051,7 +1060,10 @@ class _PhotoThumbTile extends StatelessWidget {
           clipBehavior: Clip.antiAlias,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(AppConstants.radiusSM),
-            side: BorderSide(color: cs.outlineVariant, width: 0.5),
+            side: BorderSide(
+              color: cs.outlineVariant,
+              width: AppConstants.borderWidthThin,
+            ),
           ),
           child: child,
         ),
@@ -1107,7 +1119,10 @@ class _PhotoStripThumb extends StatelessWidget {
             clipBehavior: Clip.antiAlias,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(9),
-              side: BorderSide(color: cs.outlineVariant, width: 0.5),
+              side: BorderSide(
+                color: cs.outlineVariant,
+                width: AppConstants.borderWidthThin,
+              ),
             ),
             child: child,
           ),

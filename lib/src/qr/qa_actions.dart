@@ -1027,7 +1027,10 @@ class _SecondaryActionCard extends StatelessWidget {
       color: cs.surfaceContainerLow,
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
-        side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
         borderRadius: BorderRadius.circular(AppConstants.radiusLG),
       ),
       child: InkWell(
@@ -1223,7 +1226,10 @@ class _NotificationsCard extends StatelessWidget {
       color: cs.surfaceContainerLow,
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
-        side: BorderSide(color: cs.outlineVariant, width: 0.5),
+        side: BorderSide(
+          color: cs.outlineVariant,
+          width: AppConstants.borderWidthThin,
+        ),
         borderRadius: BorderRadius.circular(AppConstants.radiusLG),
       ),
       child: InkWell(
@@ -1408,7 +1414,10 @@ class _ServiceSection extends StatelessWidget {
                     color: cs.surfaceContainerLow,
                     clipBehavior: Clip.antiAlias,
                     shape: RoundedRectangleBorder(
-                      side: BorderSide(color: cs.outlineVariant, width: 0.5),
+                      side: BorderSide(
+                        color: cs.outlineVariant,
+                        width: AppConstants.borderWidthThin,
+                      ),
                       borderRadius:
                           BorderRadius.circular(AppConstants.radiusLG),
                     ),
